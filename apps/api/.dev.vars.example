@@ -17,3 +17,7 @@ DJEN_ENABLED=false
 DJEN_SCHEMA_VERIFIED=false
 DJEN_OAB_ENABLED=false
 DJEN_ENVIRONMENT=homologation
+# DataJud/CNJ stays disabled until the local owner intentionally configures it.
+DATAJUD_ENABLED=false
+DATAJUD_PUBLIC_API_KEY=
+DATAJUD_TEST_FIXTURES=false

@@ -22,12 +22,36 @@ async function ensureSyntheticOwner(request: APIRequestContext) {
 }
 
 async function signIn(page: Page, password: string) {
-  await page.goto("/");
-  await page.getByRole("heading", { name: "Bem-vinda" }).waitFor();
-  await page.getByRole("button", { name: "Entrar com e-mail" }).click();
+  await page.goto("/login");
+  await page.getByRole("heading", { name: "Entrar" }).waitFor();
   await page.getByRole("textbox", { name: "E-mail" }).fill(E2E_USER.email);
   await page.getByLabel("Senha", { exact: true }).fill(password);
   await page.getByRole("button", { name: "Entrar" }).click();
+}
+
+async function skipGuidedTour(page: Page) {
+  const tour = page.getByTestId("guided-tour-card");
+  await tour.waitFor({ state: "visible", timeout: 1_500 }).catch(() => undefined);
+  const skip = page.getByRole("button", { name: "Pular tour" });
+  if (await skip.isVisible().catch(() => false)) {
+    await skip.click();
+    await expect(tour).toHaveCount(0);
+  }
+}
+
+async function signOutAndWaitForClear(page: Page) {
+  const signOutResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/auth/sign-out" && response.request().method() === "POST";
+  });
+  const clearedSessionResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/auth/get-session" && response.request().method() === "GET";
+  });
+  await page.getByRole("button", { name: "Sair da conta" }).click();
+  expect((await signOutResponse).status()).toBe(200);
+  expect(await (await clearedSessionResponse).json()).toBeNull();
+  await expect(page.getByRole("heading", { name: "Acesse o escritório" })).toBeVisible();
 }
 
 async function cookieHeader(context: { cookies(url?: string | string[]): Promise<Array<{ name: string; value: string }>> }) {
@@ -42,6 +66,7 @@ test("troca de senha mantém a sessão atual, encerra as demais e aceita a senha
   await ensureSyntheticOwner(request);
   await signIn(page, E2E_USER.password);
   await expect(page.getByTestId("workspace-session-bar")).toBeVisible();
+  await skipGuidedTour(page);
   const currentCookie = await cookieHeader(page.context());
 
   const otherContext = await browser.newContext();
@@ -68,8 +93,7 @@ test("troca de senha mantém a sessão atual, encerra as demais e aceita a senha
     const revokedSession = await request.get(`${E2E_API_BASE_URL}/api/session`, { headers: { Cookie: otherCookie } });
     expect(revokedSession.status()).toBe(401);
 
-    await page.getByRole("button", { name: "Sair da conta" }).click();
-    await expect(page.getByRole("heading", { name: "Bem-vinda" })).toBeVisible();
+    await signOutAndWaitForClear(page);
     await signIn(page, E2E_USER.password);
     await expect(page.getByText("Não foi possível entrar. Confira o e-mail e a senha e tente novamente.")).toBeVisible();
     await signIn(page, changedPassword);

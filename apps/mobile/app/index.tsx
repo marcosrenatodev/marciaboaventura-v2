@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useRouter } from "expo-router";
 import { Text, View } from "react-native";
-import { AuthButton, AuthFrame, StatusMessage } from "@/AuthUi";
+import { AuthButton, AuthChoiceButton, AuthFrame, AuthOpening, StatusMessage } from "@/AuthUi";
 import { useAuth } from "@/auth";
 import { styles } from "@/theme";
 
@@ -10,21 +10,24 @@ export default function WelcomeScreen() {
   const { apiConfigured, checkingSession, connectionIssue, serviceMaintenance, checkServiceStatus, session, enterDemo } = useAuth();
 
   useEffect(() => { if (!checkingSession && session) router.replace("/(tabs)"); }, [checkingSession, router, session]);
-  if (checkingSession) return <AuthFrame title="Verificando acesso" subtitle="Só um momento." />;
+  if (checkingSession) return <AuthOpening />;
   if (session) return null;
 
   return (
-    <AuthFrame title="Bem-vinda" subtitle="Entre para acessar seu espaço de trabalho.">
+    <AuthFrame title="Acesse o escritório" subtitle="Entre para acessar seu espaço de trabalho.">
       {!apiConfigured && <StatusMessage>A API não está configurada. A conta e a configuração inicial ficam indisponíveis até definir EXPO_PUBLIC_API_URL.</StatusMessage>}
       {serviceMaintenance ? <>
         <StatusMessage>O sistema do escritório está em manutenção. Nenhuma operação nova foi aceita. Quando voltar, confira ações iniciadas pouco antes.</StatusMessage>
         <AuthButton label="Verificar se o sistema voltou" secondary onPress={() => void checkServiceStatus()} />
       </> : null}
       {apiConfigured && connectionIssue && !serviceMaintenance && <StatusMessage>Não foi possível verificar a sessão. Confira a conexão com a API e tente entrar novamente.</StatusMessage>}
-      <AuthButton label="Entrar com e-mail" onPress={() => router.push("/login")} disabled={!apiConfigured || serviceMaintenance} />
-      <AuthButton label="Primeira configuração do escritório" secondary onPress={() => router.push("/setup")} disabled={!apiConfigured || serviceMaintenance} />
-      <View style={styles.tight}>
-        <Text style={styles.small}>Quer conhecer o scaffold? A demonstração usa exemplos inventados, só nesta sessão, sem API ou dados salvos.</Text>
+      <AuthChoiceButton icon="log-in-outline" title="Entrar com e-mail" description="Acesse os dados do escritório com sua conta." onPress={() => router.push("/login")} disabled={!apiConfigured || serviceMaintenance} />
+      <AuthChoiceButton icon="business-outline" title="Primeira configuração do escritório" description="Configure o acesso inicial para sua equipe." onPress={() => router.push("/setup")} disabled={!apiConfigured || serviceMaintenance} />
+      <View style={styles.dividerRow} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+        <View style={styles.dividerLine} /><Text style={styles.dividerLabel}>ou</Text><View style={styles.dividerLine} />
+      </View>
+      <View style={styles.demoChoice}>
+        <Text style={styles.small}>Explore uma demonstração com exemplos inventados, somente nesta sessão e sem acesso à API.</Text>
         <AuthButton label="Explorar demonstração local" secondary onPress={() => { enterDemo(); router.replace("/(tabs)"); }} />
       </View>
     </AuthFrame>

@@ -11,6 +11,7 @@ import {
 const useSystemChrome = !process.env.CI;
 const includeWebKit = Boolean(process.env.CI || process.env.MARCIA_E2E_WEBKIT === "1");
 const authOnly = process.env.MARCIA_E2E_AUTH_ONLY === "1";
+const requestedWorkspaceTestMatch = process.env.MARCIA_E2E_WORKSPACE_TEST_MATCH;
 const authScenario = process.env.MARCIA_E2E_AUTH_SCENARIO;
 const authTestMatch = authScenario === "session-lifecycle" ? "**/zz-auth-session-lifecycle.spec.ts"
   : authScenario === "password-change" ? "**/zz-auth-password-change.spec.ts"
@@ -18,7 +19,7 @@ const authTestMatch = authScenario === "session-lifecycle" ? "**/zz-auth-session
   : authScenario === "email-limit" ? "**/zz-auth-email-limit.spec.ts"
     : authScenario === "ip-limit" ? "**/zz-auth-ip-limit.spec.ts"
       : "**/zz-auth-security.spec.ts";
-const workspaceTestMatch = authOnly ? authTestMatch : "**/workspace.spec.ts";
+const workspaceTestMatch = authOnly ? authTestMatch : requestedWorkspaceTestMatch ?? "**/workspace.spec.ts";
 
 export default defineConfig({
   testDir: "./e2e",

@@ -8,6 +8,8 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [],
+  // Cron invokes at most one due case per run; the D1 global slot adds a hard 10s minimum between court requests.
+  "triggers": { "crons": ["*/10 * * * *"] },
   "send_metrics": false,
   "logpush": false,
   "observability": {
@@ -44,6 +46,7 @@
     "AUTH_EMAIL_FROM": "nao-responda@example.com",
     "PASSWORD_RESET_ENABLED": "true",
     // Use "maintenance" to return 503 before any API request reaches D1/R2.
-    "SERVICE_MODE": "normal"
+    "SERVICE_MODE": "normal",
+    "COURT_SCHEDULER_ENABLED": "true"
   }
 }

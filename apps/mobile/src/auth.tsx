@@ -22,9 +22,76 @@ type AuthContextValue = {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 const maintenanceMessage = "O sistema do escritório está em manutenção temporária. Nenhuma operação nova foi aceita; quando voltar, confira ações iniciadas pouco antes.";
+const healthCheckTimeoutMs = 4_000;
+const sessionConfirmationTimeoutMs = 10_000;
+
+async function fetchHealth(apiUrl: string): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), healthCheckTimeoutMs);
+  try {
+    return await fetch(`${apiUrl}/health`, {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 function requiresTwoFactor(data: unknown) {
   return Boolean(data && typeof data === "object" && "twoFactorRedirect" in data && data.twoFactorRedirect === true);
+}
+
+function observeConfirmedSession(expectedEmail?: string) {
+  const sessionAtom = authClient.$store.atoms.session;
+  const normalizedExpectedEmail = expectedEmail?.trim().toLowerCase();
+  const hasConfirmedSession = () => {
+    const current = sessionAtom.get();
+    const currentEmail = current.data?.user?.email?.trim().toLowerCase();
+    return Boolean(
+      !current.error
+      && !current.isRefetching
+      && current.data?.session
+      && current.data?.user
+      && (!normalizedExpectedEmail || currentEmail === normalizedExpectedEmail),
+    );
+  };
+
+  let settled = false;
+  let refreshObserved = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let resolveConfirmation!: (confirmed: boolean) => void;
+  const promise = new Promise<boolean>((resolve) => { resolveConfirmation = resolve; });
+
+  function finish(confirmed: boolean) {
+    if (settled) return;
+    settled = true;
+    if (timeout) clearTimeout(timeout);
+    unsubscribe();
+    resolveConfirmation(confirmed);
+  }
+
+  function inspectSession() {
+    const current = sessionAtom.get();
+    if (current.isRefetching) {
+      refreshObserved = true;
+      return;
+    }
+    if (!refreshObserved) return;
+    finish(hasConfirmedSession());
+  }
+
+  const unsubscribe = sessionAtom.listen(inspectSession);
+  return {
+    wait() {
+      if (!settled && !timeout) timeout = setTimeout(() => finish(false), sessionConfirmationTimeoutMs);
+      // Better Auth emits its session signal during the mutation response. The
+      // listener is already attached, so this also catches a fast completed GET.
+      inspectSession();
+      return promise;
+    },
+    cancel() { finish(false); },
+  };
 }
 
 export function AuthProvider({ children }: PropsWithChildren) {
@@ -34,7 +101,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const checkServiceStatus = useCallback(async () => {
     if (!apiBaseUrl) return false;
     try {
-      const response = await fetch(`${apiBaseUrl}/health`, { headers: { Accept: "application/json" } });
+      const response = await fetchHealth(apiBaseUrl);
       if (!response.ok) return serviceMaintenanceRef.current;
       const status = await response.json() as { maintenanceMode?: unknown };
       const paused = status.maintenanceMode === true;
@@ -49,7 +116,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   useEffect(() => {
     let active = true;
     if (!apiBaseUrl) return () => { active = false; };
-    void fetch(`${apiBaseUrl}/health`, { headers: { Accept: "application/json" } })
+    void fetchHealth(apiBaseUrl)
       .then(async (response) => response.ok ? await response.json() as { maintenanceMode?: unknown } : null)
       .then((status) => {
         if (!active || !status) return;
@@ -89,12 +156,6 @@ function ConnectedAuth({ children }: PropsWithChildren) {
   const parent = useContext(AuthContext);
   if (!parent) throw new Error("ConnectedAuth precisa de AuthProvider");
 
-  async function confirmSession() {
-    await refetch({ query: { disableCookieCache: true } });
-    const current = authClient.$store.atoms.session.get();
-    return Boolean(!current.error && current.data?.session && current.data?.user);
-  }
-
   const missingSession = "O acesso foi aceito, mas a sessão não foi confirmada. Confira se o endereço do app e o da API usam o mesmo host e tente novamente.";
   const value: AuthContextValue = {
     ...parent,
@@ -102,31 +163,40 @@ function ConnectedAuth({ children }: PropsWithChildren) {
     checkingSession: isPending,
     session: data,
     signIn: async (email, password) => {
+      const sessionConfirmation = observeConfirmedSession(email);
       try {
         const result = await authClient.signIn.email({ email: email.trim(), password });
         if (result.error) {
+          sessionConfirmation.cancel();
           const maintenance = await parent.checkServiceStatus();
           return { error: maintenance ? maintenanceMessage : "Não foi possível entrar. Confira o e-mail e a senha e tente novamente.", twoFactorRequired: false };
         }
-        if (requiresTwoFactor(result.data)) return { error: null, twoFactorRequired: true };
-        return { error: await confirmSession() ? null : missingSession, twoFactorRequired: false };
+        if (requiresTwoFactor(result.data)) {
+          sessionConfirmation.cancel();
+          return { error: null, twoFactorRequired: true };
+        }
+        return { error: await sessionConfirmation.wait() ? null : missingSession, twoFactorRequired: false };
       } catch {
+        sessionConfirmation.cancel();
         const maintenance = await parent.checkServiceStatus();
         return { error: maintenance ? maintenanceMessage : "Não foi possível conectar à API. Verifique a conexão e tente novamente.", twoFactorRequired: false };
       }
     },
     verifySecondFactor: async (code, method) => {
+      const sessionConfirmation = observeConfirmedSession();
       try {
         const result = method === "totp"
           ? await authClient.twoFactor.verifyTotp({ code: code.trim() })
           : await authClient.twoFactor.verifyBackupCode({ code: code.trim() });
         if (result.error) {
+          sessionConfirmation.cancel();
           return await parent.checkServiceStatus()
             ? maintenanceMessage
             : "Código não aceito. Confira e tente novamente; códigos de recuperação só podem ser usados uma vez.";
         }
-        return await confirmSession() ? null : missingSession;
+        return await sessionConfirmation.wait() ? null : missingSession;
       } catch {
+        sessionConfirmation.cancel();
         return await parent.checkServiceStatus()
           ? maintenanceMessage
           : "Não foi possível confirmar o código. Verifique a conexão e tente novamente.";
@@ -180,10 +250,19 @@ function ConnectedAuth({ children }: PropsWithChildren) {
           return setupFailureMessage(response.status, body?.error, response.headers.get("Retry-After"), serviceMaintenance);
         }
 
-        const signInResult = await authClient.signIn.email({ email: email.trim(), password });
-        if (signInResult.error || requiresTwoFactor(signInResult.data) || !await confirmSession()) {
+        const sessionConfirmation = observeConfirmedSession(email);
+        let signInResult;
+        try {
+          signInResult = await authClient.signIn.email({ email: email.trim(), password });
+        } catch (error) {
+          sessionConfirmation.cancel();
+          throw error;
+        }
+        if (signInResult.error || requiresTwoFactor(signInResult.data)) {
+          sessionConfirmation.cancel();
           return "Conta criada. Abra a tela Entrar e use o e-mail e a senha que acabou de cadastrar.";
         }
+        if (!await sessionConfirmation.wait()) return "Conta criada. Abra a tela Entrar e use o e-mail e a senha que acabou de cadastrar.";
         return null;
       } catch {
         return setupTransportFailureMessage(await parent.checkServiceStatus());

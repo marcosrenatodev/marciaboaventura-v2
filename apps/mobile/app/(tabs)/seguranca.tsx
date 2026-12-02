@@ -1,6 +1,7 @@
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { SecretTextInput } from "@/components/SecretTextInput";
 import { TotpEnrollmentQr } from "@/components/TotpEnrollmentQr";
+import { ProfessionalOabCard } from "@/components/ProfessionalOabCard";
 import { useCallback, useState } from "react";
 import { useFocusEffect, useRouter } from "expo-router";
 import { Platform, Pressable, Text, View } from "react-native";
@@ -205,7 +206,9 @@ export default function AccountSecurityScreen() {
   }
 
   return (
-    <Screen title="Segurança da conta" subtitle="Proteja o acesso ao escritório com um código temporário e mantenha códigos de recuperação em local seguro.">
+    <Screen eyebrow="Conta" title="Segurança da conta" subtitle="Proteja o acesso ao escritório com um código temporário e mantenha códigos de recuperação em local seguro.">
+      {api.sessionInfo ? <ProfessionalOabCard key={session?.user.id}
+        saved={api.sessionInfo.professionalOab ?? null} save={api.saveProfessionalOab} /> : null}
       <Card>
         <Heading>Proteção em duas etapas</Heading>
         <Text style={styles.text}>{enabled ? "Ativa: além da senha, o app pede um código do autenticador ou um código de recuperação ao entrar." : "Desativada: o acesso depende apenas da senha. Você pode ativá-la com qualquer app compatível com códigos TOTP."}</Text>

@@ -32,12 +32,21 @@ async function ensureSyntheticOwner(request: APIRequestContext) {
 }
 
 async function signIn(page: Page, password: string) {
-  await page.goto("/");
-  await page.getByRole("heading", { name: "Bem-vinda" }).waitFor();
-  await page.getByRole("button", { name: "Entrar com e-mail" }).click();
+  await page.goto("/login");
+  await page.getByRole("heading", { name: "Entrar" }).waitFor();
   await page.getByRole("textbox", { name: "E-mail" }).fill(E2E_USER.email);
   await page.getByRole("textbox", { name: "Senha", exact: true }).fill(password);
   await page.getByRole("button", { name: "Entrar" }).click();
+}
+
+async function skipGuidedTour(page: Page) {
+  const tour = page.getByTestId("guided-tour-card");
+  await tour.waitFor({ state: "visible", timeout: 1_500 }).catch(() => undefined);
+  const skip = page.getByRole("button", { name: "Pular tour" });
+  if (await skip.isVisible().catch(() => false)) {
+    await skip.click();
+    await expect(tour).toHaveCount(0);
+  }
 }
 
 async function enableSyntheticMfa(page: Page, password: string) {
@@ -121,6 +130,7 @@ test("email recovery stays generic, consumes one reset link, revokes the previou
   await ensureSyntheticOwner(request);
   await signIn(page, E2E_USER.password);
   await expect(page.getByTestId("workspace-session-bar")).toBeVisible();
+  await skipGuidedTour(page);
   const authenticatorSecret = await enableSyntheticMfa(page, E2E_USER.password);
   const previousCookies = await page.context().cookies(E2E_API_BASE_URL);
   const previousCookieHeader = previousCookies.map(({ name, value }) => `${name}=${value}`).join("; ");

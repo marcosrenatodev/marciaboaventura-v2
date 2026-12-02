@@ -1,10 +1,14 @@
-import { isValidCnjCaseNumber } from "../../../../packages/contracts/src/index";
+import type { z } from "zod";
+import { DjenPublicationDetailsSchema, isValidCnjCaseNumber } from "../../../../packages/contracts/src/index";
 
 export type DjenPublication = {
   sourceHash: string;
   tribunalCode: string | null;
   communicationType: string | null;
   availableOn: string | null;
+  details?: z.infer<typeof DjenPublicationDetailsSchema>;
+  deadlineSourceInactive?: true;
+  deadlineMention?: { startOn: string; earlyReadingQualification: boolean };
 };
 
 export type DjenEnvironment = "homologation" | "production";
@@ -137,6 +141,51 @@ function retryAfterSeconds(response: Response): number | null {
   return Math.min(3600, Math.max(1, Math.ceil((date - Date.now()) / 1000)));
 }
 
+// Extract a single explicit civil date and its known qualifier.
+function extractDeadlineMention(text: unknown): DjenPublication["deadlineMention"] {
+  if (typeof text !== "string" || text.length > 16_000) return undefined;
+  const matches = [...text.matchAll(/Início do prazo\s*:\s*(\d{2})\/(\d{2})\/(\d{4})(?!\d)([^.\n<]*)/giu)];
+  if (matches.length !== 1) return undefined;
+  const [, day, month, year, qualifier] = matches[0]!;
+  const iso = `${year}-${month}-${day}`;
+  try {
+    if (year === "0000" || dateOnly(iso) !== iso) return undefined;
+  } catch { return undefined; }
+  return {
+    startOn: iso,
+    earlyReadingQualification: /salvo.{0,80}leitura antecipada.{0,40}projudi/iu.test(qualifier ?? ""),
+  };
+}
+
+function publicationDetails(item: Record<string, unknown>): DjenPublication["details"] {
+  const text = typeof item.texto === "string" ? item.texto.trim() : "";
+  const details: NonNullable<DjenPublication["details"]> = {};
+  if (text) {
+    details.excerpt = text.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+    details.excerptTruncated = text.length > 4000;
+    const cited = details.excerpt.match(/referente ao movimento\s*\(seq\.\s*(\d{1,12})\)\s+([^<>]{1,240}?)\s*\((\d{2})\/(\d{2})\/(\d{4})\)/iu);
+    if (cited) {
+      const [, sequence, title, day, month, year] = cited;
+      const movement = DjenPublicationDetailsSchema.shape.movement.safeParse({
+        sequence, title: title?.replace(/\s+/g, " ").trim(), occurredOn: `${year}-${month}-${day}`,
+      });
+      if (movement.success && movement.data) details.movement = movement.data;
+    }
+  }
+  const courtUnit = nonEmptyString(item, "nomeOrgao", 250);
+  const caseClass = nonEmptyString(item, "nomeClasse", 250);
+  const documentType = nonEmptyString(item, "tipoDocumento", 120);
+  const number = item.numeroComunicacao;
+  const communicationNumber = typeof number === "number" && Number.isSafeInteger(number) ? String(number) : number;
+  if (courtUnit) details.courtUnit = courtUnit;
+  if (caseClass) details.caseClass = caseClass;
+  if (documentType) details.documentType = documentType;
+  if (typeof communicationNumber === "string" && /^\d{1,24}$/.test(communicationNumber)) {
+    details.communicationNumber = communicationNumber;
+  }
+  return Object.keys(details).length > 0 ? details : undefined;
+}
+
 function parsePublication(value: unknown, expectedProcessNumber: string): DjenPublication {
   const item = asRecord(value);
   if (!item) throw new DjenProviderError("invalid_response");
@@ -152,7 +201,13 @@ function parsePublication(value: unknown, expectedProcessNumber: string): DjenPu
   const availableOn = aliasedDate(item, ["data_disponibilizacao", "dataDisponibilizacao"], 64);
   const tribunalCode = nonEmptyString(item, "siglaTribunal", 24);
   const communicationType = nonEmptyString(item, "tipoComunicacao", 120);
+  const inactive = item.ativo === false || Boolean(item.data_cancelamento);
+  const deadlineMention = inactive ? undefined : extractDeadlineMention(item.texto);
+  const details = publicationDetails(item);
   return {
+    ...(details ? { details } : {}),
+    ...(deadlineMention ? { deadlineMention } : {}),
+    ...(inactive ? { deadlineSourceInactive: true as const } : {}),
     sourceHash,
     tribunalCode,
     communicationType,
@@ -160,11 +215,11 @@ function parsePublication(value: unknown, expectedProcessNumber: string): DjenPu
   };
 }
 
-async function fetchDjenPage(url: URL, fetcher: typeof fetch) {
+async function fetchDjenPage(url: URL, fetcher: typeof fetch, userAgent: string) {
   let response: Response;
   try {
     response = await fetcher(url, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", "User-Agent": userAgent },
       signal: AbortSignal.timeout(10_000),
       redirect: "manual",
     });
@@ -193,13 +248,14 @@ export async function fetchDjenPublications(
   processNumber: string,
   environment: DjenEnvironment,
   fetcher: typeof fetch = fetch,
+  userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 ): Promise<{ items: DjenPublication[]; remainingRequests: number | null }> {
   const digits = normalizedProcessNumber(processNumber);
   if (digits.length !== 20) throw new DjenProviderError("invalid_response");
 
   const url = new URL(hosts[environment]);
   url.searchParams.set("numeroProcesso", digits);
-  const result = await fetchDjenPage(url, fetcher);
+  const result = await fetchDjenPage(url, fetcher, userAgent);
   return { items: result.items.map((item) => parsePublication(item, digits)), remainingRequests: result.remainingRequests };
 }
 
@@ -207,6 +263,7 @@ export async function discoverDjenCases(
   query: { oabNumber: string; oabState: string; startDate: string; endDate: string; page: number },
   environment: DjenEnvironment,
   fetcher: typeof fetch = fetch,
+  userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 ) {
   const pageSize = 5;
   const number = query.oabNumber.replace(/^0+/, "");
@@ -220,7 +277,7 @@ export async function discoverDjenCases(
     itensPorPagina: String(pageSize),
   }).toString();
 
-  const result = await fetchDjenPage(url, fetcher);
+  const result = await fetchDjenPage(url, fetcher, userAgent);
   if (result.status !== "success" || result.items.length > pageSize) throw new DjenProviderError("invalid_response");
   const sourceCount = typeof result.count === "number" && Number.isSafeInteger(result.count) && result.count >= 0 ? result.count : null;
   const cases = new Map<string, { caseNumber: string; tribunalCode: string; availableOn: string }>();

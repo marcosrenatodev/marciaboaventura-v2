@@ -13,6 +13,9 @@ export const matters = [
 const initialTasks = [
   { id: "task-a", title: "Separar documentos para a reunião", detail: "Assunto de exemplo B", done: false },
   { id: "task-b", title: "Revisar a minuta de contrato", detail: "Assunto de exemplo A", done: false },
+  { id: "task-d", title: "Confirmar os documentos recebidos", detail: "Assunto de exemplo B", done: false },
+  { id: "task-e", title: "Organizar perguntas para a conversa", detail: "Assunto de exemplo C", done: false },
+  { id: "task-f", title: "Separar pontos para a reunião", detail: "Assunto de exemplo C", done: false },
   { id: "task-c", title: "Preparar a pauta da conversa", detail: "Assunto de exemplo C", done: true },
 ];
 

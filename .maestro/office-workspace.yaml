@@ -24,7 +24,7 @@ appId: ${APP_ID}
           timeout: 1000
 - extendedWaitUntil:
     visible:
-      text: "Bem-vinda"
+      text: "Acesse o escritório"
     timeout: 60000
 - tapOn: "Entrar com e-mail"
 - tapOn: "E-mail"
@@ -250,9 +250,9 @@ appId: ${APP_ID}
 - assertVisible: "Assunto: E2E Example Matter"
 - assertVisible: "Cadastro manual. Nenhum tribunal foi consultado."
 - scrollUntilVisible:
-    element: "Anotações e contatos: 0000000-04.9999.8.16.0001"
+    element: "Nova anotação"
     direction: DOWN
-- tapOn: "Anotações e contatos: 0000000-04.9999.8.16.0001"
+- tapOn: "Nova anotação"
 - tapOn: "Nova anotação interna do processo"
 - inputText: "E2E Internal Note"
 - hideKeyboard
@@ -266,32 +266,29 @@ appId: ${APP_ID}
 - assertVisible: "Anotação salva no histórico do processo."
 - assertVisible: "E2E Internal Note"
 - scrollUntilVisible:
-    element: "Acompanhamento de publicações do DJEN: 0000000-04.9999.8.16.0001"
-    direction: DOWN
-- tapOn: "Acompanhamento de publicações do DJEN: 0000000-04.9999.8.16.0001"
-- scrollUntilVisible:
-    element: "Consultar publicações agora"
-    direction: DOWN
-- tapOn: "Consultar publicações agora"
+    element: "Atualizar processo"
+    direction: UP
+- tapOn: "Atualizar processo"
 - scrollUntilVisible:
     element: "Comunicado sintético para teste"
     direction: DOWN
 - assertVisible: "Comunicado sintético para teste"
-- assertVisible: "Pendente de conferência interna"
+- assertVisible: "Pendente de conferência"
+- tapOn: "Comunicado sintético para teste"
 - scrollUntilVisible:
     element: "Marcar publicação como conferida"
     direction: DOWN
 - tapOn: "Marcar publicação como conferida"
-- assertVisible: "Revisão interna concluída"
+- assertVisible: "Conferida"
 - scrollUntilVisible:
-    element: "Marcada como conferida internamente. Isso não confirma ciência nem prazo processual."
-    direction: DOWN
-- assertVisible: "Marcada como conferida internamente. Isso não confirma ciência nem prazo processual."
+    element: "Marcada como conferida internamente."
+    direction: UP
+- assertVisible: "Marcada como conferida internamente."
 - scrollUntilVisible:
     element: "Voltar para pendentes de conferência"
-    direction: UP
+    direction: DOWN
 - tapOn: "Voltar para pendentes de conferência"
-- assertVisible: "Pendente de conferência interna"
+- assertVisible: "Pendente de conferência"
 - tapOn: "Agenda"
 - assertVisible: "Agenda e tarefas"
 - tapOn:
@@ -702,7 +699,7 @@ appId: ${APP_ID}
           end: "50%, 95%"
 - assertVisible: "Recibo exportado. Ele inclui dados da conta; compartilhe somente com quem deve receber."
 - tapOn: "Sair"
-- assertVisible: "Bem-vinda"
+- assertVisible: "Acesse o escritório"
 - tapOn: "Entrar com e-mail"
 - tapOn: "E-mail"
 - inputText: "marcia-e2e@example.test"

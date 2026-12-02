@@ -1,16 +1,17 @@
 # Márcia — site e plataforma jurídica
 
-Este repositório mantém o site institucional público no diretório raiz e inicia, em aplicações separadas, uma plataforma de produtividade jurídica para Márcia. O site não recebe dados de clientes; o produto autenticado não é publicado no GitHub Pages.
+Este repositório mantém o site institucional público no diretório raiz e inicia, em aplicações separadas, uma plataforma de produtividade jurídica para Márcia. O site não recebe dados de clientes; o produto autenticado tem publicação própria no subdomínio app.
 
 ## Estado atual
 
-- `src/`: site institucional Vite/React original e a demonstração fictícia `/escritorio`. Essa rota é pública, usa exemplos em memória e não oferece controle de acesso; ela será publicada junto com o site quando `main` disparar Pages.
+- `src/`: site institucional Vite/React original e a demonstração fictícia `/escritorio`. Essa rota é pública, usa exemplos em memória e não oferece controle de acesso; ela é publicada junto com o site estático.
 - `apps/mobile/`: app Expo/React Native em TypeScript para Web, Android e iOS. O app tem login/setup owner e fluxos persistentes de assuntos, processos manuais, tarefas, compromissos, financeiro simples e pesquisa jurídica guiada.
 - `apps/api/`: Cloudflare Worker + D1 local com Better Auth e endpoints de domínio protegidos por tenant.
 - `packages/contracts/`: contratos TypeScript/Zod compartilhados.
 - `docs/PLANO_EXECUCAO_MARCIA.md`: visão completa, estado, decisões e próximo passo de execução.
+- [Padrão visual e de interação do app](docs/plano/12_REESTRUTURACAO_VISUAL_LOVABLE.md): Clearpath/Lovable orienta composição, controles e navegação. O site institucional define logo, paleta e tipografia editorial. As jornadas conectadas do MVP são a referência funcional.
 
-Esta é uma primeira fatia funcional, ainda não um produto pronto para dados de clientes. A pesquisa jurídica é guiada por portais oficiais; o conector DJEN permanece desligado, e não há monitoramento automático nem cálculo de prazo. As telas de Drive/OneDrive, OAuth/importação local e manifestação eletrônica têm implementação inicial, mas não foram conectadas a contas reais; a busca não coleta jurisprudência, e chat de IA ainda não foi implementado. Use apenas dados inventados até concluir revisão de segurança e ativar provedores com credenciais adequadas. Os ZIPs fornecidos contêm informação jurídica/pessoal e não devem ser copiados para código, prompt, screenshot, fixture ou teste.
+Esta é uma primeira fatia funcional, ainda não um produto liberado para uso geral com dados de clientes. O app tem adapter DataJud/CNJ de consulta somente leitura, persistência D1 e linha do tempo para TJPR/TJSC/TJRS/TRF4; consulta manual exige configuração local e o polling é opt-in, desligado por padrão. A única tentativa controlada à fonte em 23/11/2026 falhou antes de retornar dados e não foi repetida. O conector DJEN permanece desligado; a pesquisa jurídica abre portais oficiais, sem coletar jurisprudência; chat de IA ainda não foi implementado. O E2E usa exclusivamente dados sintéticos e força DataJud desligado, mesmo quando a API local tem chave configurada. O OAuth real de Drive/OneDrive e o fluxo de assinatura aguardam validação com contas/sandbox. Os ZIPs fornecidos contêm informação jurídica/pessoal e não devem ser copiados para código, prompt, screenshot, fixture ou teste.
 
 ## Requisitos e instalação
 
@@ -33,13 +34,20 @@ pnpm test
 pnpm build
 ```
 
-O workflow `pages.yml` continua publicando somente o build do site raiz no GitHub Pages.
+O site público roda no Worker `marcia-institucional`, com domínio raiz e `www`. O arquivo `wrangler.jsonc` publica apenas `dist/`. Para publicar manualmente a partir da raiz:
+
+```sh
+pnpm build
+pnpm --filter @marcia/api exec wrangler deploy --config ../../wrangler.jsonc
+```
+
+O workflow `institutional.yml` pode publicar a `main`. Configure a variável `CLOUDFLARE_ACCOUNT_ID` e o secret `CLOUDFLARE_INSTITUTIONAL_API_TOKEN` no ambiente GitHub `institutional-production`. Use um token com permissão para editar Workers na conta e acesso à zona dos domínios configurados. Depois de verificar a primeira execução manual em Actions, configure a variável do repositório `INSTITUTIONAL_AUTO_DEPLOY=true` para ativar os pushes automáticos filtrados por caminho. O app continua com release separado.
 
 ### App Expo
 
 O comando `pnpm run dev` na raiz inicia apenas o site público Vite em `http://localhost:3000`; `/escritorio` é uma demonstração fictícia e não mostra o app privado. Para executar o produto localmente, use dois terminais na raiz do repositório.
 
-1. A configuração local já foi preparada neste checkout: `apps/api/.dev.vars` contém secrets aleatórios apenas para desenvolvimento, e `apps/mobile/.env.local` aponta para `http://127.0.0.1:8787`. Os dois arquivos são ignorados pelo Git. Em uma instalação nova, copie os `.example` correspondentes e substitua os placeholders conforme [apps/api/README.md](apps/api/README.md); nunca use esses valores para produção.
+1. A configuração local já foi preparada neste checkout: `apps/api/.dev.vars` contém secrets aleatórios apenas para desenvolvimento, e `apps/mobile/.env.local` aponta para `http://localhost:8787`. Os dois arquivos são ignorados pelo Git. Em uma instalação nova, copie os `.example` correspondentes e substitua os placeholders conforme [apps/api/README.md](apps/api/README.md); nunca use esses valores para produção.
 2. No **Terminal 1**, aplique as migrations locais e mantenha a API em execução:
 
 ```sh
@@ -53,7 +61,7 @@ pnpm --filter @marcia/api dev
 pnpm --filter @marcia/mobile web
 ```
 
-4. Abra `http://127.0.0.1:8081` no navegador. Use o mesmo host (`127.0.0.1`) no app e na API para que o navegador mantenha o cookie de sessão. Se o Expo escolher outra porta, ajuste `WEB_ORIGIN` em `apps/api/.dev.vars` e reinicie o Wrangler. Na primeira visita, escolha **Primeira configuração do escritório**. Use o valor de `SETUP_OWNER_TOKEN` do arquivo local `apps/api/.dev.vars` junto com nome, e-mail e senha.
+4. Abra `http://localhost:8081` no navegador. Use `localhost` tanto no app quanto na API para que o navegador mantenha o cookie de sessão. Se o Expo escolher outra porta, ajuste `WEB_ORIGIN` em `apps/api/.dev.vars` e reinicie o Wrangler. Na primeira visita, escolha **Primeira configuração do escritório**. Use o valor de `SETUP_OWNER_TOKEN` do arquivo local `apps/api/.dev.vars` junto com nome, e-mail e senha.
 
 Essa execução usa Worker/D1 local. Ela não acessa tribunais, Google, Microsoft ou redes sociais e não publica nada. Se o objetivo for apenas ver o site público, aí sim use `pnpm run dev` e abra `http://localhost:3000`.
 
@@ -95,7 +103,7 @@ O ensaio sintético `pnpm backup:drill` passou em 18/11: exportou/importou uma D
 
 ### Consulta avulsa ao DataJud
 
-Na raiz, execute `pnpm datajud:consulta "NÚMERO_CNJ"` com um número público válido, com ou sem pontuação. O comando identifica TJPR, TJSC, TJRS ou TRF4 pelos dígitos do CNJ, faz uma única pesquisa e mostra um resumo no terminal. A chave pública vem de `.local/datajud-public-key`, ignorado pelo Git, ou da [Wiki oficial do CNJ](https://datajud-wiki.cnj.jus.br/api-publica/acesso/) quando o arquivo não existe. Se a chave girar ou a Wiki bloquear a leitura automatizada, abra a página oficial e salve só o valor vigente nesse arquivo.
+Na raiz, execute `pnpm datajud:consulta --cached-key "NÚMERO_CNJ"` com número público válido, com ou sem pontuação. O comando identifica TJPR, TJSC, TJRS ou TRF4 pelos dígitos do CNJ, faz uma única pesquisa e mostra um resumo sanitizado no terminal. `--cached-key` falha fechado se `.local/datajud-public-key` não existir, evitando que uma execução combine busca de chave externa e consulta de processo. A chave pública vem da página oficial do CNJ; mantenha-a fora do bundle do app e não a confunda com credencial OAB. Cada chamada real deve usar User-Agent de navegador e intervalo mínimo de 10 segundos em relação a qualquer outra chamada judicial.
 
 Use apenas como diagnóstico avulso, dentro do [termo de uso do DataJud](https://datajud-wiki.cnj.jus.br/api-publica/termo-uso/). A consulta não cadastra processos, não grava a resposta no app e não valida prazos.
 
@@ -107,7 +115,7 @@ pnpm --filter @marcia/contracts typecheck
 
 ## CI e testes
 
-`.github/workflows/ci.yml` valida PRs e pode ser iniciado manualmente; não roda a suíte no push para `main`, para evitar minutos duplicados. Inclui lint, testes do site e da API (`pnpm test:api`), builds e Playwright E2E em Chromium desktop/mobile, site público e WebKit mobile no runner hospedado. `.github/workflows/native-e2e.yml` é manual. `pnpm e2e:auth` roda MFA, logout, renovação/expiração de sessão, troca autenticada e redefinição de senha em Chromium desktop e viewport móvel, mais cenários de limite por e-mail/IP, recriando D1 para cada execução; a redefinição usa uma caixa postal sintética em memória, ativada somente no Worker local loopback, e desliga screenshot/vídeo/trace. Cobre revogação de sessão no logout, troca e reset de senha; sessões vencidas; senha antiga/nova e limites 11/12/129 no reset; link usado/expirado; token inválido; MFA após reset e `Retry-After` consistente. O script apaga o banco temporário e os artefatos sensíveis ao terminar. A rodada atual passou 10/10; não envia e-mail real. Para evitar conflito com sessão Expo em 8082/8083, os endereços locais aceitam override, por exemplo `MARCIA_E2E_WEB_BASE_URL=http://127.0.0.1:28082 MARCIA_E2E_SITE_BASE_URL=http://127.0.0.1:23101 pnpm e2e:auth`; API/OAuth também aceitam `MARCIA_E2E_API_BASE_URL` e `MARCIA_E2E_OAUTH_BASE_URL`. A suíte Web principal local mais recente passou 5/5: app renderizado em Chromium desktop, viewport móvel Chromium, manutenção e site público; a execução nativa Android continua pendente. iOS está adiado até uma sessão futura escolhida manualmente — não selecionar `ios` ou `all`. `.github/workflows/pages.yml` continua publicando somente o site público raiz em push a `main`, sem publicar app/API. Comandos locais: `pnpm test:api`, `bash scripts/e2e-web.sh`, `pnpm e2e:auth` e `pnpm typecheck:e2e`.
+`.github/workflows/ci.yml` valida PRs e pode ser iniciado manualmente; não roda a suíte no push para `main`, para evitar minutos duplicados. Inclui lint, testes do site e da API (`pnpm test:api`), builds e Playwright E2E em Chromium desktop/mobile, site público e WebKit mobile no runner hospedado. `.github/workflows/native-e2e.yml` é manual. `pnpm e2e:auth` roda MFA, logout, renovação/expiração de sessão, troca autenticada e redefinição de senha em Chromium desktop e viewport móvel, mais cenários de limite por e-mail/IP, recriando D1 para cada execução; a redefinição usa uma caixa postal sintética em memória, ativada somente no Worker local loopback, e desliga screenshot/vídeo/trace. Cobre revogação de sessão no logout, troca e reset de senha; sessões vencidas; senha antiga/nova e limites 11/12/129 no reset; link usado/expirado; token inválido; MFA após reset e `Retry-After` consistente. O script apaga o banco temporário e os artefatos sensíveis ao terminar. A rodada atual passou 10/10; não envia e-mail real. Para evitar conflito com sessão Expo em 8082/8083, os endereços locais aceitam override, por exemplo `MARCIA_E2E_WEB_BASE_URL=http://127.0.0.1:28082 MARCIA_E2E_SITE_BASE_URL=http://127.0.0.1:23101 pnpm e2e:auth`; API/OAuth também aceitam `MARCIA_E2E_API_BASE_URL` e `MARCIA_E2E_OAUTH_BASE_URL`. A suíte Web principal local mais recente passou 5/5: app renderizado em Chromium desktop, viewport móvel Chromium, manutenção e site público; a execução nativa Android continua pendente. iOS está adiado até uma sessão futura escolhida manualmente — não selecionar `ios` ou `all`. Comandos locais: `pnpm test:api`, `bash scripts/e2e-web.sh`, `pnpm e2e:auth` e `pnpm typecheck:e2e`.
 
 O job mobile também executa `pnpm check:brand-parity`, que compara marsala/dourados semânticos do tema Expo com `src/index.css` e verifica que o PNG MB é idêntico ao asset institucional.
 

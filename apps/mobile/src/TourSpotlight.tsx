@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AccessibilityInfo, Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type HostInstance } from "react-native";
+import { AccessibilityInfo, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type HostInstance } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ActionButton } from "@/components/Ui";
 import { useTourAnchorRegistry, useTourAnchorVersion, type TourRect } from "@/TourAnchors";
-import { colors, styles } from "@/theme";
+import { colors, radii, shadows, space, styles } from "@/theme";
 
 type SpotlightStep = {
   screenId: string;
@@ -16,7 +16,7 @@ type SpotlightStep = {
 type TourTarget = { id: string; action?: string };
 
 const tourTargets: Record<string, TourTarget[]> = {
-  today: [{ id: "today.workspace-search" }],
+  today: [{ id: "today.new-task" }],
   cases: [
     { id: "cases.tribunal", action: "Selecione o tribunal ou use + Outro tribunal para informar um nome." },
     { id: "cases.new-process", action: "Abra o cadastro pelo botão do topo; ele não salva nada sozinho." },
@@ -137,7 +137,6 @@ export function TourSpotlight({
   const { width, height, fontScale } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const rootRef = useRef<HostInstance | null>(null);
-  const ensureAttempted = useRef(new Set<string>());
   const readyCallbackRef = useRef(onSpotlightReady);
   const lastReadyTargetKey = useRef<string | null>(null);
   const [rootSize, setRootSize] = useState({ width, height });
@@ -170,21 +169,18 @@ export function TourSpotlight({
 
   useEffect(() => {
     let cancelled = false;
-    const missingTimer = setTimeout(() => {
-      if (!cancelled) setMissingKey(targetKey);
-    }, 900);
-
     const updateGeometry = async () => {
       if (!selectedTarget || !registration) return;
-      if (!ensureAttempted.current.has(targetKey)) {
-        ensureAttempted.current.add(targetKey);
-        await registration.ensureVisible();
-      }
+      // The authenticated screen and its ScrollView can report layout after
+      // the tour has mounted. Recheck on anchor/layout/scroll notifications so
+      // an early zero-height measurement does not strand the target offscreen.
+      await registration.ensureVisible();
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       if (cancelled) return;
       const [root, target] = await Promise.all([measureInWindow(rootRef), registration.measure()]);
       if (cancelled) return;
       if (!validRect(root) || !validRect(target)) return;
+      if (!intersect(root, target)) return;
       const next: MeasuredBox = {
         key: targetKey,
         x: target.x - root.x,
@@ -192,17 +188,20 @@ export function TourSpotlight({
         width: target.width,
         height: target.height,
       };
-      setRootSize({ width: root.width, height: root.height });
+      setRootSize((previous) => previous.width === root.width && previous.height === root.height ? previous : { width: root.width, height: root.height });
       setGeometry((previous) => previous?.key === targetKey && sameRect(previous, next) ? previous : next);
-      setMissingKey((previous) => previous === targetKey ? null : previous);
     };
     void updateGeometry();
 
     return () => {
       cancelled = true;
-      if (missingTimer) clearTimeout(missingTimer);
     };
   }, [height, insets.bottom, insets.top, registryVersion, registration, selectedTarget, targetKey, width]);
+
+  useEffect(() => {
+    const missingTimer = setTimeout(() => setMissingKey(spotlightReady ? null : targetKey), spotlightReady ? 0 : 2_500);
+    return () => clearTimeout(missingTimer);
+  }, [spotlightReady, targetKey]);
 
   useEffect(() => {
     if (!spotlightReady || !geometry || geometry.key !== targetKey || lastReadyTargetKey.current === targetKey) return;
@@ -227,11 +226,11 @@ export function TourSpotlight({
     setCardBox((previous) => previous?.key === targetKey && sameRect(previous, next) ? previous : next);
   };
 
-  const maskColor = "rgba(31, 20, 23, 0.45)";
+  const maskColor = colors.overlay;
   // Minimized: no mask/blur, so the person can fill the highlighted field; a small chip resumes the guide.
   if (minimizedKey === targetKey) {
     return <View pointerEvents="box-none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
-      <View testID="guided-tour-minimized" style={{ position: "absolute", right: 16, bottom: compact ? 92 + insets.bottom : 24, flexDirection: "row", gap: 8, alignItems: "center", backgroundColor: colors.paper, borderRadius: 999, borderWidth: 1, borderColor: colors.goldDark, paddingLeft: 14, paddingRight: 6, paddingVertical: 4, shadowColor: "#241b1d", shadowOpacity: 0.18, shadowRadius: 12, shadowOffset: { width: 0, height: 4 }, elevation: 8 }}>
+      <View testID="guided-tour-minimized" style={[tourStyles.minimized, { bottom: compact ? 92 + insets.bottom : space.xl }]}>
         <Text style={[styles.small, { color: colors.ink }]}>{isScreenGuide ? "Ajuda" : `Tour ${stepIndex + 1}/${totalSteps}`}</Text>
         <ActionButton compact label="Continuar tour" accessibilityHint="Reabre a explicação desta tela." onPress={() => setMinimizedKey(null)} />
       </View>
@@ -252,17 +251,17 @@ export function TourSpotlight({
       <View accessible={false} importantForAccessibility="no-hide-descendants" pointerEvents="none" testID="guided-tour-mask-bottom" style={{ position: "absolute", top: aperture.y + aperture.height, left: 0, width: rootSize.width, height: Math.max(0, rootSize.height - aperture.y - aperture.height), backgroundColor: maskColor }} />
       <View accessible={false} importantForAccessibility="no-hide-descendants" pointerEvents="none" testID="guided-tour-spotlight"
         accessibilityLabel={`Destaque: ${selectedTarget?.id ?? step.screenId}`}
-        style={{ position: "absolute", left: aperture.x, top: aperture.y, width: aperture.width, height: aperture.height, borderRadius: 12, borderWidth: 3, borderColor: colors.gold, backgroundColor: "transparent", shadowColor: colors.goldDark, shadowOpacity: 0.5, shadowRadius: 9, elevation: 8 }} />
+        style={[tourStyles.spotlight, { left: aperture.x, top: aperture.y, width: aperture.width, height: aperture.height }]} />
     </> : null}
 
     <View testID={isScreenGuide ? "guided-screen-card" : "guided-tour-card"} nativeID="guided-tour-instruction"
       onLayout={onCardLayout}
-      style={{ position: "absolute", ...(placement ? { left: placement.x, top: placement.y, width: placement.width, maxHeight: placement.maxHeight } : { left: 12, right: 12, bottom: compact ? 84 + insets.bottom : 16, maxWidth: 560, maxHeight: "70%" }), overflow: "hidden", borderRadius: 20, borderWidth: 1, borderColor: colors.goldDark, backgroundColor: colors.paper, padding: 16, gap: 10, shadowColor: "#241b1d", shadowOpacity: 0.22, shadowRadius: 18, shadowOffset: { width: 0, height: 6 }, elevation: 12 }}>
+      style={[tourStyles.card, placement ? { left: placement.x, top: placement.y, width: placement.width, maxHeight: placement.maxHeight } : { left: space.md, right: space.md, bottom: compact ? 84 + insets.bottom : space.md, maxWidth: 560, maxHeight: "70%" }]}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
         <Text accessibilityLiveRegion="polite" style={styles.eyebrow}>{isScreenGuide ? "AJUDA DESTA TELA" : `ETAPA ${stepIndex + 1} DE ${totalSteps}`}</Text>
         <Pressable accessibilityRole="button" accessibilityLabel={isScreenGuide ? "Fechar guia desta tela" : "Fechar e continuar depois"} accessibilityHint={isScreenGuide ? "Fecha esta orientação. Ela não aparecerá automaticamente de novo." : "Guarda esta etapa e fecha a explicação por enquanto."}
           onPress={onClose} onFocus={() => setCardFocus(true)} onBlur={() => setCardFocus(false)}
-          style={({ pressed }) => [{ minHeight: 48, minWidth: 48, justifyContent: "center", paddingHorizontal: 8, borderRadius: 10 }, cardFocus && styles.focused, pressed && styles.pressed]}>
+          style={({ pressed }) => [tourStyles.close, cardFocus && styles.focused, pressed && styles.pressed]}>
           <Text style={{ color: colors.wine, fontSize: 14, fontWeight: "700", textAlign: "right" }}>Fechar</Text>
         </Pressable>
       </View>
@@ -275,7 +274,7 @@ export function TourSpotlight({
         <Text style={styles.strong}>Para conferir</Text>
         <Text style={styles.small}>{step.limit}</Text>
         {targetPending ? <Text accessibilityLiveRegion="polite" style={styles.small}>Localizando o item desta tela…</Text> : null}
-        {targetMissing ? <Text accessibilityLiveRegion="assertive" style={[styles.small, { color: colors.error }]}>Não localizei o item para destacar. A tela continua disponível; tente localizar novamente ou feche esta orientação.</Text> : null}
+        {targetMissing ? <Text accessibilityLiveRegion="assertive" style={styles.error}>Não localizei o item para destacar. A tela continua disponível; tente localizar novamente ou feche esta orientação.</Text> : null}
         {message ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{message}</Text> : null}
       </ScrollView>
 
@@ -283,7 +282,7 @@ export function TourSpotlight({
       {persistenceError ? <ActionButton label="Tentar salvar orientação" secondary disabled={saving} onPress={onRetryPersistence} /> : null}
       {targetMissing ? <ActionButton label="Tentar localizar novamente" secondary onPress={retryTarget} /> : null}
 
-      {spotlightReady ? <ActionButton label="Experimentar agora" secondary accessibilityHint="Esconde o destaque para você usar o campo; o tour fica disponível num botão no canto." onPress={() => setMinimizedKey(targetKey)} /> : null}
+      <ActionButton label="Experimentar agora" secondary accessibilityHint={spotlightReady ? "Esconde o destaque para você usar o campo; o tour fica disponível num botão no canto." : "Fecha esta explicação temporariamente para você explorar a tela; o tour fica disponível num botão no canto."} onPress={() => setMinimizedKey(targetKey)} />
       {isScreenGuide ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         <View style={{ flex: 1, minWidth: 140 }}><ActionButton label="Fechar guia" secondary onPress={onClose} /></View>
         <View style={{ flex: 1, minWidth: 140 }}><ActionButton label="Ver tour completo" disabled={saving} onPress={onViewFullTour} /></View>
@@ -298,3 +297,10 @@ export function TourSpotlight({
     </View>
   </View>;
 }
+
+const tourStyles = StyleSheet.create({
+  minimized: { position: "absolute", right: space.md, flexDirection: "row", gap: space.xs, alignItems: "center", backgroundColor: colors.paper, borderRadius: radii.pill, borderWidth: 1, borderColor: colors.goldDark, paddingLeft: 14, paddingRight: 6, paddingVertical: space.xxs, ...shadows.soft },
+  spotlight: { position: "absolute", borderRadius: radii.button, borderWidth: 3, borderColor: colors.gold, backgroundColor: "transparent", ...shadows.spotlight },
+  card: { position: "absolute", overflow: "hidden", borderRadius: radii.panel, borderWidth: 1, borderColor: colors.goldDark, backgroundColor: colors.paper, padding: space.md, gap: space.sm, ...shadows.tour },
+  close: { minHeight: 48, minWidth: 48, justifyContent: "center", paddingHorizontal: space.xs, borderRadius: radii.control },
+});

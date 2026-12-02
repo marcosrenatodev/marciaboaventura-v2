@@ -9,9 +9,9 @@ const tribunals = new Map([
   ["824", "tjsc"],
   ["404", "trf4"],
 ]);
-const usage = 'Uso: pnpm datajud:consulta "NÚMERO_CNJ" (TJPR, TJSC, TJRS ou TRF4).';
+const usage = 'Uso: pnpm datajud:consulta [--cached-key] "NÚMERO_CNJ" (TJPR, TJSC, TJRS ou TRF4).';
 
-async function publicApiKey() {
+async function publicApiKey({ fetchIfMissing = true } = {}) {
   const saved = await readFile(keyFile, "utf8").catch((error) => {
     if (error.code === "ENOENT") return "";
     throw new Error("Não foi possível ler .local/datajud-public-key.");
@@ -22,6 +22,7 @@ async function publicApiKey() {
     }
     return saved.trim();
   }
+  if (!fetchIfMissing) throw new Error("A chave pública local não está disponível; nenhum pedido de chave foi enviado.");
 
   const response = await fetch(keyPage, { signal: AbortSignal.timeout(10_000) });
   if (response.ok) {
@@ -38,20 +39,27 @@ async function main(args) {
     console.log(usage);
     return;
   }
-  if (args.length !== 1 || !isValidCnjCaseNumber(args[0])) {
+  const cachedKeyOnly = args[0] === "--cached-key";
+  const processNumberArgument = cachedKeyOnly ? args[1] : args[0];
+  if (args.length !== (cachedKeyOnly ? 2 : 1) || !isValidCnjCaseNumber(processNumberArgument ?? "")) {
     throw new Error(`Informe um número CNJ válido de 20 dígitos, com ou sem pontuação. ${usage}`);
   }
 
-  const number = args[0].replace(/\D/g, "");
+  const number = processNumberArgument.replace(/\D/g, "");
   const tribunal = tribunals.get(number.slice(13, 16));
   if (!tribunal) throw new Error(`Tribunal fora do escopo desta consulta. ${usage}`);
 
-  const key = await publicApiKey();
+  const key = await publicApiKey({ fetchIfMissing: !cachedKeyOnly });
   const response = await fetch(`https://api-publica.datajud.cnj.jus.br/api_publica_${tribunal}/_search`, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(20_000),
-    headers: { Authorization: `APIKey ${key}`, "Content-Type": "application/json", Accept: "application/json" },
+    headers: {
+      Authorization: `APIKey ${key}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    },
     body: JSON.stringify({
       size: 10,
       _source: ["numeroProcesso", "grau", "classe.nome", "dataHoraUltimaAtualizacao", "movimentos.codigo", "movimentos.nome", "movimentos.dataHora"],

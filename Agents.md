@@ -5,16 +5,16 @@
 This repository is evolving from a public law-office website into a private, mobile-first legal productivity app. After an interruption, read `docs/ai/CURRENT_STATE.md` first; before product or architecture changes, read `docs/PLANO_EXECUCAO_MARCIA.md` and the relevant document linked there. The master plan is canonical for decisions, research and open work; the AI checkpoint is a short navigation aid. Update both when a milestone changes.
 
 - Product north star: make Márcia's frequent legal-office tasks easy, fast, trustworthy and accessible. Validate screen order and language with Márcia.
-- Current website is public marketing only. Do not put private clients, cases, court documents, credentials, finance or production data in the static site/GitHub Pages.
+- Current website is public marketing only. Do not put private clients, cases, court documents, credentials, finance or production data in the static site.
 - The two supplied ZIPs contain sensitive legal/personal information. Never copy their contents into the repo, synthetic fixtures, prompts, screenshots, tests, logs or agent outputs. Use fabricated data only.
 - All integrations and AI answers need traceable sources, timestamps, permissions and explicit error states. AI can propose; a lawyer confirms deadlines, legal conclusions, signatures and external publication.
 - Research citations belong in `docs/plano/02_PESQUISA_EVIDENCIAS.md`, with direct source links, access date, supported claim and limitation. Recheck terms/API coverage before implementation.
-- Keep root instructions short and stable. Path-specific rules belong in nested `AGENTS.md`; `CLAUDE.md` imports the matching `AGENTS.md` with `@AGENTS.md` so the tools share one canonical set.
+- Keep root instructions short and stable in `Agents.md`. Path-specific rules belong in nested `AGENTS.md` files. Each `CLAUDE.md` imports the instructions for its directory so the tools share one source.
 - For parallel work, assign non-overlapping folders and bounded outcomes. The primary agent reviews changes, resolves conflicts and owns integration.
 
 ## Project Structure & Module Organization
 
-This repository is a pnpm TypeScript monorepo. The root `src/` and `dist/` are the existing public Vite/React marketing site; it remains separately deployed by `.github/workflows/pages.yml` and must never receive authenticated client/case data or secrets. `apps/mobile/` is the private Expo/React Native web + Android + iOS app. `apps/api/` is the Cloudflare Worker/D1 backend. `packages/contracts/` contains shared Zod contracts. Plans and research live in `docs/`. Use the nested `AGENTS.md` before changing a package.
+This repository is a pnpm TypeScript monorepo. The root `src/` and `dist/` are the existing public Vite/React marketing site; it remains separately deployed to the institutional Cloudflare Worker and must never receive authenticated client/case data or secrets. `apps/mobile/` is the private Expo/React Native web + Android + iOS app. `apps/api/` is the Cloudflare Worker/D1 backend. `packages/contracts/` contains shared Zod contracts. Plans and research live in `docs/`. Use the nested `AGENTS.md` before changing a package.
 
 ## Build, Test, and Development Commands
 
@@ -26,7 +26,7 @@ Use `.node-version`, the root `package.json` `packageManager`, `pnpm-lock.yaml`,
 - `pnpm preview` serves the public site build locally.
 - `pnpm lint` and `pnpm test` validate the root public site.
 - `pnpm --filter @marcia/contracts typecheck`, `pnpm --filter @marcia/api typecheck`/`build`, and `pnpm --filter @marcia/mobile typecheck`/`lint`/`export:web` validate product packages.
-- API/mobile local auth and data setup are documented in their package READMEs. `.github/workflows/ci.yml` checks packages; Pages publication remains separate.
+- API/mobile local auth and data setup are documented in their package READMEs. `.github/workflows/ci.yml` checks packages; institutional publication remains separate.
 
 ## Coding Style & Naming Conventions
 
@@ -42,9 +42,11 @@ Recent history uses short imperative summaries, sometimes with Conventional Comm
 
 ## Design System & UX (app `apps/mobile`)
 
+- Use the [Clearpath review](docs/plano/12_REESTRUTURACAO_VISUAL_LOVABLE.md) and its screen captures for the app's composition, spacing, controls, navigation and motion. Use the public institutional site for the office's official logo, wine/gold/cream palette and editorial identity. Preserve existing app flows and backend behavior when porting a reference interaction.
+- Every UI change must record the Clearpath/Lovable screen and comparable desktop/mobile evidence. Apply the institutional identity through app tokens and assets. Follow the execution and acceptance checklist in plan 12.
 - Tokens live only in `apps/mobile/src/theme.ts` (`colors`, `styles`); screens must not hardcode colors, radii or shadows — add a token instead. Why: one source keeps the marsala/gold identity consistent with the public site.
 - Surfaces: cream canvas, white cards (1px line border, radius 16, soft shadow); controls use 1–1.5px borders, radius 10; focus shows a 2px gold-dark border. Why: heavy borders read as unfinished admin UI.
-- Hierarchy: one primary (gold) action per screen header, secondary actions white with outline; serif only for titles, sans for data. Why: clear next step for a busy lawyer.
+- Hierarchy: one primary wine action per app header, with gold for focus, selected navigation and official-source actions. Use serif for headings and dashboard figures, sans for controls and content.
 - Touch targets ≥48pt, WCAG 2.2 AA contrast, labels/hints in Portuguese, explicit loading/empty/error/success states, drafts never lost silently. Why: accessibility and trust.
 - Guided tour must never block work: masks are pointer-transparent and every step offers "Experimentar agora", which hides the mask and leaves a resume chip. Why: users must be able to fill the highlighted field.
 - Court/DJEN data always shows source and check time and never implies a confirmed deadline. Why: legal safety.

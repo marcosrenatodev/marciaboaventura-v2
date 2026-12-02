@@ -1,23 +1,26 @@
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren, type ReactNode, type Ref } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type PropsWithChildren, type ReactNode, type Ref } from "react";
 import { useRouter, type Href } from "expo-router";
 import { Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ScrollViewInstance, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useDemo } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
-import { colors, styles } from "@/theme";
+import { colors, compactWidth, desktopWidth, headingFont, radii, styles } from "@/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { TourScrollContext, useTourAnchorRegistry, type TourMeasure, type TourRect } from "@/TourAnchors";
 import { TourHelpActionContext, type GuidedTourScreenId } from "@/TourHelpAction";
 
-export function Screen({ title, subtitle, headerAction, scrollToTop, tourScreenId, children }: PropsWithChildren<{ title: string; subtitle: string; headerAction?: ReactNode; scrollToTop?: number; tourScreenId?: GuidedTourScreenId }>) {
+export function Screen({ title, subtitle, eyebrow, headerAction, scrollToTop, tourScreenId, workspaceNavigation = false, children }: PropsWithChildren<{ title: string; subtitle?: string; eyebrow?: string; headerAction?: ReactNode; scrollToTop?: number; tourScreenId?: GuidedTourScreenId; workspaceNavigation?: boolean }>) {
   const router = useRouter();
   const { session, demoMode, signOut, exitDemo } = useAuth();
   const { sessionInfo, issue } = useWorkData();
   const tourHelpContext = useContext(TourHelpActionContext);
-  const tourHelpAction = tourHelpContext?.activeScreenId === tourScreenId ? tourHelpContext?.action ?? null : null;
+  const tourHelpAction = tourHelpContext?.action && (!tourScreenId || tourHelpContext.activeScreenId === tourScreenId)
+    ? tourHelpContext.action
+    : null;
   const { width, fontScale } = useWindowDimensions();
+  const desktop = width >= desktopWidth;
   const scrollRef = useRef<ScrollViewInstance | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const scrollOffset = useRef(0);
@@ -25,7 +28,7 @@ export function Screen({ title, subtitle, headerAction, scrollToTop, tourScreenI
   const viewportHeight = useRef(0);
   const tourAnchors = useTourAnchorRegistry();
   const demo = demoMode;
-  const compactHeader = width < 640 || fontScale > 1.2;
+  const compactHeader = width < compactWidth || fontScale > 1.2;
   useEffect(() => {
     if (Platform.OS === "web") return;
     const shown = Keyboard.addListener("keyboardDidShow", (event) => setKeyboardHeight(event.endCoordinates.height));
@@ -78,14 +81,18 @@ export function Screen({ title, subtitle, headerAction, scrollToTop, tourScreenI
   return (
     <TourScrollContext.Provider value={tourScrollContext}>
     <SafeAreaView style={styles.screen} edges={["top", "left", "right"]}>
-      <View style={styles.demo}>
-        <View testID="workspace-session-bar" style={{ width: "100%", maxWidth: 1080, minHeight: 48, alignSelf: "center", flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={styles.demoTitle}>{demo ? "Demonstração · dados inteiramente fictícios" : sessionInfo ? "Escritório conectado" : "Aguardando conexão segura com o escritório"}</Text>
-            <Text accessibilityLiveRegion="polite" style={styles.demoText}>{demo ? "Sem fonte judicial ou backend. Nada é enviado ou salvo." : issue ?? (sessionInfo ? `Sessão confirmada · acesso ${sessionInfo.tenant.role}.` : "Os dados só aparecem depois de confirmar a sessão na API.")}</Text>
+      <View style={screenStyles.shell}>
+      {workspaceNavigation && desktop ? <WorkspaceNavigationRail selected="processos" /> : null}
+      <View style={screenStyles.main}>
+      <View style={[styles.demo, !demo && screenStyles.connectedBar]}>
+        <View testID="workspace-session-bar" aria-busy={!demo && !sessionInfo} style={screenStyles.sessionBar}>
+          {!desktop ? <BrandLogo size="tiny" /> : null}
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            {demo || !sessionInfo || issue ? <Text style={[styles.demoTitle, !demo && screenStyles.connectedTitle]}>{demo ? "Demonstração · dados inteiramente fictícios" : issue ? "Conexão com o escritório" : "Aguardando conexão segura com o escritório"}</Text> : null}
+            {demo || issue || !sessionInfo ? <Text accessibilityLiveRegion="polite" style={styles.demoText}>{demo ? "Exemplos fictícios · somente nesta sessão" : issue ?? "Aguardando confirmação da sessão na API."}</Text> : null}
           </View>
+          {desktop ? tourHelpAction : null}
           {session ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <ActionButton compact label="Conta" accessibilityLabel="Configurações de segurança da conta" secondary onPress={() => router.push("/seguranca" as Href)} />
             <ActionButton compact label="Sair" accessibilityLabel="Sair da conta" secondary onPress={() => {
               void signOut();
               router.replace("/");
@@ -94,78 +101,161 @@ export function Screen({ title, subtitle, headerAction, scrollToTop, tourScreenI
         </View>
       </View>
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : Platform.OS === "android" ? "height" : undefined}>
-        <ScrollView ref={scrollRef} contentContainerStyle={[styles.content, keyboardHeight > 0 && { paddingBottom: 40 + keyboardHeight }]} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
+        <ScrollView ref={scrollRef} contentContainerStyle={[styles.content, desktop && screenStyles.desktopContent, keyboardHeight > 0 && { paddingBottom: 40 + keyboardHeight }]} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
           onLayout={(event) => { viewportHeight.current = event.nativeEvent.layout.height; tourAnchors.notifyLayout(); }}
           onContentSizeChange={(_contentWidth, height) => { contentHeight.current = height; tourAnchors.notifyLayout(); }}
           onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y; tourAnchors.notifyLayout(); }}>
-          <View style={styles.tight}>
-            <View style={brandStyles.lockup}>
-              <BrandLogo />
-              <View style={brandStyles.brandCopy}>
-                <Text style={brandStyles.brand}>MÁRCIA BOAVENTURA</Text>
-                <Text style={brandStyles.caption}>ADVOCACIA</Text>
-              </View>
+          <View style={[screenStyles.pageHeader, compactHeader && screenStyles.pageHeaderCompact]}>
+            <View style={brandStyles.titleCopy}>
+              {eyebrow ? <Text style={styles.eyebrow}>{eyebrow}</Text> : null}
+              <Text accessibilityRole="header" style={[styles.title, desktop && screenStyles.desktopTitle]}>{title}</Text>
+              {subtitle ? <Text style={styles.subtitle}>{subtitle}</Text> : null}
             </View>
-            {headerAction || tourHelpAction ? <View style={[brandStyles.titleRow, compactHeader && brandStyles.titleColumn]}>
-              <View style={brandStyles.titleCopy}>
-                <Text accessibilityRole="header" style={styles.title}>{title}</Text>
-                <Text style={styles.subtitle}>{subtitle}</Text>
-              </View>
-              <View style={[brandStyles.titleActions, !headerAction && brandStyles.titleActionsSingle, compactHeader && brandStyles.titleActionsCompact]}>
-                {tourHelpAction}
-                {headerAction ? <View style={[brandStyles.titleAction, compactHeader && brandStyles.titleActionCompact]}>{headerAction}</View> : null}
-              </View>
-            </View> : <>
-              <Text accessibilityRole="header" style={styles.title}>{title}</Text>
-              <Text style={styles.subtitle}>{subtitle}</Text>
-            </>}
+            {headerAction || (!desktop && tourHelpAction) ? <View style={[screenStyles.headerActions, compactHeader && screenStyles.headerActionsCompact]}>
+              {headerAction}
+              {!desktop ? tourHelpAction : null}
+            </View> : null}
           </View>
           {children}
           <Text style={styles.small}>{demo ? "As mudanças ficam somente nesta sessão. Ao recarregar ou fechar o app, os exemplos recomeçam." : "Dados exibidos pela API do escritório. Se a conexão ou sessão falhar, os registros não serão apresentados como salvos."}</Text>
         </ScrollView>
       </KeyboardAvoidingView>
+      </View>
+      </View>
     </SafeAreaView>
     </TourScrollContext.Provider>
   );
 }
 
+const workspaceRailDestinations = [
+  { id: "today", label: "Hoje", icon: "sunny-outline", href: "/(tabs)" },
+  { id: "processos", label: "Processos", icon: "folder-open-outline", href: "/processos" },
+  { id: "agenda", label: "Agenda", icon: "calendar-outline", href: "/agenda" },
+  { id: "financeiro", label: "Financeiro", icon: "wallet-outline", href: "/financeiro" },
+  { id: "arquivos", label: "Arquivos", icon: "document-text-outline", href: "/arquivos" },
+  { id: "pesquisa", label: "Pesquisa", icon: "search-outline", href: "/pesquisa" },
+  { id: "conteudo", label: "Conteúdo", icon: "megaphone-outline", href: "/conteudo" },
+  { id: "conta", label: "Conta", icon: "shield-checkmark-outline", href: "/seguranca" },
+] as const;
+
+function WorkspaceNavigationRail({ selected }: { selected: (typeof workspaceRailDestinations)[number]["id"] }) {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { session, demoMode } = useAuth();
+  return <View style={[screenStyles.workspaceRail, { paddingBottom: Math.max(8, insets.bottom) }]}>
+    <View style={screenStyles.railBrand}>
+      <BrandLogo size="regular" />
+      <View style={screenStyles.railBrandCopy}>
+        <Text style={screenStyles.railBrandName}>Márcia Boaventura</Text>
+        <Text style={screenStyles.railBrandSubtitle}>Advocacia · escritório</Text>
+      </View>
+    </View>
+    <View accessibilityRole="tablist" aria-label="Áreas do escritório" style={screenStyles.railLinks}>
+      {workspaceRailDestinations.slice(0, 7).map((destination) => <WorkspaceRailLink key={destination.id} destination={destination}
+        selected={selected === destination.id} onPress={() => router.replace(destination.href as Href)} />)}
+    </View>
+    <View style={screenStyles.railAccount}>
+      <WorkspaceRailLink destination={workspaceRailDestinations[7]} selected={selected === "conta"}
+        onPress={() => router.replace(workspaceRailDestinations[7].href as Href)} />
+      <Text numberOfLines={1} style={screenStyles.railProfile}>{session?.user.name ?? (demoMode ? "Demonstração local" : "Escritório")}</Text>
+    </View>
+  </View>;
+}
+
+function WorkspaceRailLink({ destination, selected, onPress }: {
+  destination: (typeof workspaceRailDestinations)[number]; selected: boolean; onPress: () => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  return <Pressable accessibilityRole="tab" accessibilityLabel={destination.label} accessibilityState={{ selected }} aria-selected={selected}
+    onPress={onPress} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    style={({ pressed }) => [screenStyles.railItem, selected && screenStyles.railSelected, focused && styles.focused, pressed && styles.pressed]}>
+    <Ionicons accessible={false} name={destination.icon as keyof typeof Ionicons.glyphMap} size={20} color={selected ? colors.railGold : colors.railMuted} />
+    <Text style={[screenStyles.railText, selected && screenStyles.railTextSelected]}>{destination.label}</Text>
+    {selected ? <View style={screenStyles.railMarker} /> : null}
+  </Pressable>;
+}
+
 const brandStyles = StyleSheet.create({
-  lockup: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 12 },
-  brandCopy: { borderLeftWidth: 2, borderLeftColor: colors.gold, paddingLeft: 12, gap: 3 },
-  brand: { color: colors.wine, fontSize: 13, fontWeight: "800", letterSpacing: 1.1 },
-  caption: { color: colors.focus, fontSize: 11, fontWeight: "700", letterSpacing: 1.6 },
-  titleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 20 },
-  titleColumn: { flexDirection: "column", alignItems: "stretch", gap: 12 },
   titleCopy: { flex: 1, minWidth: 0, gap: 4 },
-  titleActions: { width: 328, flexShrink: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 8 },
-  titleActionsSingle: { width: 96 },
-  titleActionsCompact: { width: "100%", flexDirection: "column", alignItems: "stretch" },
-  titleAction: { width: 220, flexShrink: 0 },
-  titleActionCompact: { width: "100%" },
+});
+
+const screenStyles = StyleSheet.create({
+  desktopContent: { maxWidth: 1200, paddingHorizontal: 40, paddingTop: 32 },
+  desktopTitle: { fontSize: 40, lineHeight: 48 },
+  shell: { flex: 1, flexDirection: "row", minWidth: 0 },
+  main: { flex: 1, minWidth: 0 },
+  workspaceRail: { width: 256, backgroundColor: colors.rail, paddingTop: 18 },
+  railBrand: { paddingHorizontal: 18, paddingBottom: 22, gap: 12 },
+  railBrandCopy: { borderLeftWidth: 2, borderLeftColor: colors.railGold, paddingLeft: 11 },
+  railBrandName: { color: colors.railText, fontFamily: headingFont, fontSize: 18 },
+  railBrandSubtitle: { color: colors.railMuted, fontSize: 12 },
+  railLinks: { flex: 1, gap: 4, paddingHorizontal: 12, paddingVertical: 8 },
+  railItem: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 12, borderRadius: radii.control, borderWidth: 2, borderColor: "transparent" },
+  railSelected: { backgroundColor: colors.railActive },
+  railText: { flex: 1, color: colors.railMuted, fontSize: 15 },
+  railTextSelected: { color: colors.railText, fontWeight: "700" },
+  railMarker: { width: 3, height: 24, borderRadius: 2, backgroundColor: colors.railGold },
+  railAccount: { borderTopWidth: 1, borderTopColor: colors.railBorder, paddingTop: 10, paddingHorizontal: 12, gap: 8 },
+  railProfile: { paddingHorizontal: 12, color: colors.railMuted, fontSize: 12 },
+  sessionBar: { width: "100%", maxWidth: 1152, minHeight: 48, alignSelf: "center", flexDirection: "row", alignItems: "center", gap: 12 },
+  connectedBar: { backgroundColor: colors.canvas },
+  connectedTitle: { color: colors.ink },
+  pageHeader: { flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", gap: 20, paddingBottom: 6 },
+  pageHeaderCompact: { flexDirection: "column", alignItems: "stretch", gap: 10 },
+  headerActions: { maxWidth: 480, flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: 8 },
+  headerActionsCompact: { width: "100%", maxWidth: undefined, justifyContent: "flex-start" },
 });
 
 export function Card({ children, style, testID }: PropsWithChildren<{ style?: StyleProp<ViewStyle>; testID?: string }>) {
   return <View testID={testID} style={[styles.card, style]}>{children}</View>;
 }
 
-export function Heading({ children }: PropsWithChildren) {
-  return <Text accessibilityRole="header" style={styles.heading}>{children}</Text>;
+export function Heading({ children, numberOfLines, compact = false }: PropsWithChildren<{ numberOfLines?: number; compact?: boolean }>) {
+  return <Text accessibilityRole="header" numberOfLines={numberOfLines} style={[styles.heading, compact && styles.headingCompact]}>{children}</Text>;
 }
 
-export function ActionButton({ label, accessibilityLabel, onPress, secondary, accessibilityHint, disabled, compact, testID, ref, expanded }: {
-  label: string; accessibilityLabel?: string; onPress: () => void; secondary?: boolean; accessibilityHint?: string; disabled?: boolean; compact?: boolean; testID?: string;
-  ref?: Ref<ViewInstance>; expanded?: boolean;
+export function ActionButton({ label, accessibilityLabel, onPress, secondary, gold, icon, accessibilityHint, disabled, compact, testID, ref, expanded, selected }: {
+  label: string; accessibilityLabel?: string; onPress: () => void; secondary?: boolean; gold?: boolean; icon?: ComponentProps<typeof Ionicons>["name"]; accessibilityHint?: string; disabled?: boolean; compact?: boolean; testID?: string;
+  ref?: Ref<ViewInstance>; expanded?: boolean; selected?: boolean;
 }) {
   const [focused, setFocused] = useState(false);
   return (
-    <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} accessibilityHint={accessibilityHint} accessibilityState={{ disabled: Boolean(disabled), expanded }}
+    <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label} accessibilityHint={accessibilityHint} accessibilityState={{ disabled: Boolean(disabled), expanded, selected }} aria-pressed={selected}
       disabled={disabled} onPress={onPress} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-      style={({ pressed }) => [styles.button, compact && styles.buttonCompact, secondary && styles.buttonSecondary, focused && styles.focused,
+      style={({ pressed }) => [styles.button, compact && styles.buttonCompact, secondary && styles.buttonSecondary, gold && styles.buttonGold, focused && styles.focused,
         pressed && styles.pressed, disabled && (secondary ? styles.buttonSecondaryDisabled : styles.buttonDisabled)]}>
-      <Text style={[styles.buttonLabel, compact && styles.buttonLabelCompact, secondary && styles.buttonLabelSecondary,
-        disabled && !secondary && styles.buttonLabelDisabled]}>{label}</Text>
+      <View style={styles.buttonContent}>
+        {icon ? <Ionicons accessible={false} name={icon} size={compact ? 17 : 19} color={disabled ? colors.muted : gold ? colors.goldForeground : secondary ? colors.wine : colors.primaryForeground} /> : null}
+        <Text style={[styles.buttonLabel, compact && styles.buttonLabelCompact, secondary && styles.buttonLabelSecondary, gold && styles.buttonLabelGold,
+          disabled && !secondary && styles.buttonLabelDisabled]}>{label}</Text>
+      </View>
     </Pressable>
   );
+}
+
+export function ChoiceButton({ label, description, selected, onPress, accessibilityLabel, role = "radio", variant = "card", style, testID }: {
+  label: string;
+  description?: string;
+  selected: boolean;
+  onPress: () => void;
+  accessibilityLabel?: string;
+  role?: "radio" | "checkbox" | "button";
+  variant?: "card" | "segment";
+  style?: StyleProp<ViewStyle>;
+  testID?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const choiceStyle = variant === "segment" ? styles.segment : styles.choiceCard;
+  const selectedStyle = variant === "segment" ? styles.segmentSelected : styles.choiceCardSelected;
+  const labelStyle = variant === "segment" ? styles.segmentLabel : styles.choiceLabel;
+  const selectedLabelStyle = variant === "segment" ? styles.segmentLabelSelected : styles.choiceLabelSelected;
+  return <Pressable testID={testID} accessibilityRole={role} accessibilityState={role === "checkbox" ? { checked: selected } : role === "radio" ? { selected } : undefined}
+    accessibilityLabel={accessibilityLabel ?? label} aria-selected={role === "radio" ? selected : undefined}
+    onPress={onPress} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    style={({ pressed }) => [choiceStyle, selected && selectedStyle, focused && styles.focused, pressed && styles.pressed, style]}>
+    <Text style={[labelStyle, selected && selectedLabelStyle]}>{label}</Text>
+    {description ? <Text style={styles.choiceDetail}>{description}</Text> : null}
+  </Pressable>;
 }
 
 function TaskRow({ task, onPress }: { task: { id: string; title: string; detail: string; done: boolean }; onPress: () => void }) {

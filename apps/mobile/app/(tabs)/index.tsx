@@ -1,13 +1,15 @@
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
 import { useRouter } from "expo-router";
-import { useState } from "react";
-import { Text, useWindowDimensions, View } from "react-native";
+import { useState, type ComponentProps } from "react";
+import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { ActionButton, Card, Heading, Screen, TaskList } from "@/components/Ui";
+import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
 import { amountToReceive, appointments, formatMoney, useDemo } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
-import { colors, styles } from "@/theme";
+import { colors, desktopWidth, styles, todayStyles } from "@/theme";
 import { isoDateToInput } from "@/zoned-time";
 import { sumCents } from "@/money";
 import { formatOpenTaskCount } from "@/open-task-count";
@@ -22,28 +24,44 @@ function dateKeyInTimeZone(value: Date, timeZone: string) {
 
 export default function TodayScreen() {
   const router = useRouter();
-  const { width } = useWindowDimensions();
-  const { reviewSeen, setReviewSeen } = useDemo();
+  const { width, fontScale } = useWindowDimensions();
+  const now = new Date();
+  const userTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Sao_Paulo";
+  const dateLabel = new Intl.DateTimeFormat("pt-BR", { timeZone: userTimeZone, weekday: "long", day: "numeric", month: "long" }).format(now);
+  const hour = now.getHours();
+  const greeting = hour < 12 ? "Bom dia" : hour < 18 ? "Boa tarde" : "Boa noite";
+  const contentWidth = width >= desktopWidth ? width - 256 : width;
+  const showColumns = fontScale <= 1.2 && contentWidth >= 820;
+  const showMetricsRow = fontScale <= 1.2 && contentWidth >= 660;
+  const { reviewSeen, setReviewSeen, tasks: demoTasks } = useDemo();
   const { demoMode } = useAuth();
   const api = useWorkData();
   const { requestSearch } = useWorkspaceSearchNavigation();
   const [workspaceSearch, setWorkspaceSearch] = useState("");
+  const [workspaceSearchFocused, setWorkspaceSearchFocused] = useState(false);
   const openSearchResult = (target: "matters" | "courtCases" | "clients" | "agenda" | "finance", pathname: "/processos" | "/agenda" | "/financeiro") => {
     requestSearch(target, workspaceSearch);
     router.push(pathname);
   };
   if (!demoMode) {
-    const userTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Sao_Paulo";
-    const todayKey = dateKeyInTimeZone(new Date(), userTimeZone);
+    const todayKey = dateKeyInTimeZone(now, userTimeZone);
     const todayAppointments = api.appointments.filter((appointment) => {
       if (appointment.status !== "scheduled") return false;
       return dateKeyInTimeZone(new Date(appointment.startsAt), userTimeZone) === todayKey;
-    }).sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt)).slice(0, 5);
+    }).sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt));
     const openTasks = api.tasks.filter((task) => task.status !== "done" && task.status !== "cancelled")
       .sort((left, right) => (left.scheduledOn ?? "9999-12-31").localeCompare(right.scheduledOn ?? "9999-12-31")).slice(0, 5);
     const openTaskCount = api.tasks.filter((task) => task.status !== "done" && task.status !== "cancelled").length;
-    const toReceive = sumCents(api.financialEntries.filter((entry) => entry.kind === "income" && entry.status !== "paid" && entry.status !== "cancelled")
-      .map((entry) => entry.amountCents));
+    const expectedIncome = api.financialEntries.filter((entry) => entry.kind === "income" && entry.status !== "paid" && entry.status !== "cancelled");
+    const toReceive = sumCents(expectedIncome.map((entry) => entry.amountCents));
+    const overdueIncomeCount = expectedIncome.filter((entry) => entry.dueOn && entry.dueOn < todayKey).length;
+    const timeLabel = new Intl.DateTimeFormat("pt-BR", { timeZone: userTimeZone, hour: "2-digit", minute: "2-digit" });
+    const openAgenda = () => router.push({ pathname: "/agenda", params: { view: "calendar" } });
+    const openTasksView = () => router.push({ pathname: "/agenda", params: { view: "tasks" } });
+    const openFinance = () => router.push("/financeiro");
+    const openContent = () => router.push("/conteudo");
+    const displayName = typeof api.sessionInfo?.user.name === "string" ? api.sessionInfo.user.name.split(" ")[0] : "Márcia";
+    const activeMatterCount = api.matters.filter((matter) => matter.status !== "archived").length;
     const normalizedQuery = normalizeWorkspaceSearch(workspaceSearch);
     const matches = normalizedQuery.length < 2 ? [] : [
       ...api.courtCases.filter((item) => normalizeWorkspaceSearch([
@@ -80,70 +98,45 @@ export default function TodayScreen() {
         open: () => openSearchResult("finance", "/financeiro"),
       })),
     ].slice(0, 12);
-    return <Screen title="Seu espaço" subtitle="Veja suas tarefas e os registros carregados da API." tourScreenId="today"
-      headerAction={<ActionButton label="Nova tarefa" accessibilityHint="Abre a Agenda para registrar um próximo passo de trabalho." onPress={() => router.push({ pathname: "/agenda", params: { quick: "task" } })} />}>
-      {api.loading ? <Card><Text accessibilityLiveRegion="polite" style={styles.text}>Carregando dados do escritório…</Text></Card> : null}
+    return <Screen eyebrow={dateLabel} title={`${greeting}, ${displayName}`} subtitle="O que precisa da sua atenção hoje." tourScreenId="today"
+      headerAction={
+        <TourAnchor id="today.new-task">
+          <ActionButton label="Nova tarefa" icon="add" accessibilityHint="Abre a Agenda para registrar um próximo passo de trabalho." onPress={() => router.push({ pathname: "/agenda", params: { quick: "task" } })} />
+        </TourAnchor>
+      }>
+      {api.loading && api.sessionInfo ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando dados do escritório…</Text> : null}
       {api.issue ? <Card><Heading>Conexão pendente</Heading><Text accessibilityLiveRegion="assertive" style={styles.text}>{api.issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => void api.refresh()} /></Card> : null}
-      {api.sessionInfo && !api.issue ? <>
-        <Card style={styles.priority}>
-          <Text style={styles.eyebrow}>PRÓXIMAS AÇÕES</Text>
-          <Heading>{formatOpenTaskCount(openTaskCount)}</Heading>
-          <Text style={styles.small}>Tarefas organizam o trabalho. Nenhuma delas confirma prazo processual.</Text>
-          <ActionButton label="Abrir tarefas" secondary onPress={() => router.push("/agenda")} />
-        </Card>
-        <Card>
-          <Heading>Compromissos de hoje</Heading>
-          <Text style={styles.small}>Horários convertidos para o fuso deste aparelho. Confira a fonte oficial quando o encontro for audiência.</Text>
-          {todayAppointments.length === 0 ? <Text style={styles.text}>Nenhum compromisso agendado para hoje.</Text> : todayAppointments.map((appointment) => <View key={appointment.id} style={styles.tight}>
-            <Text style={styles.time}>{new Intl.DateTimeFormat("pt-BR", { timeZone: userTimeZone, hour: "2-digit", minute: "2-digit" }).format(new Date(appointment.startsAt))}</Text>
-            <Text style={styles.strong}>{appointment.title}</Text>
-            {appointment.location ? <Text style={styles.small}>{appointment.location}</Text> : null}
-          </View>)}
-          <ActionButton label="Abrir agenda" secondary onPress={() => router.push("/agenda")} />
-        </Card>
-        <View style={width >= 800 ? styles.columns : styles.stack}>
-          <Card style={width >= 800 ? styles.mainColumn : undefined}>
-            <Heading>Tarefas</Heading>
-            {openTasks.length === 0 ? <Text style={styles.text}>Nenhuma tarefa em aberto.</Text> : openTasks.map((task) => {
-              const linkedMatter = api.matters.find((matter) => matter.id === task.matterId);
-              const linkedMatterLabel = linkedMatter
-                ? `${linkedMatter.status === "archived" ? "Assunto arquivado" : "Assunto"}: ${linkedMatter.title}`
-                : "Sem assunto vinculado";
-              return <View key={task.id} style={styles.tight}>
-                <Text style={styles.strong}>{task.title}</Text>
-                <Text accessibilityLabel={`Assunto da tarefa ${task.title}: ${linkedMatter?.title ?? "Sem assunto vinculado"}${linkedMatter?.status === "archived" ? " (arquivado)" : ""}`} style={styles.small}>{linkedMatterLabel}</Text>
-                <Text style={styles.small}>{task.scheduledOn ? `Organizada para ${isoDateToInput(task.scheduledOn)}` : "Sem data de organização"} · não é prazo judicial.</Text>
-                <Text style={styles.small}>{task.status === "in_progress" ? "Em andamento" : "A fazer"} · lembrete de trabalho</Text>
-              </View>;
-            })}
-          </Card>
-          <Card style={width >= 800 ? styles.sideColumn : undefined}>
-            <Text style={styles.eyebrow}>RECEITAS A RECEBER</Text><Text style={styles.amount}>{formatMoney(toReceive)}</Text>
-            <Text style={styles.small}>Resumo dos registros desta API.</Text>
-            <ActionButton label="Ver financeiro" secondary onPress={() => router.push("/financeiro")} />
-          </Card>
+      {api.loading && !api.sessionInfo && !api.issue ? <TodayLoading showMetricsRow={showMetricsRow} showColumns={showColumns} /> : null}
+      {api.sessionInfo ? <>
+        <View testID="today-quick-actions" style={styles.tight}>
+          <Text accessibilityRole="header" style={styles.eyebrow}>Ações rápidas</Text>
+          <ScrollView horizontal accessibilityLabel="Ações rápidas. Deslize para ver mais opções." showsHorizontalScrollIndicator={false} style={todayStyles.shortcuts} contentContainerStyle={todayStyles.shortcutTrack}>
+            <TodayAction icon="folder-open-outline" label="Novo processo" onPress={() => router.push({ pathname: "/processos", params: { quick: "case" } })} />
+            <TodayAction icon="add-circle-outline" label="Registrar receita" onPress={() => router.push({ pathname: "/financeiro", params: { quick: "income" } })} />
+            <TodayAction icon="remove-circle-outline" label="Lançar despesa" onPress={() => router.push({ pathname: "/financeiro", params: { quick: "expense" } })} />
+            <TodayAction icon="megaphone-outline" label="Criar rascunho para redes sociais" onPress={openContent} />
+          </ScrollView>
+          {width < 640 ? <Text style={[styles.small, todayStyles.shortcutHint]}>Deslize para ver mais</Text> : null}
         </View>
-        <Card testID="today-quick-actions">
-          <Heading>Ações rápidas</Heading>
-          <Text style={styles.small}>Toque para abrir o campo certo e começar um registro.</Text>
-          <View style={width >= 640 ? styles.columns : styles.stack}>
-            <View style={styles.flexible}>
-              <ActionButton label="Novo processo" accessibilityHint="Abre o cadastro de processo e posiciona o cursor no campo do tribunal." secondary onPress={() => router.push({ pathname: "/processos", params: { quick: "case" } })} />
-            </View>
-            <View style={styles.flexible}>
-              <ActionButton label="Registrar receita" accessibilityHint="Abre o financeiro e prepara um lançamento de receita." secondary onPress={() => router.push({ pathname: "/financeiro", params: { quick: "income" } })} />
-              <ActionButton label="Lançar despesa" accessibilityHint="Abre o financeiro e prepara um lançamento de despesa." secondary onPress={() => router.push({ pathname: "/financeiro", params: { quick: "expense" } })} />
-            </View>
-          </View>
-        </Card>
+        <View style={showMetricsRow ? todayStyles.metrics : styles.stack}>
+          <TodayMetric inRow={showMetricsRow} label="Tarefas em aberto" value={String(openTaskCount)} icon="list-outline"
+            description={openTaskCount ? formatOpenTaskCount(openTaskCount) : "Tudo em dia"} action="Abrir tarefas" onPress={openTasksView} />
+          <TodayMetric inRow={showMetricsRow} label="Compromissos hoje" value={String(todayAppointments.length)} icon="calendar-outline"
+            description={todayAppointments.length ? "No fuso deste aparelho" : "Agenda livre"} action="Abrir agenda" onPress={openAgenda} />
+          <TodayMetric inRow={showMetricsRow} label="Previsto a receber" value={formatMoney(toReceive)} icon="wallet-outline"
+            description={overdueIncomeCount === 0 ? "Valores previstos" : overdueIncomeCount === 1 ? "1 lançamento vencido" : `${overdueIncomeCount} lançamentos vencidos`}
+            warning={overdueIncomeCount > 0} action="Ver financeiro" onPress={openFinance} />
+        </View>
         <Card>
           <Heading>Buscar no escritório</Heading>
           <Text style={styles.small}>Clientes, assuntos, processos, tarefas, compromissos e financeiro.</Text>
-          <TourAnchor id="today.workspace-search">
+          <View style={[todayStyles.search, workspaceSearchFocused && styles.focused]}>
+            <Ionicons accessible={false} name="search-outline" size={18} color={colors.muted} />
             <AccessibleTextInput accessibilityLabel="Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros"
               placeholder="Nome, processo ou palavra-chave" placeholderTextColor={colors.muted}
-              value={workspaceSearch} onChangeText={setWorkspaceSearch} autoCorrect={false} autoComplete="off" returnKeyType="search" maxLength={120} style={styles.input} />
-          </TourAnchor>
+              onFocus={() => setWorkspaceSearchFocused(true)} onBlur={() => setWorkspaceSearchFocused(false)}
+              value={workspaceSearch} onChangeText={setWorkspaceSearch} autoCorrect={false} autoComplete="off" returnKeyType="search" maxLength={120} style={[styles.input, styles.flexible, todayStyles.searchInput]} />
+          </View>
           {workspaceSearch.trim().length > 0 && workspaceSearch.trim().length < 2 ? <Text style={styles.small}>Digite pelo menos duas letras.</Text> : null}
           {normalizedQuery.length >= 2 && matches.length === 0 ? <Text style={styles.text}>Nenhum resultado nos registros carregados.</Text> : null}
           {matches.map((match) => <View key={match.id} style={styles.tight}>
@@ -154,61 +147,166 @@ export default function TodayScreen() {
           </View>)}
           {api.courtCasesNextCursor ? <Text style={styles.small}>Há mais processos para carregar. A busca inclui apenas os processos já carregados; abra Processos e use “Carregar mais processos” para ampliar a busca.</Text> : null}
         </Card>
-        <Card>
-          <Heading>Conteúdo informativo</Heading>
-          <Text style={styles.small}>Prepare um texto, revise e compartilhe manualmente quando estiver pronto.</Text>
-          <ActionButton label="Criar rascunho para redes sociais" secondary onPress={() => router.push("../conteudo")} />
-        </Card>
+        <View style={showColumns ? styles.columns : styles.stack}>
+          <Card style={showColumns ? todayStyles.appointmentColumn : undefined}>
+            <Heading>Compromissos de hoje</Heading>
+            <Text style={styles.small}>Horários no fuso deste aparelho. Em audiências, confira a fonte oficial.</Text>
+            {todayAppointments.length === 0 ? <TodayEmpty icon="calendar-outline" title="Nenhum compromisso hoje" description="Use a Agenda para organizar seu dia." />
+              : todayAppointments.slice(0, 5).map((appointment) => <View key={appointment.id} style={todayStyles.appointmentRow}>
+                <Text style={todayStyles.appointmentTime}>{timeLabel.format(new Date(appointment.startsAt))}</Text>
+                <View style={todayStyles.eventDot} />
+                <View style={[styles.flexible, styles.tight]}>
+                  <Text style={styles.strong}>{appointment.title}</Text>
+                  {appointment.location ? <Text style={styles.small}>{appointment.location}</Text> : null}
+                </View>
+              </View>)}
+            {todayAppointments.length > 5 ? <TodayAction label="Ver todos os compromissos de hoje" onPress={openAgenda} /> : null}
+          </Card>
+          <Card style={showColumns ? styles.flexible : undefined}>
+            <Heading>Próximas tarefas</Heading>
+            <Text style={styles.small}>Tarefas organizam o trabalho. Confira os prazos processuais na fonte oficial.</Text>
+            {openTasks.length === 0 ? <TodayEmpty icon="checkmark-circle-outline" title="Tudo em dia" description="Nenhuma tarefa em aberto." /> : openTasks.map((task) => {
+              const linkedMatter = api.matters.find((matter) => matter.id === task.matterId);
+              const linkedMatterLabel = linkedMatter
+                ? `${linkedMatter.status === "archived" ? "Assunto arquivado" : "Assunto"}: ${linkedMatter.title}`
+                : "Sem assunto vinculado";
+              const overdue = Boolean(!task.deadlineSource && task.scheduledOn && task.scheduledOn < todayKey);
+              const taskDate = task.scheduledOn ? isoDateToInput(task.scheduledOn) : null;
+              const taskStatus = task.status === "in_progress" ? "Em andamento" : "A fazer";
+              return <View key={task.id} style={todayStyles.taskRow}>
+                <Ionicons accessible={false} name={task.status === "in_progress" ? "time-outline" : "ellipse-outline"} size={19} color={colors.muted} />
+                <View style={[styles.flexible, styles.tight]}>
+                  <Text style={styles.strong}>{task.title}</Text>
+                  <Text accessibilityLabel={`Assunto da tarefa ${task.title}: ${linkedMatter?.title ?? "Sem assunto vinculado"}${linkedMatter?.status === "archived" ? " (arquivado)" : ""}`} style={styles.small}>{linkedMatterLabel}</Text>
+                  <Text style={[styles.small, overdue && todayStyles.warning]}>{taskStatus} · {taskDate ? `${task.deadlineSource ? "Vencimento registrado" : overdue ? "Tarefa atrasada" : "Organizada para"} ${taskDate}` : "Sem data de organização"}</Text>
+                </View>
+              </View>;
+            })}
+            {openTaskCount > 5 ? <TodayAction label={`Ver todas as ${openTaskCount} tarefas`} onPress={openTasksView} /> : null}
+          </Card>
+        </View>
+        <Text accessibilityLabel="Quantidade de assuntos ativos" style={styles.small}>{activeMatterCount} {activeMatterCount === 1 ? "assunto ativo" : "assuntos ativos"} no escritório</Text>
       </> : null}
     </Screen>;
   }
   return (
-    <Screen title="Bom dia, Márcia." subtitle="Seu dia, com uma coisa de cada vez." tourScreenId="today">
-      <ActionButton label="Buscar um assunto de exemplo" secondary onPress={() => router.push("/processos")} />
-      <View style={width >= 800 ? styles.columns : styles.stack}>
-        <View style={width >= 800 ? styles.mainColumn : styles.stack}>
-          <Card style={styles.priority}>
-            <Text style={styles.eyebrow}>PRIMEIRO, A SUA ATENÇÃO</Text>
-            <Heading>{reviewSeen ? "Você conheceu o fluxo de revisão" : "1 revisão para experimentar"}</Heading>
-            <Text style={styles.text}>{reviewSeen
-              ? "Exemplo visto. Nenhum prazo foi confirmado e nenhuma providência foi registrada em um processo real."
-              : "Veja como conferir a origem de uma comunicação antes de decidir o próximo passo."}</Text>
-            <Text style={styles.small}>Origem: exemplo criado para esta tela. Nenhum tribunal foi consultado.</Text>
-            {reviewSeen
-              ? <ActionButton label="Recomeçar este exemplo" secondary onPress={() => setReviewSeen(false)} />
-              : <ActionButton label="Entender a revisão" onPress={() => router.push("/revisao")} />}
-          </Card>
-          <Card>
-            <Heading>Pequenos próximos passos</Heading>
-            <Text style={styles.small}>Toque para concluir uma tarefa de exemplo. Você pode desfazer.</Text>
-            <TaskList />
-          </Card>
-        </View>
-        <View style={width >= 800 ? styles.sideColumn : styles.stack}>
-          <Card>
-            <Heading>Agenda do dia</Heading>
-            <Text style={styles.small}>Horários fictícios, só para explorar a tela.</Text>
-            {appointments.map((appointment) => <View key={appointment.time} style={styles.tight}>
-              <Text style={styles.time}>{appointment.time}</Text>
-              <Text style={styles.strong}>{appointment.title}</Text>
-              <Text style={styles.small}>{appointment.detail}</Text>
-            </View>)}
-            <ActionButton label="Abrir agenda" secondary onPress={() => router.push("/agenda")} />
-          </Card>
-          <Card>
-            <Text style={styles.eyebrow}>FINANCEIRO DE EXEMPLO</Text>
-            <Text style={styles.small}>Honorários a receber</Text>
-            <Text style={styles.amount}>{formatMoney(amountToReceive)}</Text>
-            <Text style={styles.small}>Valor fictício. Nenhuma conta bancária conectada.</Text>
-            <ActionButton label="Ver financeiro" secondary onPress={() => router.push("/financeiro")} />
-          </Card>
-        </View>
+    <Screen eyebrow={dateLabel} title={`${greeting}, Márcia`} subtitle="O que precisa da sua atenção hoje." tourScreenId="today"
+      headerAction={<ActionButton label="Nova tarefa" icon="add" onPress={() => router.push({ pathname: "/agenda", params: { quick: "task" } })} />}>
+      <View testID="today-quick-actions" style={styles.tight}>
+        <Text accessibilityRole="header" style={styles.eyebrow}>Ações rápidas · demonstração</Text>
+        <ScrollView horizontal accessibilityLabel="Ações rápidas de demonstração. Deslize para ver mais opções." showsHorizontalScrollIndicator={false} style={todayStyles.shortcuts} contentContainerStyle={todayStyles.shortcutTrack}>
+          <TodayAction icon="folder-open-outline" label="Novo processo" onPress={() => router.push({ pathname: "/processos", params: { quick: "case" } })} />
+          <TodayAction icon="add-circle-outline" label="Registrar receita" onPress={() => router.push({ pathname: "/financeiro", params: { quick: "income" } })} />
+          <TodayAction icon="remove-circle-outline" label="Lançar despesa" onPress={() => router.push({ pathname: "/financeiro", params: { quick: "expense" } })} />
+          <TodayAction icon="megaphone-outline" label="Criar rascunho para redes sociais" onPress={() => router.push("/conteudo")} />
+        </ScrollView>
+        {width < 640 ? <Text style={[styles.small, todayStyles.shortcutHint]}>Deslize para ver mais</Text> : null}
       </View>
+      <View style={showMetricsRow ? todayStyles.metrics : styles.stack}>
+        <TodayMetric inRow={showMetricsRow} label="Tarefas em aberto" value={String(demoTasks.filter((task) => !task.done).length)} icon="list-outline"
+          description={demoTasks.filter((task) => !task.done).length ? "Exemplos para organizar o dia" : "Tudo em dia"} action="Abrir tarefas" onPress={() => router.push({ pathname: "/agenda", params: { view: "tasks" } })} />
+        <TodayMetric inRow={showMetricsRow} label="Compromissos hoje" value={String(appointments.length)} icon="calendar-outline"
+          description="Horários fictícios nesta sessão" action="Abrir agenda" onPress={() => router.push("/agenda")} />
+        <TodayMetric inRow={showMetricsRow} label="Previsto a receber" value={formatMoney(amountToReceive)} icon="wallet-outline"
+          description="Valor fictício · sem conta conectada" action="Ver financeiro" onPress={() => router.push("/financeiro")} />
+      </View>
+      <Card>
+        <Heading>Buscar no escritório</Heading>
+        <Text style={styles.small}>A demonstração usa somente exemplos fictícios desta sessão.</Text>
+        <ActionButton label="Buscar assuntos e processos de exemplo" secondary onPress={() => router.push("/processos")} />
+      </Card>
+      <View style={showColumns ? styles.columns : styles.stack}>
+        <Card style={showColumns ? todayStyles.appointmentColumn : undefined}>
+          <Heading>Compromissos de hoje</Heading>
+          <Text style={styles.small}>Horários inventados para explorar a tela.</Text>
+          {appointments.map((appointment) => <View key={appointment.time} style={todayStyles.appointmentRow}>
+            <Text style={todayStyles.appointmentTime}>{appointment.time}</Text><View style={todayStyles.eventDot} />
+            <View style={[styles.flexible, styles.tight]}><Text style={styles.strong}>{appointment.title}</Text><Text style={styles.small}>{appointment.detail}</Text></View>
+          </View>)}
+          <ActionButton label="Abrir agenda" secondary onPress={() => router.push("/agenda")} />
+        </Card>
+        <Card style={showColumns ? styles.flexible : undefined}>
+          <Heading>Próximas tarefas</Heading>
+          <Text style={styles.small}>Conclua um exemplo e desfaça quando quiser.</Text>
+          <TaskList />
+        </Card>
+      </View>
+      <Card style={styles.priority}>
+        <Text style={styles.eyebrow}>CENÁRIO DE REVISÃO · DEMONSTRAÇÃO</Text>
+        <Heading>{reviewSeen ? "Você conheceu o fluxo de revisão" : "1 revisão para experimentar"}</Heading>
+        <Text style={styles.text}>{reviewSeen
+          ? "Exemplo visto. Nenhum prazo foi confirmado e nenhuma providência foi registrada em um processo real."
+          : "Confira a origem de uma comunicação antes de decidir o próximo passo. Nenhum tribunal foi consultado."}</Text>
+        {reviewSeen
+          ? <ActionButton label="Recomeçar este exemplo" secondary onPress={() => setReviewSeen(false)} />
+          : <ActionButton label="Entender a revisão" onPress={() => router.push("/revisao")} />}
+      </Card>
       <Card>
         <Heading>Conteúdo informativo</Heading>
         <Text style={styles.small}>Prepare um texto, revise e compartilhe manualmente quando estiver pronto.</Text>
-        <ActionButton label="Criar rascunho para redes sociais" secondary onPress={() => router.push("../conteudo")} />
+        <ActionButton label="Criar rascunho para redes sociais" secondary onPress={() => router.push("/conteudo")} />
       </Card>
     </Screen>
   );
+}
+
+function TodayLoading({ showMetricsRow, showColumns }: { showMetricsRow: boolean; showColumns: boolean }) {
+  return <SkeletonGroup label="Carregando os dados de Hoje" testID="today-first-load-skeleton">
+    <View style={showMetricsRow ? todayStyles.metrics : styles.stack}>
+      {[0, 1, 2].map((item) => <Card key={item} style={showMetricsRow ? todayStyles.metricInRow : undefined}>
+        <Skeleton width="56%" height={13} />
+        <Skeleton width="38%" height={38} />
+        <Skeleton width="72%" height={14} />
+        <Skeleton width="44%" height={36} radius="pill" />
+      </Card>)}
+    </View>
+    <Card>
+      <Skeleton width="40%" height={20} />
+      <SkeletonLines count={1} />
+      <Skeleton height={52} radius="card" />
+    </Card>
+    <View style={showColumns ? styles.columns : styles.stack}>
+      {[0, 1].map((item) => <Card key={item} style={showColumns ? styles.flexible : undefined}>
+        <Skeleton width="58%" height={21} />
+        <SkeletonLines count={2} />
+        {[0, 1, 2].map((row) => <View key={row} style={{ flexDirection: "row", gap: 10, alignItems: "center" }}>
+          {item === 0 ? <Skeleton width={44} height={20} /> : null}
+          <Skeleton height={48} radius="card" style={{ flex: 1 }} />
+        </View>)}
+      </Card>)}
+    </View>
+  </SkeletonGroup>;
+}
+
+type TodayIcon = ComponentProps<typeof Ionicons>["name"];
+
+function TodayAction({ label, onPress, icon }: { label: string; onPress: () => void; icon?: TodayIcon }) {
+  const [focused, setFocused] = useState(false);
+  return <Pressable accessibilityRole="button" onPress={onPress} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    style={({ pressed, hovered }) => [todayStyles.action, icon && todayStyles.shortcut, (pressed || hovered) && todayStyles.actionActive, focused && styles.focused]}>
+    {icon ? <Ionicons accessible={false} name={icon} size={18} color={colors.wine} /> : null}
+    <Text style={todayStyles.actionLabel}>{label}</Text>
+  </Pressable>;
+}
+
+function TodayMetric({ inRow, label, value, icon, description, warning, action, onPress }: {
+  inRow: boolean; label: string; value: string; icon: TodayIcon; description: string; warning?: boolean; action: string; onPress: () => void;
+}) {
+  return <Card style={[todayStyles.metric, inRow && todayStyles.metricInRow]}>
+    <View style={todayStyles.metricHeader}>
+      <Text style={[styles.eyebrow, styles.flexible, todayStyles.metricLabel]}>{label}</Text>
+      <View style={todayStyles.iconBox}><Ionicons accessible={false} name={icon} size={19} color={colors.wine} /></View>
+    </View>
+    <Text style={todayStyles.metricValue}>{value}</Text>
+    <Text style={[styles.small, warning && todayStyles.warning]}>{description}</Text>
+    <TodayAction label={action} onPress={onPress} />
+  </Card>;
+}
+
+function TodayEmpty({ icon, title, description }: { icon: TodayIcon; title: string; description: string }) {
+  return <View style={todayStyles.empty}>
+    <View style={todayStyles.iconBox}><Ionicons accessible={false} name={icon} size={19} color={colors.wine} /></View>
+    <Heading compact>{title}</Heading>
+    <Text style={styles.small}>{description}</Text>
+  </View>;
 }

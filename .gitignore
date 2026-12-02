@@ -18,6 +18,8 @@ playwright-report/
 .local/backup-drills/
 .local/e2e-web-build/
 apps/api/.wrangler-maintenance-e2e-*.jsonc
+/apps/api/wrangler.office.jsonc
+/apps/api/wrangler.production.jsonc
 
 # Editor directories and files
 .vscode/*

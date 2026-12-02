@@ -1,14 +1,18 @@
+import { BrowseToolbar } from "@/components/BrowseToolbar";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
 import { useEffect, useRef, useState } from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { Text, useWindowDimensions, View, type TextInputInstance } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View, type TextInputInstance, type ViewInstance } from "react-native";
 import { ActionButton, Card, Heading, Screen } from "@/components/Ui";
+import { FormDrawer } from "@/components/FormDrawer";
+import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
+import { DateField } from "@/components/DateField";
 import { amountToReceive, financialEntries, formatMoney } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
 import { colors, styles } from "@/theme";
-import { dateInputToIso, formatDateInputDraft, isoDateToInput } from "@/zoned-time";
+import { dateInputToIso, isoDateToInput } from "@/zoned-time";
 import { formatCentsInput, parseMoneyInput, sumCents } from "@/money";
 import { normalizeWorkspaceSearch } from "@/search";
 import { useWorkspaceSearchNavigation } from "@/WorkspaceSearchNavigation";
@@ -38,9 +42,15 @@ export default function FinanceScreen() {
   const searchQuery = searchQueries.finance;
   const normalizedSearch = normalizeWorkspaceSearch(searchQuery);
   const descriptionInput = useRef<TextInputInstance>(null);
+  const amountInput = useRef<TextInputInstance>(null);
+  const dueDateInput = useRef<TextInputInstance>(null);
+  const entryFormTrigger = useRef<ViewInstance>(null);
   const { width } = useWindowDimensions();
   const { demoMode } = useAuth();
   const api = useWorkData();
+  const hasLoadedWorkspace = Boolean(api.sessionInfo);
+  const initialWorkspaceLoad = api.loading && !hasLoadedWorkspace;
+  const [statusFilter, setStatusFilter] = useState<"all" | "planned" | "paid" | "cancelled">("all");
   const [description, setDescription] = useState("");
   const [amount, setAmount] = useState("");
   const [dueOn, setDueOn] = useState("");
@@ -65,6 +75,8 @@ export default function FinanceScreen() {
   const isFormOpen = formOpen || hasQuickAction;
   const [formNavigationVersion, setFormNavigationVersion] = useState(0);
   const [formIssue, setFormIssue] = useState("");
+  const [amountIssue, setAmountIssue] = useState("");
+  const [dueDateIssue, setDueDateIssue] = useState("");
   const [noticeMessage, setNoticeMessage] = useState("");
   const [entryMessages, setEntryMessages] = useState<Record<string, string>>({});
   const [pendingCancellationEntryId, setPendingCancellationEntryId] = useState<string | null>(null);
@@ -92,7 +104,7 @@ export default function FinanceScreen() {
   };
   const resetForm = () => {
     setDescription(""); setAmount(""); setDueOn(""); setCategory(""); setKind("income"); setEditingEntryId(null); setEditingEntryVersion(null);
-    setConfirmDiscard(false);
+    setConfirmDiscard(false); setAmountIssue(""); setDueDateIssue(""); setFormIssue("");
   };
   const changeEntryStatus = (entryId: string, status: "paid" | "cancelled", expectedUpdatedAt: string) => {
     if (statusSavingEntryId) return;
@@ -117,12 +129,17 @@ export default function FinanceScreen() {
     const amountCents = parseMoneyInput(amount);
     const normalizedDueOn = dueOn.trim() ? dateInputToIso(dueOn) : null;
     const validDueOn = !dueOn.trim() || normalizedDueOn !== null;
-    if (!description.trim() || amountCents === null || saving) {
-      setFormIssue("Informe uma descrição e um valor maior que zero, com até duas casas decimais."); return;
+    if (!description.trim() || saving) {
+      setFormIssue("Informe uma descrição para o lançamento."); return;
     }
+    if (amountCents === null) {
+      setAmountIssue("Informe um valor maior que zero, como 1.250,00, com até duas casas decimais."); amountInput.current?.focus(); return;
+    }
+    setAmountIssue("");
     if (!validDueOn) {
-      setFormIssue("Informe uma data válida no formato DD/MM/AAAA ou deixe o vencimento em branco."); return;
+      setDueDateIssue("Informe uma data válida ou deixe o vencimento em branco."); dueDateInput.current?.focus(); return;
     }
+    setDueDateIssue("");
     if (editingEntryId && !api.financialEntries.some((entry) => entry.id === editingEntryId && entry.status === "planned")) {
       setFormIssue("Esse lançamento não está mais previsto. Atualize a lista antes de editar."); return;
     }
@@ -141,13 +158,15 @@ export default function FinanceScreen() {
   };
   if (!demoMode) {
     const plannedEntries = api.financialEntries.filter((entry) => (entry.status ?? "planned") === "planned");
-    const searchedEntries = api.financialEntries.filter((entry) => normalizeWorkspaceSearch(`${entry.description} ${entry.category ?? ""}`).includes(normalizedSearch));
+    const searchedEntries = api.financialEntries.filter((entry) => (statusFilter === "all" || entry.status === statusFilter) && normalizeWorkspaceSearch(`${entry.description} ${entry.category ?? ""}`).includes(normalizedSearch));
     const incomePlanned = plannedEntries.filter((entry) => entry.kind === "income").map((entry) => entry.amountCents);
     const expensePlanned = plannedEntries.filter((entry) => entry.kind === "expense").map((entry) => entry.amountCents);
+    const plannedIncomeCents = sumCents(incomePlanned);
+    const plannedExpenseCents = sumCents(expensePlanned);
+    const plannedBalanceCents = plannedIncomeCents - plannedExpenseCents;
     const today = localDateKey(new Date());
     const hasDraft = hasFinancialDraft;
     const entryForm = isFormOpen ? <View testID="finance-entry-form"><Card>
-        <Heading>{editingEntryId ? "Editar lançamento" : "Novo lançamento"}</Heading>
         {formIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{formIssue}</Text> : null}
         <Text style={styles.strong}>Tipo do lançamento</Text>
         <View style={width < 480 ? styles.stack : styles.columns}>
@@ -157,66 +176,108 @@ export default function FinanceScreen() {
         <AccessibleTextInput ref={descriptionInput} accessibilityLabel="Descrição do lançamento" placeholder="Ex.: Honorários" placeholderTextColor={colors.muted}
           value={description} onChangeText={(value) => { setDescription(value); setFormIssue(""); }} editable={!saving} maxLength={160} style={styles.input} />
         <TourAnchor id="finance.amount">
-          <AccessibleTextInput accessibilityLabel="Valor em reais e centavos" placeholder="Ex.: 125,00" placeholderTextColor={colors.muted}
-            value={amount} onChangeText={(value) => { setAmount(value.replace(/[^\d,.]/g, "")); setFormIssue(""); }} editable={!saving} keyboardType="decimal-pad" maxLength={17} style={styles.input} />
+          <AccessibleTextInput ref={amountInput} accessibilityLabel="Valor em reais e centavos" placeholder="Ex.: 1.250,00" placeholderTextColor={colors.muted}
+            value={amount} onChangeText={(value) => { setAmount(value.replace(/[^\d,.]/g, "")); setAmountIssue(""); setFormIssue(""); }} editable={!saving} keyboardType="decimal-pad" maxLength={17} style={[styles.input, amountIssue ? { borderColor: colors.error } : null]} />
+          {amountIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{amountIssue}</Text> : null}
         </TourAnchor>
-        <AccessibleTextInput accessibilityLabel="Data de vencimento opcional no formato DD/MM/AAAA" placeholder="Vencimento (DD/MM/AAAA) · opcional" placeholderTextColor={colors.muted}
-          value={dueOn} onChangeText={(value) => { setDueOn(formatDateInputDraft(value)); setFormIssue(""); }} editable={!saving} keyboardType="numbers-and-punctuation" maxLength={10} style={styles.input} />
+        <DateField inputRef={dueDateInput} testID="finance-due-date" label="Data de vencimento" optional value={dueOn}
+          onChangeText={(value) => { setDueOn(value); setDueDateIssue(""); setFormIssue(""); }} disabled={saving} error={dueDateIssue} />
         <AccessibleTextInput accessibilityLabel="Categoria opcional do lançamento" placeholder="Categoria (opcional) · ex.: honorários" placeholderTextColor={colors.muted}
           value={category} onChangeText={setCategory} editable={!saving} maxLength={80} style={styles.input} />
         <Text style={styles.small}>O valor será convertido para centavos inteiros (BRL). Sem parcelas ou dados bancários.</Text>
-        <ActionButton label={saving ? "Salvando…" : editingEntryId ? "Salvar alterações" : "Cadastrar lançamento"} disabled={saving} onPress={saveEntry} />
-        <ActionButton label={editingEntryId ? "Cancelar edição" : "Cancelar cadastro"} secondary disabled={saving} onPress={() => setConfirmDiscard(true)} />
         {confirmDiscard ? <View style={styles.tight}>
           <Text accessibilityLiveRegion="assertive" style={styles.small}>Descartar este rascunho? As alterações ainda não salvas serão apagadas.</Text>
-          <ActionButton label="Descartar rascunho do lançamento" disabled={saving} onPress={() => { resetForm(); closeForm(); }} />
-          <ActionButton label="Continuar preenchendo lançamento" secondary disabled={saving} onPress={() => setConfirmDiscard(false)} />
         </View> : null}
       </Card></View> : null;
-    return <Screen title="Financeiro" subtitle="Acompanhe receitas e despesas previstas do escritório." scrollToTop={formNavigationVersion} tourScreenId="finance"
-      headerAction={<TourAnchor id="finance.new-entry">
+    const entryFormFooter = confirmDiscard
+      ? <View style={styles.actionRow}>
+        <ActionButton label="Descartar rascunho do lançamento" disabled={saving} onPress={() => { resetForm(); closeForm(); }} />
+        <ActionButton label="Continuar preenchendo lançamento" secondary disabled={saving} onPress={() => setConfirmDiscard(false)} />
+      </View>
+      : <View style={styles.actionRow}>
+        <ActionButton label={saving ? "Salvando…" : editingEntryId ? "Salvar alterações" : "Cadastrar lançamento"} disabled={saving} onPress={saveEntry} />
+        <ActionButton label={editingEntryId ? "Cancelar edição" : "Cancelar cadastro"} secondary disabled={saving} onPress={() => setConfirmDiscard(true)} />
+      </View>;
+    return <Screen eyebrow="Gestão" title="Financeiro" subtitle="Receitas e despesas previstas, com vencimentos em destaque." scrollToTop={formNavigationVersion} tourScreenId="finance"
+      headerAction={<View style={financeStyles.actions}>
+      {!isFormOpen && !hasDraft ? <ActionButton label="Lançar despesa" icon="remove-circle-outline" compact secondary onPress={() => { setKind("expense"); openForm(); }} /> : null}
+      <TourAnchor id="finance.new-entry">
         <ActionButton label={isFormOpen ? "Fechar formulário de lançamento" : editingEntryId ? "Continuar edição do lançamento" : hasDraft ? "Continuar lançamento" : "Novo lançamento"}
           accessibilityHint={isFormOpen ? "Fecha o formulário e mantém o rascunho para continuar depois." : "Abre o formulário para registrar uma receita ou despesa."}
-          secondary={isFormOpen} disabled={saving} onPress={() => isFormOpen ? closeForm() : openForm()} />
-      </TourAnchor>}>
+          ref={entryFormTrigger} secondary={isFormOpen} disabled={saving} onPress={() => isFormOpen ? closeForm() : openForm()} />
+      </TourAnchor></View>}>
       {noticeMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{noticeMessage}</Text> : null}
       {kindSelection.resumedDraft ? <Text accessibilityLiveRegion="polite" style={styles.notice}>Você já tem um rascunho financeiro. Confira o tipo antes de salvar ou descarte-o para começar outro.</Text> : null}
-      <Card>
-        <Heading>Valores previstos</Heading>
-        {api.loading ? <Text style={styles.small}>Carregando…</Text> : api.sessionInfo && !api.issue ? <View style={styles.stack}>
-          <View style={styles.tight}>
-            <Text style={styles.eyebrow}>RECEITAS A RECEBER</Text>
-            <Text accessibilityLabel="Total de receitas previstas" style={styles.amount}>{formatMoney(sumCents(incomePlanned))}</Text>
+      <View style={styles.tight}>
+        <Heading compact>Valores previstos</Heading>
+        {initialWorkspaceLoad ? <SkeletonGroup label="Carregando valores previstos" testID="finance-metrics-skeleton">
+          <View style={width >= 640 ? financeStyles.metricsRow : styles.stack}>
+            {[0, 1, 2].map((item) => <View key={item} style={[financeStyles.metric, financeStyles.metricSkeleton]}>
+              <Skeleton width="72%" height={14} />
+              <Skeleton width="48%" height={30} radius="card" />
+              <Skeleton width="60%" height={14} />
+            </View>)}
           </View>
-          <View style={styles.tight}>
+        </SkeletonGroup> : api.sessionInfo && hasLoadedWorkspace ? <View style={width >= 640 ? financeStyles.metricsRow : styles.stack}>
+          <View style={[financeStyles.metric, financeStyles.incomeMetric]}>
+            <Text style={styles.eyebrow}>RECEITAS A RECEBER</Text>
+            <Text accessibilityLabel="Total de receitas previstas" style={[styles.amount, financeStyles.incomeAmount]}>{formatMoney(plannedIncomeCents)}</Text>
+            <Text style={styles.small}>Ainda não recebidas</Text>
+          </View>
+          <View style={[financeStyles.metric, financeStyles.expenseMetric]}>
             <Text style={styles.eyebrow}>DESPESAS PREVISTAS</Text>
-            <Text accessibilityLabel="Total de despesas previstas" style={styles.amount}>{formatMoney(sumCents(expensePlanned))}</Text>
+            <Text accessibilityLabel="Total de despesas previstas" style={[styles.amount, financeStyles.expenseAmount]}>{formatMoney(plannedExpenseCents)}</Text>
+            <Text style={styles.small}>Ainda não pagas</Text>
+          </View>
+          <View style={[financeStyles.metric, financeStyles.balanceMetric]}>
+            <Text style={styles.eyebrow}>SALDO PREVISTO</Text>
+            <Text accessibilityLabel="Saldo previsto dos lançamentos em aberto" style={[styles.amount, financeStyles.balanceAmount]}>{formatMoney(plannedBalanceCents)}</Text>
+            <Text style={styles.small}>Receitas menos despesas em aberto</Text>
           </View>
         </View> : null}
-        {api.sessionInfo && !api.issue && !api.loading ? (() => {
+        {api.sessionInfo && hasLoadedWorkspace ? (() => {
           const overdue = api.financialEntries.filter((entry) => entry.status === "planned" && entry.dueOn && entry.dueOn < today).length;
           return overdue > 0 ? <Text accessibilityLiveRegion="polite" style={styles.badge}>{overdue === 1 ? "1 lançamento vencido" : `${overdue} lançamentos vencidos`} · confira primeiro</Text> : <Text style={styles.small}>Nenhum lançamento vencido.</Text>;
         })() : null}
         <Text style={styles.small}>Totais excluem lançamentos recebidos, pagos ou cancelados. Sem integração bancária ou conciliação.</Text>
-      </Card>
-      {entryForm}
+      </View>
+      <FormDrawer visible={isFormOpen} title={editingEntryId ? "Editar lançamento" : "Novo lançamento"} testID="finance-entry-dialog"
+        returnFocusRef={entryFormTrigger} onClose={closeForm} footer={isFormOpen ? entryFormFooter : undefined}>{entryForm}</FormDrawer>
       <Card>
         <Heading>Lançamentos</Heading>
-        {searchQuery ? <View style={styles.tight}><Text style={styles.small}>Resultados para “{searchQuery}”. Os totais acima consideram todo o escritório.</Text><ActionButton label="Limpar busca do financeiro" secondary onPress={() => setSearchQuery("finance", "")} /></View> : null}
-        {api.loading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando lançamentos…</Text> : null}
+        <BrowseToolbar label="Buscar lançamentos por descrição ou categoria" query={searchQuery}
+          onQueryChange={(value) => setSearchQuery("finance", value)} placeholder="Buscar lançamentos" clearLabel="Limpar busca do financeiro">
+          <View style={financeStyles.actions}>
+            {([{ id: "all", label: "Todos" }, { id: "planned", label: "Previstos" }, { id: "paid", label: "Baixados" }, { id: "cancelled", label: "Cancelados" }] as const).map(({ id, label }) =>
+              <ActionButton key={id} label={label} compact secondary={statusFilter !== id}
+                selected={statusFilter === id} onPress={() => setStatusFilter(id)} />)}
+          </View>
+        </BrowseToolbar>
+        {searchQuery ? <Text style={styles.small}>Resultados para “{searchQuery}”. Os totais acima consideram todo o escritório.</Text> : null}
+        {initialWorkspaceLoad ? <SkeletonGroup label="Carregando lançamentos" testID="finance-entries-skeleton">
+          {[0, 1, 2].map((item) => <View key={item} style={styles.tight}>
+            <Skeleton width="54%" height={18} />
+            <SkeletonLines count={2} />
+          </View>)}
+        </SkeletonGroup> : null}
+        {api.loading && hasLoadedWorkspace ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando lançamentos…</Text> : null}
         {api.issue ? <View style={styles.tight}><Text accessibilityLiveRegion="assertive" style={styles.text}>{api.issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => void api.refresh()} /></View> : null}
-        {api.sessionInfo && !api.loading && !api.issue && searchedEntries.length === 0 ? <Text style={styles.text}>{searchQuery ? "Nenhum lançamento corresponde à busca." : "Ainda não há lançamentos."}</Text> : null}
-        {api.sessionInfo && !api.issue && [...searchedEntries].sort((x, y) => (x.status === "planned" ? 0 : 1) - (y.status === "planned" ? 0 : 1) || (x.dueOn ?? "9999").localeCompare(y.dueOn ?? "9999")).map((entry) => <View key={entry.id} testID="financial-entry-row" style={styles.tight}>
-          <Text style={styles.strong}>{entry.description}</Text>
-          <Text style={styles.amount}>{formatMoney(entry.amountCents)}</Text>
-          <Text style={styles.text}>{entry.kind === "expense" ? "Despesa" : "Receita"}</Text>
+        {api.sessionInfo && hasLoadedWorkspace && searchedEntries.length === 0 ? <Text style={styles.text}>{searchQuery ? "Nenhum lançamento corresponde à busca." : statusFilter === "all" ? "Ainda não há lançamentos." : "Nenhum lançamento neste status."}</Text> : null}
+        {api.sessionInfo && [...searchedEntries].sort((x, y) => (x.status === "planned" ? 0 : 1) - (y.status === "planned" ? 0 : 1) || (x.dueOn ?? "9999").localeCompare(y.dueOn ?? "9999")).map((entry) => <View key={entry.id} testID="financial-entry-row" style={styles.tight}>
+          <View style={financeStyles.rowHeading}>
+            <View style={styles.flexible}>
+              <Text style={styles.strong}>{entry.description}</Text>
+              <Text style={styles.small}>{entry.kind === "expense" ? "Despesa" : "Receita"}</Text>
+            </View>
+            <Text style={[styles.amount, entry.kind === "expense" ? financeStyles.expenseAmount : financeStyles.incomeAmount]}>{formatMoney(entry.amountCents)}</Text>
+          </View>
           {entry.category ? <Text style={styles.small}>Categoria: {entry.category}</Text> : null}
           <Text accessibilityLabel={`Status do lançamento ${entry.description}: ${entry.status === "paid" ? (entry.kind === "income" ? "Recebido" : "Pago") : entry.status === "cancelled" ? "Cancelado" : "Previsto"}`}
             style={styles.small}>{entry.status === "paid" ? (entry.kind === "income" ? "Recebido" : "Pago") : entry.status === "cancelled" ? "Cancelado" : "Previsto"}</Text>
           {entryMessages[entry.id] ? <Text accessibilityLiveRegion="polite" style={styles.small}>{entryMessages[entry.id]}</Text> : null}
           {entry.status !== "paid" && entry.status !== "cancelled" ? <Text style={styles.small}>{dueLabel(entry.dueOn, today)}</Text> : null}
-          {entry.status === "planned" ? <View style={styles.stack}>
-            <ActionButton label={`Editar lançamento: ${entry.description}`} secondary disabled={saving} onPress={() => {
+          {entry.status === "planned" ? <View style={financeStyles.actions}>
+            <ActionButton label="Editar" accessibilityLabel={`Editar lançamento: ${entry.description}`} compact secondary disabled={saving} onPress={() => {
               if (editingEntryId === entry.id) { openForm(); return; }
               if (hasDraft) {
                 setNoticeMessage("Há um rascunho de lançamento. Continue ou descarte o rascunho antes de editar outro registro.");
@@ -226,7 +287,7 @@ export default function FinanceScreen() {
               setDueOn(isoDateToInput(entry.dueOn ?? "")); setCategory(entry.category ?? ""); setKind(entry.kind); setEditingEntryVersion(entry.updatedAt); setFormIssue(""); setFormOpen(true);
               setFormNavigationVersion((version) => version + 1);
             }} />
-            <ActionButton label={entry.kind === "income" ? `Marcar como recebido: ${entry.description}` : `Marcar como pago: ${entry.description}`} secondary disabled={saving || Boolean(statusSavingEntryId)} onPress={() => {
+            <ActionButton label={entry.kind === "income" ? "Marcar como recebido" : "Marcar como pago"} accessibilityLabel={entry.kind === "income" ? `Marcar como recebido: ${entry.description}` : `Marcar como pago: ${entry.description}`} compact secondary disabled={saving || Boolean(statusSavingEntryId)} onPress={() => {
               changeEntryStatus(entry.id, "paid", entry.updatedAt);
             }} />
             {pendingCancellationEntryId === entry.id ? <View style={styles.tight}>
@@ -235,7 +296,7 @@ export default function FinanceScreen() {
                 changeEntryStatus(entry.id, "cancelled", entry.updatedAt);
               }} />
               <ActionButton label={`Manter lançamento: ${entry.description}`} secondary disabled={Boolean(statusSavingEntryId)} onPress={() => setPendingCancellationEntryId(null)} />
-            </View> : <ActionButton label={`Cancelar lançamento: ${entry.description}`} secondary disabled={saving || Boolean(statusSavingEntryId)} onPress={() => {
+            </View> : <ActionButton label="Cancelar lançamento" accessibilityLabel={`Cancelar lançamento: ${entry.description}`} compact secondary disabled={saving || Boolean(statusSavingEntryId)} onPress={() => {
               setPendingCancellationEntryId(entry.id);
               setEntryMessages((current) => ({ ...current, [entry.id]: "" }));
             }} />}
@@ -267,3 +328,17 @@ export default function FinanceScreen() {
     </Screen>
   );
 }
+
+const financeStyles = StyleSheet.create({
+  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  rowHeading: { flexDirection: "row", alignItems: "center", gap: 12 },
+  metricsRow: { flexDirection: "row", alignItems: "stretch", gap: 12 },
+  metric: { flex: 1, minWidth: 0, padding: 14, borderRadius: 12, gap: 8 },
+  metricSkeleton: { backgroundColor: colors.canvas, borderWidth: 1, borderColor: colors.line },
+  incomeMetric: { backgroundColor: colors.greenWash },
+  expenseMetric: { backgroundColor: colors.wineWash },
+  balanceMetric: { backgroundColor: colors.goldWash },
+  incomeAmount: { color: colors.green, fontSize: 26 },
+  expenseAmount: { color: colors.error, fontSize: 26 },
+  balanceAmount: { color: colors.goldDark, fontSize: 26 },
+});

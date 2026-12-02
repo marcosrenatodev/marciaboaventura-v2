@@ -9,16 +9,32 @@ import {
   CloudDriveFilesResponseSchema,
   CloudDriveImportSchema,
   CourtPublicationSchema,
+  CourtPublicationDeadlineSaveSchema,
+  CourtPublicationDeadlineSchema,
   CourtPublicationReviewChangeSchema,
   CourtPublicationSyncSchema,
   CourtPublicationsResponseSchema,
+  CourtPollingSettingsSchema,
+  CourtPollingSettingsUpdateSchema,
+  CourtPollingOutcomeSchema,
+  CourtPollingZones,
+  CourtJobsOverviewSchema,
+  ScheduledCourtJobKeySchema,
+  CourtMovementSchema,
+  CourtMovementsResponseSchema,
   DjenDiscoveryRequestSchema,
   DjenDiscoveryResponseSchema,
+  ProfessionalOabPreferenceSchema,
   AppointmentCreateSchema,
   AppointmentSchema,
   AppointmentUpdateSchema,
   CourtCaseCursorSchema,
   CourtCaseCreateSchema,
+  CourtCaseDiscoveryDismissSchema,
+  CourtCaseDiscoveryListResponseSchema,
+  CourtCaseDiscoverySchema,
+  CourtCaseDiscoveryResolveResponseSchema,
+  CourtCaseDiscoveryResolveSchema,
   CourtCaseListResponseSchema,
   CourtCasePageSize,
   CourtCaseNoteCreateSchema,
@@ -67,6 +83,9 @@ import { handleDocuments, importPdfIntoVault } from "./documents";
 import { createOfficeDataExport } from "./data-export";
 import { apiRateLimitPolicies, consumeD1RateLimit } from "./rate-limit";
 import { djenExternalProviderEnabled, djenGate } from "./providers/djen-gate";
+import { DataJudProviderError, dataJudTribunalCodes, fetchDataJudMovements } from "./providers/datajud";
+import { localPollingClock, pollingWindow, scheduleFromRow, weekdaysMask } from "./court-polling-schedule";
+import { courtJobSample, monitorCourtJob, recentCourtJobEvents } from "./court-job-events";
 
 type Bindings = Env & {
   AUTH_BASE_URL: string;
@@ -89,6 +108,10 @@ type Bindings = Env & {
   DJEN_OAB_ENABLED?: string;
   DJEN_ENVIRONMENT?: string;
   DJEN_TEST_FIXTURES?: string;
+  DATAJUD_ENABLED?: string;
+  DATAJUD_PUBLIC_API_KEY?: string;
+  DATAJUD_TEST_FIXTURES?: string;
+  COURT_SCHEDULER_ENABLED?: string;
   SERVICE_MODE?: string;
   MARCIA_E2E_AUTH_FIXTURES?: string;
   MARCIA_E2E_AUTH_CONTROL_SECRET?: string;
@@ -104,6 +127,14 @@ const apiSecurityHeaders = {
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
 } as const;
+const defaultCourtBrowserUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function courtQueryUserAgent(request?: Request): string {
+  const candidate = request?.headers.get("User-Agent")?.trim() ?? "";
+  return candidate.startsWith("Mozilla/") && candidate.length <= 256 && !/[\r\n]/.test(candidate) && !candidate.includes("\u0000")
+    ? candidate
+    : defaultCourtBrowserUserAgent;
+}
 const responseHeaders = {
   ...apiSecurityHeaders,
   "Content-Type": "application/json; charset=utf-8",
@@ -184,6 +215,8 @@ type TenantSession = {
   tenant: { id: string; role: "owner" | "member" };
   sessionCreatedAt: string;
 };
+type CourtActor = { tenant: { id: string }; user: { id: string } };
+type ScheduledCourtJob = z.infer<typeof ScheduledCourtJobKeySchema>;
 
 const guidedTourId = "office_basics_v1" as const;
 
@@ -244,12 +277,19 @@ async function markGuidedTourScreenSeen(request: Request, env: Bindings, auth: T
   }
 }
 
-function legalResearchFromRow(row: Record<string, unknown>): unknown {
+function legalResearchFromRow(row: Record<string, unknown>): z.infer<typeof LegalResearchSchema> {
   return LegalResearchSchema.parse({
     id: row.research_id, tenantId: row.tenant_id, query: row.query, courtId: row.court_id,
     sourceUrl: row.source_url, createdAt: row.created_at, updatedAt: row.updated_at,
     archivedAt: row.archived_at,
   });
+}
+
+async function getLegalResearch(env: Bindings, auth: TenantSession, researchId: string): Promise<Response> {
+  const row = await env.DB.prepare(`SELECT research_id, tenant_id, query, court_id, source_url, created_at, updated_at, archived_at
+    FROM legal_researches WHERE tenant_id = ?1 AND research_id = ?2`)
+    .bind(auth.tenant.id, researchId).first<Record<string, unknown>>();
+  return row ? jsonResponse(legalResearchFromRow(row), 200) : jsonResponse({ error: "not_found" }, 404);
 }
 
 function encodeLegalResearchCursor(cursor: z.infer<typeof LegalResearchCursorSchema>): string {
@@ -423,7 +463,7 @@ async function changeLegalResearchStatus(request: Request, env: Bindings, auth: 
   }
 }
 
-function socialContentDraftFromRow(row: Record<string, unknown>): unknown {
+function socialContentDraftFromRow(row: Record<string, unknown>): z.infer<typeof SocialContentDraftSchema> {
   return SocialContentDraftSchema.parse({
     id: row.draft_id, tenantId: row.tenant_id, platform: row.platform, topic: row.topic,
     content: row.content, createdAt: row.created_at, updatedAt: row.updated_at,
@@ -437,6 +477,13 @@ async function socialContentDrafts(request: Request, env: Bindings, auth: Tenant
     ).bind(auth.tenant.id).all<Record<string, unknown>>();
     const items = rows.results.map(socialContentDraftFromRow);
     return jsonResponse({ items }, 200);
+  }
+
+  if (request.method === "GET" && draftId) {
+    const row = await env.DB.prepare(
+      "SELECT draft_id, tenant_id, platform, topic, content, created_at, updated_at FROM social_content_drafts WHERE tenant_id = ?1 AND draft_id = ?2",
+    ).bind(auth.tenant.id, draftId).first<Record<string, unknown>>();
+    return row ? jsonResponse(socialContentDraftFromRow(row), 200) : jsonResponse({ error: "not_found" }, 404);
   }
 
   if (request.method === "POST" && !draftId) {
@@ -485,7 +532,7 @@ async function socialContentDrafts(request: Request, env: Bindings, auth: Tenant
     }
   }
 
-  return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: draftId ? "PATCH, OPTIONS" : "GET, POST, OPTIONS" });
+  return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: draftId ? "GET, PATCH, OPTIONS" : "GET, POST, OPTIONS" });
 }
 
 function clientFromRow(row: Record<string, unknown>): unknown {
@@ -723,6 +770,91 @@ async function readIntegrationSettings(env: Bindings, auth: TenantSession): Prom
   } catch {
     return jsonResponse({ error: "vault_unavailable" }, 503);
   }
+}
+
+type CourtPollingRow = {
+  enabled: number; weekdays_mask: number; start_time: string; time_zone: string; updated_at: string;
+  last_run_at: string | null; last_outcome: z.infer<typeof CourtPollingOutcomeSchema> | null;
+};
+const pollingSettingsColumns = "enabled, weekdays_mask, start_time, time_zone, updated_at, last_run_at, last_outcome";
+
+function courtSchedulerAvailable(env: Bindings) {
+  return env.COURT_SCHEDULER_ENABLED === "true" && !serviceMaintenanceEnabled(env);
+}
+
+function courtPollingState(env: Bindings, row: CourtPollingRow | null, job: ScheduledCourtJob) {
+  const enabled = row?.enabled === 1;
+  const schedule = row ? scheduleFromRow(row.weekdays_mask, row.start_time, row.time_zone) : null;
+  const providerAvailable = courtJobAdapters[job].available(env);
+  const schedulerAvailable = courtSchedulerAvailable(env);
+  const window = enabled && schedule && providerAvailable && schedulerAvailable
+    ? pollingWindow(new Date(), schedule)
+    : { windowOpen: false, nextWindowOn: null };
+  return CourtPollingSettingsSchema.parse({
+    enabled, schedule, providerAvailable, schedulerAvailable, ...window,
+    updatedAt: row?.updated_at ?? null, lastRunAt: row?.last_run_at ?? null, lastOutcome: row?.last_outcome ?? null,
+  });
+}
+
+async function courtPollingSettings(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  if (request.method === "GET") {
+    const job = "datajud_movements";
+    const row = await env.DB.prepare(`SELECT ${pollingSettingsColumns} FROM court_job_schedules WHERE tenant_id = ?1 AND job = ?2`)
+      .bind(auth.tenant.id, job).first<CourtPollingRow>();
+    return jsonResponse(courtPollingState(env, row, job), 200);
+  }
+  if (request.method !== "PUT") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, PUT, OPTIONS" });
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403);
+
+  const parsed = CourtPollingSettingsUpdateSchema.safeParse(await readJson(request));
+  if (!parsed.success) {
+    return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  }
+  const { enabled, schedule, job = "datajud_movements" } = parsed.data;
+  if (enabled && !courtJobAdapters[job].available(env)) return jsonResponse({ error: "court_polling_provider_unavailable" }, 503);
+  try {
+    const saved = await env.DB.prepare(`INSERT INTO court_job_schedules
+      (tenant_id, enabled, updated_at, updated_by_user_id, weekdays_mask, start_time, time_zone, job)
+      VALUES (?1, ?2, ?3, ?4, COALESCE(?5, 0), COALESCE(?6, '08:00'), COALESCE(?7, 'America/Sao_Paulo'), ?8)
+      ON CONFLICT (tenant_id, job) DO UPDATE SET enabled = excluded.enabled,
+        updated_at = excluded.updated_at, updated_by_user_id = excluded.updated_by_user_id,
+        weekdays_mask = COALESCE(?5, court_job_schedules.weekdays_mask),
+        start_time = COALESCE(?6, court_job_schedules.start_time),
+        time_zone = COALESCE(?7, court_job_schedules.time_zone)
+      RETURNING ${pollingSettingsColumns}`)
+      .bind(auth.tenant.id, enabled ? 1 : 0, new Date().toISOString(), auth.user.id,
+        schedule ? weekdaysMask(schedule.weekdays) : null, schedule?.time ?? null, schedule?.timeZone ?? null, job)
+      .first<CourtPollingRow>();
+    if (!saved) return jsonResponse({ error: "write_failed" }, 500);
+    return jsonResponse(courtPollingState(env, saved, job), 200);
+  } catch {
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+}
+
+async function courtJobsOverview(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, OPTIONS" });
+  const [rows, events] = await Promise.all([
+    env.DB.prepare(`SELECT job, ${pollingSettingsColumns} FROM court_job_schedules WHERE tenant_id = ?1`)
+      .bind(auth.tenant.id).all<CourtPollingRow & { job: ScheduledCourtJob }>(),
+    recentCourtJobEvents(env.DB, auth.tenant.id),
+  ]);
+  const djenFixture = env.DJEN_TEST_FIXTURES === "true";
+  const djenReady = Boolean(djenEnvironment(env)) && djenGate({
+    enabled: env.DJEN_ENABLED, schemaVerified: env.DJEN_SCHEMA_VERIFIED, testFixtures: env.DJEN_TEST_FIXTURES,
+    requestHostname: new URL(request.url).hostname,
+  }) === "ready";
+  return jsonResponse(CourtJobsOverviewSchema.parse({
+    events,
+    jobs: [
+      ...ScheduledCourtJobKeySchema.options.map((id) => ({
+        id,
+        available: id === "djen_publications" ? djenReady : dataJudEnabled(env),
+        polling: courtPollingState(env, rows.results.find((row) => row.job === id) ?? null, id),
+      })),
+      { id: "djen_oab", available: djenReady && (djenFixture || env.DJEN_OAB_ENABLED === "true"), polling: null },
+    ],
+  }), 200);
 }
 
 async function saveIntegrationSettings(request: Request, env: Bindings, auth: TenantSession, provider: IntegrationProvider): Promise<Response> {
@@ -1521,6 +1653,17 @@ type CourtPublicationRow = {
   review_status: "pending" | "reviewed" | null;
   reviewed_at: string | null;
   review_updated_at: string | null;
+  mentioned_deadline_start_on: string | null;
+  mentioned_deadline_early_read: number;
+  deadline_source_inactive: number;
+  details_json: string | null;
+  deadline_task_id: string | null;
+  deadline_title: string | null;
+  deadline_base_on: string | null;
+  deadline_due_on: string | null;
+  deadline_confirmed_at: string | null;
+  deadline_updated_at: string | null;
+  deadline_status: string | null;
 };
 type CourtCaseNoteRow = {
   tenant_id: string;
@@ -1532,9 +1675,28 @@ type CourtCaseNoteRow = {
 type CourtPublicationSyncRow = {
   status: "items_returned" | "empty_unconfirmed" | "rate_limited" | "source_error";
   source_environment: DjenEnvironment;
-  checked_at: string;
+  checked_at: string | null;
   returned_count: number;
   warning_code: "coverage_unverified" | "empty_unconfirmed" | "rate_limited" | "source_unavailable" | "invalid_response" | "process_number_required" | null;
+};
+
+type CourtMovementRow = {
+  source_hash: string;
+  movement_code: string | null;
+  movement_name: string;
+  source_date: string;
+  grade: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+};
+
+type CourtMovementSyncRow = {
+  status: "items_returned" | "empty_unconfirmed" | "rate_limited" | "source_error" | "provider_disabled" | "unsupported_tribunal" | "process_number_required";
+  tribunal_code: string | null;
+  checked_at: string;
+  source_updated_at: string | null;
+  returned_count: number;
+  warning_code: "coverage_unverified" | "empty_unconfirmed" | "rate_limited" | "source_unavailable" | "invalid_response" | "process_number_required" | "unsupported_tribunal" | null;
 };
 
 function djenEnvironment(env: Bindings): DjenEnvironment | null {
@@ -1597,37 +1759,48 @@ async function courtCaseNotes(request: Request, env: Bindings, auth: TenantSessi
   }
 }
 
-async function readCourtPublications(env: Bindings, auth: TenantSession, caseId: string, cursorValue: string | null = null): Promise<Response> {
-  let cursor: { firstSeenAt: string; hash: string } | null = null;
+async function readCourtPublications(env: Bindings, auth: CourtActor, caseId: string, cursorValue: string | null = null, orderByEvent = false, includeDetails = false): Promise<Response> {
+  const dateColumn = orderByEvent ? "COALESCE(p.available_on, '')" : "p.first_seen_at";
+  const cursorDateKey = orderByEvent ? "availableOn" : "firstSeenAt";
+  const cursorDateSchema = orderByEvent ? z.string().regex(/^(?:\d{4}-\d{2}-\d{2})?$/) : z.string().datetime({ offset: true });
+  let cursor: { date: string; hash: string } | null = null;
   if (cursorValue !== null) {
     try {
       if (cursorValue.length > 1024 || !/^[A-Za-z0-9_-]+$/.test(cursorValue)) throw new Error("invalid cursor");
       const raw = cursorValue.replace(/-/g, "+").replace(/_/g, "/");
-      const parsed = z.object({ firstSeenAt: z.string().datetime({ offset: true }), hash: z.string().regex(/^[A-Za-z0-9_-]{12,128}$/) }).strict()
+      const parsed = z.object({ [cursorDateKey]: cursorDateSchema, hash: z.string().regex(/^[A-Za-z0-9_-]{12,128}$/) }).strict()
         .safeParse(JSON.parse(atob(raw + "=".repeat((4 - raw.length % 4) % 4))));
-      if (!parsed.success) throw new Error("invalid cursor");
-      cursor = parsed.data;
+      const date = parsed.success ? parsed.data[cursorDateKey] : undefined;
+      if (!parsed.success || date === undefined || parsed.data.hash === undefined) throw new Error("invalid cursor");
+      cursor = { date, hash: parsed.data.hash };
     } catch { return jsonResponse({ error: "invalid_cursor" }, 400); }
   }
   const courtCase = await env.DB.prepare("SELECT case_id FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL")
     .bind(auth.tenant.id, caseId).first<{ case_id: string }>();
   if (!courtCase) return jsonResponse({ error: "not_found" }, 404);
   if (cursor) {
-    const anchor = await env.DB.prepare(`SELECT 1 FROM court_publications
-      WHERE tenant_id = ?1 AND case_id = ?2 AND first_seen_at = ?3 AND source_hash = ?4`)
-      .bind(auth.tenant.id, caseId, cursor.firstSeenAt, cursor.hash).first();
+    const anchor = await env.DB.prepare(`SELECT 1 FROM court_publications p
+      WHERE p.tenant_id = ?1 AND p.case_id = ?2 AND ${dateColumn} = ?3 AND p.source_hash = ?4`)
+      .bind(auth.tenant.id, caseId, cursor.date, cursor.hash).first();
     if (!anchor) return jsonResponse({ error: "invalid_cursor" }, 400);
   }
 
   const [publicationRows, syncRow] = await Promise.all([
     env.DB.prepare(`SELECT p.source_hash, p.source_environment, p.tribunal_code, p.communication_type, p.available_on, p.first_seen_at, p.last_seen_at,
-        r.status AS review_status, r.reviewed_at, r.updated_at AS review_updated_at
+        r.status AS review_status, r.reviewed_at, r.updated_at AS review_updated_at,
+        p.mentioned_deadline_start_on, p.mentioned_deadline_early_read, p.deadline_source_inactive,
+        ${includeDetails ? "p.details_json" : "NULL AS details_json"},
+        t.task_id AS deadline_task_id, t.title AS deadline_title, t.deadline_base_on,
+        t.scheduled_on AS deadline_due_on, t.deadline_confirmed_at, t.updated_at AS deadline_updated_at,
+        t.status AS deadline_status
       FROM court_publications p LEFT JOIN court_publication_reviews r
         ON r.tenant_id = p.tenant_id AND r.case_id = p.case_id AND r.source_hash = p.source_hash
+      LEFT JOIN tasks t ON t.tenant_id = p.tenant_id AND t.deadline_case_id = p.case_id
+        AND t.deadline_publication_hash = p.source_hash AND t.deleted_at IS NULL
       WHERE p.tenant_id = ?1 AND p.case_id = ?2
-        AND (?3 IS NULL OR p.first_seen_at < ?3 OR (p.first_seen_at = ?3 AND p.source_hash < ?4))
-      ORDER BY p.first_seen_at DESC, p.source_hash DESC LIMIT 101`)
-      .bind(auth.tenant.id, caseId, cursor?.firstSeenAt ?? null, cursor?.hash ?? null).all<CourtPublicationRow>(),
+        AND (?3 IS NULL OR ${dateColumn} < ?3 OR (${dateColumn} = ?3 AND p.source_hash < ?4))
+      ORDER BY ${dateColumn} DESC, p.source_hash DESC LIMIT 101`)
+      .bind(auth.tenant.id, caseId, cursor?.date ?? null, cursor?.hash ?? null).all<CourtPublicationRow>(),
     env.DB.prepare("SELECT status, source_environment, checked_at, returned_count, warning_code FROM court_publication_syncs WHERE tenant_id = ?1 AND case_id = ?2")
       .bind(auth.tenant.id, caseId).first<CourtPublicationSyncRow>(),
   ]);
@@ -1636,7 +1809,7 @@ async function readCourtPublications(env: Bindings, auth: TenantSession, caseId:
   const hasMoreSaved = publicationRows.results.length > 100;
   const pageRows = publicationRows.results.slice(0, 100);
   const lastRow = pageRows.at(-1);
-  const nextCursor = hasMoreSaved && lastRow ? btoa(JSON.stringify({ firstSeenAt: lastRow.first_seen_at, hash: lastRow.source_hash })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
+  const nextCursor = hasMoreSaved && lastRow ? btoa(JSON.stringify({ [cursorDateKey]: orderByEvent ? lastRow.available_on ?? "" : lastRow.first_seen_at, hash: lastRow.source_hash })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : null;
   const items = pageRows.map((row) => CourtPublicationSchema.parse({
     id: row.source_hash,
     tenantId: auth.tenant.id,
@@ -1647,9 +1820,20 @@ async function readCourtPublications(env: Bindings, auth: TenantSession, caseId:
     tribunalCode: row.tribunal_code,
     communicationType: row.communication_type,
     availableOn: row.available_on,
+    ...(row.details_json ? { details: JSON.parse(row.details_json) } : {}),
     certificateUrl: djenCertificateUrl(row.source_hash, row.source_environment),
     firstSeenAt: row.first_seen_at,
     lastSeenAt: row.last_seen_at,
+    deadlineMention: row.mentioned_deadline_start_on ? {
+      startOn: row.mentioned_deadline_start_on,
+      earlyReadingQualification: row.mentioned_deadline_early_read === 1,
+    } : null,
+    deadlineSourceInactive: row.deadline_source_inactive === 1,
+    agendaDeadline: row.deadline_task_id ? {
+      id: row.deadline_task_id, title: row.deadline_title, baseOn: row.deadline_base_on,
+      dueOn: row.deadline_due_on, confirmedAt: row.deadline_confirmed_at,
+      updatedAt: row.deadline_updated_at, status: row.deadline_status,
+    } : null,
     review: {
       status: row.review_status ?? "pending",
       reviewedAt: row.reviewed_at,
@@ -1677,6 +1861,71 @@ async function readCourtPublications(env: Bindings, auth: TenantSession, caseId:
     hasMoreSaved,
     nextCursor,
   }), 200);
+}
+
+async function saveCourtPublicationDeadline(
+  request: Request, env: Bindings, auth: TenantSession, caseId: string, sourceHash: string,
+): Promise<Response> {
+  const parsed = CourtPublicationDeadlineSaveSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request" }, 400);
+  const { title, baseOn, dueOn, expectedUpdatedAt } = parsed.data;
+  const tenantId = auth.tenant.id;
+  const userId = auth.user.id;
+  const now = new Date(Math.max(Date.now(), expectedUpdatedAt ? Date.parse(expectedUpdatedAt) + 1 : 0)).toISOString();
+  const activePublication = `SELECT 1 FROM court_publications p
+    JOIN court_cases c ON c.tenant_id = p.tenant_id AND c.case_id = p.case_id
+    WHERE p.tenant_id = ?1 AND p.case_id = ?2 AND p.source_hash = ?3 AND p.source_environment = 'production'
+      AND p.deadline_source_inactive = 0 AND c.status = 'active' AND c.deleted_at IS NULL`;
+  const key = [tenantId, caseId, sourceHash];
+  const fields = [title, baseOn, dueOn, now, userId];
+  const lookup = env.DB.prepare(`SELECT * FROM tasks WHERE tenant_id = ?1 AND deadline_case_id = ?2
+    AND deadline_publication_hash = ?3 AND deleted_at IS NULL`).bind(...key);
+  const write = expectedUpdatedAt === null
+    ? env.DB.prepare(`INSERT INTO tasks (tenant_id, task_id, matter_id, title, status, scheduled_on,
+        created_at, updated_at, created_by_user_id, updated_by_user_id, deadline_case_id, deadline_publication_hash,
+        deadline_base_on, deadline_confirmed_at, deadline_confirmed_by_user_id)
+      SELECT ?1, ?9, c.matter_id, ?4, 'todo', ?6, ?7, ?7, ?8, ?8, ?2, ?3, ?5, ?7, ?8
+      FROM court_cases c WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND EXISTS (${activePublication})
+        AND NOT EXISTS (SELECT 1 FROM tasks WHERE tenant_id = ?1 AND deadline_case_id = ?2
+          AND deadline_publication_hash = ?3 AND deleted_at IS NULL)
+      `).bind(...key, ...fields, crypto.randomUUID())
+    : env.DB.prepare(`UPDATE tasks SET title = ?4, deadline_base_on = ?5, scheduled_on = ?6, updated_at = ?7,
+        updated_by_user_id = ?8, deadline_confirmed_at = ?7, deadline_confirmed_by_user_id = ?8
+      WHERE tenant_id = ?1 AND deadline_case_id = ?2 AND deadline_publication_hash = ?3
+        AND updated_at = ?9 AND deleted_at IS NULL AND status IN ('todo', 'in_progress')
+        AND EXISTS (${activePublication}) `).bind(...key, ...fields, expectedUpdatedAt);
+  const audit = env.DB.prepare(`INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type,
+      entity_id, action, created_at, request_id, metadata)
+    SELECT ?1, ?4, ?5, 'task', task_id, ?6, ?7, ?8, ?9 FROM tasks
+    WHERE tenant_id = ?1 AND deadline_case_id = ?2 AND deadline_publication_hash = ?3
+      AND updated_at = ?7 AND deleted_at IS NULL AND changes() = 1`)
+    .bind(...key, crypto.randomUUID(), userId, expectedUpdatedAt === null ? "created" : "updated",
+      now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ source: "DJEN", baseOn, dueOn }));
+  const reply = (row: Record<string, unknown>, status: number) => jsonResponse({
+    deadline: CourtPublicationDeadlineSchema.parse({
+      id: row.task_id, title: row.title, baseOn: row.deadline_base_on, dueOn: row.scheduled_on,
+      confirmedAt: row.deadline_confirmed_at, updatedAt: row.updated_at, status: row.status,
+    }),
+    task: mapRow("task", row),
+  }, status);
+  try {
+    const [result, audited, read] = await env.DB.batch<Record<string, unknown>>([write, audit, lookup]);
+    const current = read?.results[0];
+    if (result?.meta.changes === 1) return audited?.meta.changes === 1 && current
+      ? reply(current, expectedUpdatedAt === null ? 201 : 200) : jsonResponse({ error: "write_failed" }, 500);
+
+    if (!(await env.DB.prepare(activePublication).bind(...key).first())) {
+      return jsonResponse({ error: "deadline_publication_unavailable" }, 404);
+    }
+    // An exact retry after a lost response is safe, including when another tab submitted it first.
+    if (current && current.title === title && current.deadline_base_on === baseOn && current.scheduled_on === dueOn
+      && current.deadline_confirmed_by_user_id === userId && ["todo", "in_progress"].includes(String(current.status))) {
+      return reply(current, 200);
+    }
+    return jsonResponse({ error: "deadline_conflict" }, 409);
+  } catch {
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
 }
 
 async function updateCourtPublicationReview(
@@ -1738,21 +1987,267 @@ async function updateCourtPublicationReview(
 }
 
 async function acquireCourtProviderSlot(env: Bindings, now: string): Promise<number | null> {
-  const nextAllowedAt = new Date(Date.parse(now) + 3_000).toISOString();
-  const result = await env.DB.prepare(`INSERT INTO court_provider_rate_limits (provider, next_allowed_at)
-      VALUES ('djen', ?1)
-      ON CONFLICT (provider) DO UPDATE SET next_allowed_at = excluded.next_allowed_at
-      WHERE court_provider_rate_limits.next_allowed_at <= ?2`)
+  const nextAllowedAt = new Date(Date.parse(now) + 10_000).toISOString();
+  const result = await env.DB.prepare(`INSERT INTO court_query_rate_limits (id, next_allowed_at)
+      VALUES (1, ?1)
+      ON CONFLICT (id) DO UPDATE SET next_allowed_at = excluded.next_allowed_at
+      WHERE court_query_rate_limits.next_allowed_at <= ?2`)
     .bind(nextAllowedAt, now).run();
   if ((result.meta.changes ?? 0) === 1) return null;
-  const row = await env.DB.prepare("SELECT next_allowed_at FROM court_provider_rate_limits WHERE provider = 'djen'").first<{ next_allowed_at: string }>();
-  return row ? Math.max(1, Math.ceil((Date.parse(row.next_allowed_at) - Date.parse(now)) / 1000)) : 3;
+  const row = await env.DB.prepare("SELECT next_allowed_at FROM court_query_rate_limits WHERE id = 1").first<{ next_allowed_at: string }>();
+  return row ? Math.max(1, Math.ceil((Date.parse(row.next_allowed_at) - Date.parse(now)) / 1000)) : 10;
 }
 
 async function extendCourtProviderPause(env: Bindings, retryAfterSeconds: number): Promise<void> {
-  const nextAllowedAt = new Date(Date.now() + Math.max(3, retryAfterSeconds) * 1000).toISOString();
-  await env.DB.prepare("UPDATE court_provider_rate_limits SET next_allowed_at = ?1 WHERE provider = 'djen' AND next_allowed_at < ?1")
+  const nextAllowedAt = new Date(Date.now() + Math.max(10, retryAfterSeconds) * 1000).toISOString();
+  await env.DB.prepare("UPDATE court_query_rate_limits SET next_allowed_at = ?1 WHERE id = 1 AND next_allowed_at < ?1")
     .bind(nextAllowedAt).run();
+}
+
+function dataJudEnabled(env: Bindings): boolean {
+  return env.DATAJUD_ENABLED === "true" && Boolean(env.DATAJUD_PUBLIC_API_KEY);
+}
+
+async function readCourtMovements(env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+  const courtCase = await env.DB.prepare("SELECT case_number FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL")
+    .bind(auth.tenant.id, caseId).first<{ case_number: string | null }>();
+  if (!courtCase) return jsonResponse({ error: "not_found" }, 404);
+  const [rows, syncRow] = await Promise.all([
+    env.DB.prepare(`SELECT source_hash, movement_code, movement_name, source_date, grade, first_seen_at, last_seen_at
+      FROM court_movements WHERE tenant_id = ?1 AND case_id = ?2
+      ORDER BY source_date DESC, source_hash DESC LIMIT 200`)
+      .bind(auth.tenant.id, caseId).all<CourtMovementRow>(),
+    env.DB.prepare(`SELECT status, tribunal_code, checked_at, source_updated_at, returned_count, warning_code
+      FROM court_movement_syncs WHERE tenant_id = ?1 AND case_id = ?2`)
+      .bind(auth.tenant.id, caseId).first<CourtMovementSyncRow>(),
+  ]);
+  const digits = courtCase.case_number?.replace(/\D/g, "") ?? "";
+  const tribunalLabel = ({ "816": "TJPR", "821": "TJRS", "824": "TJSC", "404": "TRF4" } as Record<string, string>)[digits.slice(13, 16)] ?? null;
+  return jsonResponse(CourtMovementsResponseSchema.parse({
+    providerEnabled: dataJudEnabled(env),
+    tribunalCode: syncRow?.tribunal_code ?? (digits.length === 20 ? tribunalLabel : null),
+    sourceUrl: "https://datajud-wiki.cnj.jus.br/api-publica/",
+    sync: syncRow ? {
+      status: syncRow.status,
+      checkedAt: syncRow.checked_at,
+      sourceUpdatedAt: syncRow.source_updated_at,
+      returnedCount: syncRow.returned_count,
+      warningCode: syncRow.warning_code,
+    } : { status: "not_checked", checkedAt: null, sourceUpdatedAt: null, returnedCount: 0, warningCode: null },
+    items: rows.results.map((row) => CourtMovementSchema.parse({
+      source: "DataJud/CNJ",
+      sourceHash: row.source_hash,
+      code: row.movement_code,
+      name: row.movement_name,
+      sourceDate: row.source_date,
+      grade: row.grade,
+      firstSeenAt: row.first_seen_at,
+      lastSeenAt: row.last_seen_at,
+    })),
+  }), 200);
+}
+
+async function writeCourtMovementSync(
+  env: Bindings,
+  tenantId: string,
+  caseId: string,
+  actorUserId: string,
+  expectedCaseNumber: string,
+  status: CourtMovementSyncRow["status"],
+  tribunalCode: string | null,
+  checkedAt: string | null,
+  sourceUpdatedAt: string | null,
+  warningCode: CourtMovementSyncRow["warning_code"],
+  movements: Awaited<ReturnType<typeof fetchDataJudMovements>>["items"] = [],
+  requestId = crypto.randomUUID(),
+): Promise<"saved" | "case_changed" | "failed"> {
+  const latestMovements = [...movements].sort((left, right) => Date.parse(right.sourceDate) - Date.parse(left.sourceDate)).slice(0, 100);
+  const statements = latestMovements.map((movement) => env.DB.prepare(`INSERT INTO court_movements (
+        tenant_id, case_id, source_hash, source, movement_code, movement_name, source_date, grade, first_seen_at, last_seen_at
+      ) SELECT ?1, ?2, ?3, 'DataJud/CNJ', ?4, ?5, ?6, ?7, ?8, ?8
+      WHERE EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND case_number = ?9 AND status = 'active' AND deleted_at IS NULL)
+      ON CONFLICT (tenant_id, case_id, source_hash) DO UPDATE SET last_seen_at = excluded.last_seen_at`)
+    .bind(tenantId, caseId, movement.sourceHash, movement.code, movement.name, movement.sourceDate, movement.grade, checkedAt, expectedCaseNumber));
+  statements.push(env.DB.prepare(`INSERT INTO court_movement_syncs (
+        tenant_id, case_id, status, tribunal_code, checked_at, source_updated_at, returned_count, warning_code, checked_by_user_id
+      ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+      WHERE EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND case_number = ?10 AND status = 'active' AND deleted_at IS NULL)
+      ON CONFLICT (tenant_id, case_id) DO UPDATE SET status = excluded.status, tribunal_code = excluded.tribunal_code,
+        checked_at = excluded.checked_at, source_updated_at = excluded.source_updated_at, returned_count = excluded.returned_count,
+        warning_code = excluded.warning_code, checked_by_user_id = excluded.checked_by_user_id`)
+    .bind(tenantId, caseId, status, tribunalCode, checkedAt, sourceUpdatedAt, latestMovements.length, warningCode, actorUserId, expectedCaseNumber));
+  statements.push(env.DB.prepare(`INSERT INTO court_movement_sync_audit_events (
+        tenant_id, event_id, case_id, actor_user_id, status, returned_count, created_at, request_id
+      ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE changes() = 1`)
+    .bind(tenantId, crypto.randomUUID(), caseId, actorUserId, status, latestMovements.length, new Date().toISOString(), requestId));
+  try {
+    const result = await env.DB.batch(statements);
+    if ((result.at(-2)?.meta.changes ?? 0) === 1 && (result.at(-1)?.meta.changes ?? 0) === 1) return "saved";
+    const current = await env.DB.prepare("SELECT case_number, status FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL")
+      .bind(tenantId, caseId).first<{ case_number: string | null; status: string }>();
+    return !current || current.status !== "active" || current.case_number !== expectedCaseNumber ? "case_changed" : "failed";
+  } catch { return "failed"; }
+}
+
+async function syncCourtMovements(
+  request: Request | undefined,
+  env: Bindings,
+  tenantId: string,
+  actorUserId: string,
+  caseId: string,
+  scheduled = false,
+): Promise<{ status: CourtMovementSyncRow["status"] } | "case_changed" | "failed" | "deferred"> {
+  const courtCase = await env.DB.prepare(`SELECT case_number FROM court_cases
+    WHERE tenant_id = ?1 AND case_id = ?2 AND status = 'active' AND deleted_at IS NULL`)
+    .bind(tenantId, caseId).first<{ case_number: string | null }>();
+  if (!courtCase) return "case_changed";
+  let checkedAt: string | null = null;
+  const processNumber = courtCase.case_number ?? "";
+  const digits = processNumber.replace(/\D/g, "");
+  let status: CourtMovementSyncRow["status"] = "source_error";
+  let warningCode: CourtMovementSyncRow["warning_code"] = "source_unavailable";
+  let tribunalCode = digits.length === 20 ? digits.slice(13, 16) : null;
+  let sourceUpdatedAt: string | null = null;
+  let movements: Awaited<ReturnType<typeof fetchDataJudMovements>>["items"] = [];
+
+  if (!processNumber || !isValidCnjCaseNumber(processNumber)) {
+    status = "process_number_required";
+    warningCode = "process_number_required";
+  } else if (!dataJudEnabled(env)) {
+    status = "provider_disabled";
+    warningCode = null;
+  } else {
+    const retryAfterSeconds = await acquireCourtProviderSlot(env, new Date().toISOString());
+    if (retryAfterSeconds !== null) {
+      if (scheduled) return "deferred";
+      status = "rate_limited";
+      warningCode = "rate_limited";
+    } else {
+      checkedAt = new Date().toISOString();
+      try {
+        const result = await monitorCourtJob(env.DB, tenantId, {
+          job: "datajud_movements", trigger: scheduled ? "automatic" : "manual", environment: "production", method: "POST",
+        }, fetch, (fetcher) => fetchDataJudMovements(processNumber, env.DATAJUD_PUBLIC_API_KEY!, courtQueryUserAgent(request), fetcher),
+        (response) => ({ accepted: response.items.length, sample: response.items.slice(0, 5)
+          .map((item) => courtJobSample(response.tribunalCode, item.sourceDate, item.code)) }));
+        tribunalCode = result.tribunalCode;
+        sourceUpdatedAt = result.sourceUpdatedAt;
+        movements = result.items;
+        status = movements.length ? "items_returned" : "empty_unconfirmed";
+        warningCode = movements.length ? "coverage_unverified" : "empty_unconfirmed";
+      } catch (error) {
+        const providerError = error instanceof DataJudProviderError ? error : new DataJudProviderError("source_unavailable");
+        if (providerError.code === "rate_limited") {
+          const waitSeconds = Math.max(10, providerError.retryAfterSeconds ?? 60);
+          await extendCourtProviderPause(env, waitSeconds);
+          status = "rate_limited";
+          warningCode = "rate_limited";
+        } else if (providerError.code === "unsupported_tribunal") {
+          checkedAt = null;
+          status = "unsupported_tribunal";
+          warningCode = "unsupported_tribunal";
+        } else {
+          status = "source_error";
+          warningCode = providerError.code === "invalid_response" ? "invalid_response" : "source_unavailable";
+        }
+      }
+    }
+  }
+
+  const saved = await writeCourtMovementSync(env, tenantId, caseId, actorUserId, processNumber, status, tribunalCode,
+    checkedAt, sourceUpdatedAt, warningCode, movements, request?.headers.get("CF-Ray") ?? crypto.randomUUID());
+  return saved === "saved" ? { status } : saved;
+}
+
+async function courtMovements(request: Request, env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+  if (request.method === "GET") return readCourtMovements(env, auth, caseId);
+  if (request.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, POST, OPTIONS" });
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403);
+  const current = await env.DB.prepare("SELECT status FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL")
+    .bind(auth.tenant.id, caseId).first<{ status: "active" | "archived" }>();
+  if (!current) return jsonResponse({ error: "not_found" }, 404);
+  if (current.status !== "active") return jsonResponse({ error: "court_case_archived" }, 409);
+  const result = await syncCourtMovements(request, env, auth.tenant.id, auth.user.id, caseId);
+  if (result === "case_changed") return jsonResponse({ error: "court_case_changed_during_query" }, 409);
+  if (typeof result === "string") return jsonResponse({ error: "write_failed" }, 500);
+  return readCourtMovements(env, auth, caseId);
+}
+
+type CourtJobCandidate = { tenant_id: string; case_id: string; case_number: string; owner_user_id: string; job: ScheduledCourtJob };
+type ScheduledOutcome = z.infer<typeof CourtPollingOutcomeSchema> | null;
+
+const courtJobAdapters: Record<ScheduledCourtJob, {
+  available: (env: Bindings) => boolean;
+  run: (env: Bindings, candidate: CourtJobCandidate) => Promise<ScheduledOutcome>;
+}> = {
+  datajud_movements: {
+    available: dataJudEnabled,
+    async run(env, candidate) {
+      const result = await syncCourtMovements(undefined, env, candidate.tenant_id, candidate.owner_user_id, candidate.case_id, true);
+      if (result === "deferred") return null;
+      if (result === "failed") throw new Error("scheduled_court_movement_sync_failed");
+      return result === "case_changed" ? "skipped" : CourtPollingOutcomeSchema.safeParse(result.status).data ?? "skipped";
+    },
+  },
+  djen_publications: {
+    available: (env) => djenEnvironment(env) === "production" && env.DJEN_TEST_FIXTURES !== "true" &&
+      djenExternalProviderEnabled(env.DJEN_ENABLED, env.DJEN_SCHEMA_VERIFIED),
+    async run(env, candidate) {
+      const actor = { tenant: { id: candidate.tenant_id }, user: { id: candidate.owner_user_id } };
+      const result = await syncCourtPublications(null, env, actor, candidate.case_id);
+      if (result.status === 204) return null;
+      if (result.status === 429) return "rate_limited";
+      if (result.status === 200) return CourtPollingOutcomeSchema.parse((await result.json<{ status: string }>()).status);
+      return result.status < 500 ? "skipped" : "source_error";
+    },
+  },
+};
+
+async function runScheduledCourtPolling(env: Bindings): Promise<void> {
+  if (!courtSchedulerAvailable(env)) return;
+  const availableJobs = ScheduledCourtJobKeySchema.options.filter((job) => courtJobAdapters[job].available(env));
+  if (!availableJobs.length) return;
+  const now = new Date();
+  const dueBefore = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+  const clocks = CourtPollingZones.map((zone) => {
+    const { time, mask } = localPollingClock(now, zone);
+    return { zone, time, mask };
+  });
+  const selected = await env.DB.prepare(`WITH clocks AS (
+      SELECT json_extract(value, '$.zone') AS zone, json_extract(value, '$.time') AS time,
+        json_extract(value, '$.mask') AS mask FROM json_each(?1)
+    ), candidates AS (
+    SELECT c.tenant_id, c.case_id, c.case_number, p.job, p.last_run_at, m.user_id AS owner_user_id,
+      CASE p.job WHEN 'datajud_movements' THEN movement.checked_at ELSE publication.checked_at END AS checked_at,
+      replace(replace(replace(replace(replace(c.case_number, '.', ''), '-', ''), '/', ''), ' ', ''), '\t', '') AS digits
+    FROM court_job_schedules p
+    JOIN clocks q ON q.zone = p.time_zone AND (p.weekdays_mask & q.mask) != 0 AND p.start_time <= q.time
+    JOIN court_cases c ON c.tenant_id = p.tenant_id
+    JOIN tenant_memberships m ON m.tenant_id = p.tenant_id AND m.role = 'owner'
+    LEFT JOIN court_movement_syncs movement ON p.job = 'datajud_movements' AND movement.tenant_id = c.tenant_id AND movement.case_id = c.case_id
+    LEFT JOIN court_publication_syncs publication ON p.job = 'djen_publications' AND publication.tenant_id = c.tenant_id
+      AND publication.case_id = c.case_id AND publication.source_environment = 'production'
+    WHERE p.enabled = 1 AND c.status = 'active' AND c.deleted_at IS NULL
+      AND c.case_number IS NOT NULL AND p.job IN (SELECT value FROM json_each(?4))
+    )
+    SELECT tenant_id, case_id, case_number, owner_user_id, job FROM candidates
+    WHERE (checked_at IS NULL OR checked_at <= ?2) AND length(digits) = 20 AND digits NOT GLOB '*[^0-9]*'
+      AND (job <> 'datajud_movements' OR substr(digits, 14, 3) IN (SELECT value FROM json_each(?3)))
+    ORDER BY last_run_at ASC, checked_at ASC, tenant_id ASC, case_id ASC LIMIT 16`)
+    .bind(JSON.stringify(clocks), dueBefore, JSON.stringify(dataJudTribunalCodes), JSON.stringify(availableJobs))
+    .all<CourtJobCandidate>();
+  const candidate = selected.results.find((row) => isValidCnjCaseNumber(row.case_number));
+  if (!candidate) return;
+  let outcome: z.infer<typeof CourtPollingOutcomeSchema> | null = "source_error";
+  try {
+    outcome = await courtJobAdapters[candidate.job].run(env, candidate);
+  } finally {
+    if (outcome) {
+      await env.DB.prepare(`UPDATE court_job_schedules SET last_run_at = ?1, last_outcome = ?2
+        WHERE tenant_id = ?3 AND job = ?4 AND (last_run_at IS NULL OR last_run_at <= ?1)`)
+        .bind(now.toISOString(), outcome, candidate.tenant_id, candidate.job).run();
+    }
+  }
 }
 
 async function searchDjenCasesByOab(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
@@ -1780,8 +2275,15 @@ async function searchDjenCasesByOab(request: Request, env: Bindings, auth: Tenan
   let result: Awaited<ReturnType<typeof discoverDjenCases>>;
   try {
     const fixture: typeof fetch | undefined = localFixture ? async () => {
+      const syntheticCaseNumber = (offset = 0) => {
+        const sequence = String(Math.max(0, Number(query.oabNumber) - offset)).padStart(7, "0").slice(-7);
+        const suffix = "20998160000";
+        let remainder = 0;
+        for (const digit of `${sequence}${suffix}00`) remainder = (remainder * 10 + Number(digit)) % 97;
+        return `${sequence}${String(98 - remainder).padStart(2, "0")}${suffix}`;
+      };
       const publication = {
-        numero_processo: "99999995320998160000",
+        numero_processo: syntheticCaseNumber(),
         siglaTribunal: "TJPR",
         data_disponibilizacao: query.endDate,
         ativo: true,
@@ -1789,15 +2291,21 @@ async function searchDjenCasesByOab(request: Request, env: Bindings, auth: Tenan
         destinatarioadvogados: [{ advogado: { numero_oab: query.oabNumber, uf_oab: query.oabState } }],
       };
       const items = query.page === 1
-        ? [...Array.from({ length: 4 }, () => publication), { ...publication, destinatarios: [{ nome: "SIGILO" }] }]
-        : query.page === 2 ? [{ ...publication, numero_processo: "99999986820998160000" }] : [];
+        ? [...Array.from({ length: 3 }, () => publication), { ...publication, numero_processo: syntheticCaseNumber(1) }, { ...publication, destinatarios: [{ nome: "SIGILO" }] }]
+        : query.page === 2 ? [{ ...publication, numero_processo: syntheticCaseNumber(2) }] : [];
       return Response.json({ status: "success", count: 6, items });
     } : undefined;
-    result = await discoverDjenCases(query, environment, fixture);
+    result = await monitorCourtJob(env.DB, auth.tenant.id, {
+      job: "djen_oab", trigger: "manual", environment: localFixture ? "fixture" : environment, method: "GET",
+    }, fixture ?? fetch, (fetcher) => discoverDjenCases(query, environment, fetcher, courtQueryUserAgent(request)),
+    (response) => ({
+      received: response.returnedCount, accepted: response.items.length, omitted: response.omittedCount, reportedTotal: response.sourceCount,
+      sample: response.items.slice(0, 5).map((item) => courtJobSample(item.tribunalCode, item.availableOn)),
+    }));
   } catch (error) {
     const failure = error instanceof DjenProviderError ? error : new DjenProviderError("source_unavailable");
     if (failure.code === "rate_limited") {
-      const wait = Math.max(3, failure.retryAfterSeconds ?? 60);
+      const wait = Math.max(10, failure.retryAfterSeconds ?? 60);
       await extendCourtProviderPause(env, wait);
       return throttled(wait);
     }
@@ -1806,13 +2314,36 @@ async function searchDjenCasesByOab(request: Request, env: Bindings, auth: Tenan
 
   if (result.remainingRequests === 0) await extendCourtProviderPause(env, 60);
   const numbers = result.items.flatMap(({ caseNumber }) => [caseNumber, formatCnjCaseNumber(caseNumber)]);
-  const registered = new Set<string>();
+  const registered = new Map<string, { id: string; status: string }>();
   if (numbers.length) {
     const placeholders = numbers.map(() => "?").join(", ");
-    const rows = await env.DB.prepare(`SELECT DISTINCT case_number FROM court_cases
+    const rows = await env.DB.prepare(`SELECT case_id, case_number, status FROM court_cases
       WHERE tenant_id = ? AND deleted_at IS NULL AND case_number IN (${placeholders})`)
-      .bind(auth.tenant.id, ...numbers).all<{ case_number: string }>();
-    for (const row of rows.results) registered.add(row.case_number.replace(/\D/g, ""));
+      .bind(auth.tenant.id, ...numbers).all<{ case_id: string; case_number: string; status: string }>();
+    for (const row of rows.results) registered.set(row.case_number.replace(/\D/g, ""), { id: row.case_id, status: row.status });
+  }
+
+  const checkedAt = new Date().toISOString();
+  const upserts = result.items.map((item) => env.DB.prepare(`INSERT INTO court_case_discoveries (
+      tenant_id, discovery_id, case_number, tribunal_code, available_on, status, first_seen_at, last_seen_at, updated_at, created_by_user_id, updated_by_user_id
+    ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6, ?6, ?7, ?7)
+    ON CONFLICT (tenant_id, case_number) DO UPDATE SET tribunal_code = excluded.tribunal_code,
+      available_on = MAX(court_case_discoveries.available_on, excluded.available_on),
+      last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at, updated_by_user_id = excluded.updated_by_user_id`)
+    .bind(auth.tenant.id, crypto.randomUUID(), item.caseNumber, item.tribunalCode, item.availableOn, checkedAt, auth.user.id));
+  try {
+    if (upserts.length) await env.DB.batch(upserts);
+  } catch {
+    return jsonResponse({ error: "djen_triage_unavailable" }, 503);
+  }
+  const discoveryNumbers = result.items.map(({ caseNumber }) => caseNumber);
+  const discoveries = new Map<string, { discovery_id: string; status: string; linked_case_id: string | null; updated_at: string }>();
+  if (discoveryNumbers.length) {
+    const placeholders = discoveryNumbers.map(() => "?").join(", ");
+    const rows = await env.DB.prepare(`SELECT discovery_id, case_number, status, linked_case_id, updated_at
+      FROM court_case_discoveries WHERE tenant_id = ? AND case_number IN (${placeholders})`)
+      .bind(auth.tenant.id, ...discoveryNumbers).all<{ discovery_id: string; case_number: string; status: string; linked_case_id: string | null; updated_at: string }>();
+    for (const row of rows.results) discoveries.set(row.case_number, row);
   }
 
   return jsonResponse(DjenDiscoveryResponseSchema.parse({
@@ -1823,14 +2354,235 @@ async function searchDjenCasesByOab(request: Request, env: Bindings, auth: Tenan
     returnedCount: result.returnedCount,
     omittedCount: result.omittedCount,
     hasMore: result.hasMore,
-    items: result.items.map((item) => ({ ...item, alreadyRegistered: registered.has(item.caseNumber) })),
+    items: result.items.map((item) => {
+      const discovery = discoveries.get(item.caseNumber);
+      const registeredCase = registered.get(item.caseNumber);
+      return {
+        ...item,
+        discoveryId: discovery?.discovery_id,
+        discoveryStatus: discovery?.status,
+        discoveryUpdatedAt: discovery?.updated_at,
+        existingCaseId: registeredCase?.id ?? discovery?.linked_case_id ?? null,
+        alreadyRegistered: Boolean(registeredCase || discovery?.linked_case_id),
+      };
+    }),
+  }), 200);
+}
+
+function mapCourtCaseDiscovery(row: Record<string, unknown>) {
+  return CourtCaseDiscoverySchema.parse({
+    id: row.discovery_id,
+    tenantId: row.tenant_id,
+    caseNumber: row.case_number,
+    tribunalCode: row.tribunal_code,
+    availableOn: row.available_on,
+    status: row.status,
+    linkedCaseId: row.linked_case_id ?? null,
+    registeredCaseId: row.registered_case_id ?? null,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+async function listCourtCaseDiscoveries(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, OPTIONS" });
+  if ([...new URL(request.url).searchParams.keys()].length) return jsonResponse({ error: "invalid_query" }, 400);
+  const rows = await env.DB.prepare(`SELECT d.*,
+      (SELECT c.case_id FROM court_cases c WHERE c.tenant_id = d.tenant_id AND c.deleted_at IS NULL
+        AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(c.case_number, ''), '.', ''), '-', ''), '/', ''), ' ', '') = d.case_number
+        ORDER BY c.created_at DESC LIMIT 1) AS registered_case_id
+    FROM court_case_discoveries d
+    WHERE d.tenant_id = ?1 AND d.status = 'pending'
+    ORDER BY d.last_seen_at DESC, d.case_number ASC LIMIT 100`)
+    .bind(auth.tenant.id).all<Record<string, unknown>>();
+  return jsonResponse(CourtCaseDiscoveryListResponseSchema.parse({ items: rows.results.map(mapCourtCaseDiscovery) }), 200);
+}
+
+async function dismissCourtCaseDiscovery(request: Request, env: Bindings, auth: TenantSession, discoveryId: string): Promise<Response> {
+  const parsed = CourtCaseDiscoveryDismissSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request" }, 400);
+  const now = new Date(Math.max(Date.now(), Date.parse(parsed.data.expectedUpdatedAt) + 1)).toISOString();
+  const result = await env.DB.prepare(`UPDATE court_case_discoveries SET status = 'dismissed', updated_at = ?1, updated_by_user_id = ?2
+    WHERE tenant_id = ?3 AND discovery_id = ?4 AND status = 'pending' AND updated_at = ?5`)
+    .bind(now, auth.user.id, auth.tenant.id, discoveryId, parsed.data.expectedUpdatedAt).run();
+  if ((result.meta.changes ?? 0) !== 1) {
+    const current = await env.DB.prepare("SELECT status FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?2")
+      .bind(auth.tenant.id, discoveryId).first<{ status: string }>();
+    return current ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
+  }
+  const row = await env.DB.prepare("SELECT * FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?2")
+    .bind(auth.tenant.id, discoveryId).first<Record<string, unknown>>();
+  return row ? jsonResponse({ item: mapCourtCaseDiscovery(row) }, 200) : jsonResponse({ error: "write_failed" }, 500);
+}
+
+async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: TenantSession, discoveryId: string): Promise<Response> {
+  const parsed = CourtCaseDiscoveryResolveSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  const input = parsed.data;
+  const discovery = await env.DB.prepare(`SELECT * FROM court_case_discoveries
+    WHERE tenant_id = ?1 AND discovery_id = ?2 AND status = 'pending'`)
+    .bind(auth.tenant.id, discoveryId).first<Record<string, unknown>>();
+  if (!discovery) return jsonResponse({ error: "not_found" }, 404);
+  if (discovery.updated_at !== input.expectedUpdatedAt) return jsonResponse({ error: "conflict" }, 409);
+
+  const existing = await env.DB.prepare(`SELECT c.case_id, c.status, c.updated_at, c.matter_id,
+      COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+    FROM court_cases c
+    LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
+    LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id
+    WHERE c.tenant_id = ?1 AND c.deleted_at IS NULL
+      AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(c.case_number, ''), '.', ''), '-', ''), '/', ''), ' ', '') = ?2
+    ORDER BY c.created_at DESC LIMIT 1`)
+    .bind(auth.tenant.id, discovery.case_number).first<{ case_id: string; status: string; updated_at: string; matter_id: string | null; linked_client_id: string | null }>();
+  if (existing?.status === "archived") return jsonResponse({ error: "court_case_archived" }, 409);
+
+  let selectedClientId = input.clientId ?? null;
+  const selectedMatterId = input.matterId ?? null;
+  const newClientId = input.newClientName ? crypto.randomUUID() : null;
+  const newMatterId = input.newMatterTitle ? crypto.randomUUID() : null;
+  if (input.newClientName) selectedClientId = newClientId;
+
+  let selectedMatterClientId: string | null = null;
+  if (selectedMatterId) {
+    const matter = await env.DB.prepare(`SELECT mc.client_id FROM matters m
+      LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
+      WHERE m.tenant_id = ?1 AND m.matter_id = ?2 AND m.status = 'active' AND m.deleted_at IS NULL`)
+      .bind(auth.tenant.id, selectedMatterId).first<{ client_id: string | null }>();
+    if (!matter) return jsonResponse({ error: "matter_not_found" }, 404);
+    selectedMatterClientId = matter.client_id;
+  }
+  if (newMatterId) selectedMatterClientId = selectedClientId;
+  if (selectedClientId && !newClientId) {
+    const client = await env.DB.prepare("SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?2 AND status = 'active'")
+      .bind(auth.tenant.id, selectedClientId).first();
+    if (!client) return jsonResponse({ error: "client_not_found" }, 404);
+  }
+  if (selectedClientId && selectedMatterClientId && selectedClientId !== selectedMatterClientId) {
+    return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+  }
+  const effectiveClientId = selectedClientId ?? selectedMatterClientId ?? existing?.linked_client_id ?? null;
+  if (existing?.linked_client_id && effectiveClientId && existing.linked_client_id !== effectiveClientId) {
+    return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+  }
+  const existingMatterId = existing?.matter_id ?? null;
+  const intendedMatterId = newMatterId ?? selectedMatterId;
+  if (existingMatterId && intendedMatterId && existingMatterId !== intendedMatterId) {
+    return jsonResponse({ error: "court_case_already_linked" }, 409);
+  }
+  if (existingMatterId && !intendedMatterId && selectedClientId && existing?.linked_client_id !== selectedClientId) {
+    return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+  }
+  const matterToLink = intendedMatterId ?? existingMatterId;
+  const caseId = existing?.case_id ?? crypto.randomUUID();
+  const now = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [];
+
+  if (newClientId && input.newClientName) {
+    statements.push(env.DB.prepare(`INSERT INTO clients (tenant_id, client_id, display_name, email, phone, status, created_at, updated_at, created_by_user_id, updated_by_user_id)
+      SELECT ?1, ?2, ?3, NULL, NULL, 'active', ?4, ?4, ?5, ?5 WHERE EXISTS
+        (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)`)
+      .bind(auth.tenant.id, newClientId, input.newClientName, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+    statements.push(env.DB.prepare(`INSERT INTO client_audit_events (tenant_id, event_id, client_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, ?4, 'created', ?5, ?6, '{"source":"oab_triage"}' WHERE changes() = 1 AND EXISTS
+        (SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?3 AND created_at = ?5)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), newClientId, auth.user.id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID()));
+  }
+  if (newMatterId && input.newMatterTitle && selectedClientId) {
+    statements.push(env.DB.prepare(`INSERT INTO matters (tenant_id, matter_id, title, description, status, created_at, updated_at, created_by_user_id, updated_by_user_id)
+      SELECT ?1, ?2, ?3, NULL, 'active', ?4, ?4, ?5, ?5 WHERE EXISTS (
+        SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)`)
+      .bind(auth.tenant.id, newMatterId, input.newMatterTitle, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+    statements.push(env.DB.prepare(`INSERT INTO matter_clients (tenant_id, matter_id, client_id, created_at)
+      SELECT ?1, ?2, ?3, ?4 WHERE changes() = 1 AND EXISTS (SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?3 AND status = 'active')`)
+      .bind(auth.tenant.id, newMatterId, selectedClientId, now));
+    statements.push(env.DB.prepare(`INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, 'matter', ?4, 'created', ?5, ?6, '{"source":"oab_triage"}' WHERE EXISTS
+        (SELECT 1 FROM matters WHERE tenant_id = ?1 AND matter_id = ?4 AND created_at = ?5)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, newMatterId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID()));
+  }
+
+  let caseUpdateIndex = -1;
+  if (existing) {
+    const needsCaseUpdate = matterToLink !== existingMatterId || effectiveClientId !== existing.linked_client_id;
+    if (needsCaseUpdate) {
+      caseUpdateIndex = statements.length;
+      statements.push(env.DB.prepare(`UPDATE court_cases SET matter_id = ?1, updated_at = ?2, updated_by_user_id = ?3
+        WHERE tenant_id = ?4 AND case_id = ?5 AND status = 'active' AND deleted_at IS NULL AND updated_at = ?6
+          AND EXISTS (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?4 AND discovery_id = ?7 AND status = 'pending' AND updated_at = ?8)`)
+        .bind(matterToLink, now, auth.user.id, auth.tenant.id, caseId, existing.updated_at, discoveryId, input.expectedUpdatedAt));
+    }
+  } else {
+    caseUpdateIndex = statements.length;
+    statements.push(env.DB.prepare(`INSERT INTO court_cases (tenant_id, case_id, matter_id, court_name, jurisdiction, case_number, label, status, created_at, updated_at, created_by_user_id, updated_by_user_id)
+      SELECT ?1, ?2, ?3, ?4, NULL, ?5, NULL, 'active', ?6, ?6, ?7, ?7 WHERE EXISTS
+        (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?8 AND status = 'pending' AND updated_at = ?9)`)
+      .bind(auth.tenant.id, caseId, matterToLink, discovery.tribunal_code, formatCnjCaseNumber(String(discovery.case_number)), now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+  }
+
+  const needsExplicitClientLink = Boolean(selectedClientId && (!matterToLink || selectedMatterClientId === null));
+  if (needsExplicitClientLink && effectiveClientId) {
+    statements.push(env.DB.prepare(`INSERT INTO court_case_clients (tenant_id, case_id, client_id, created_at, created_by_user_id)
+      SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND status = 'active' AND deleted_at IS NULL)
+        AND EXISTS (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)
+      ON CONFLICT (tenant_id, case_id) DO UPDATE SET client_id = excluded.client_id, created_at = excluded.created_at, created_by_user_id = excluded.created_by_user_id`)
+      .bind(auth.tenant.id, caseId, effectiveClientId, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+  }
+
+  if (caseUpdateIndex >= 0) {
+    const action = existing ? "updated" : "created";
+    statements.push(env.DB.prepare(`INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, 'court_case', ?4, '${action}', ?5, ?6, ?7 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?4 AND updated_at = ?5 AND updated_by_user_id = ?3 AND deleted_at IS NULL)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, caseId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ source: "oab_triage", clientLinked: Boolean(effectiveClientId), matterLinked: Boolean(matterToLink) })));
+  }
+
+  const candidateUpdateIndex = statements.length;
+  statements.push(env.DB.prepare(`UPDATE court_case_discoveries SET status = 'linked', linked_case_id = ?1, updated_at = ?2, updated_by_user_id = ?3
+    WHERE tenant_id = ?4 AND discovery_id = ?5 AND status = 'pending' AND updated_at = ?6
+      AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?4 AND case_id = ?1 AND status = 'active' AND deleted_at IS NULL)`)
+    .bind(caseId, now, auth.user.id, auth.tenant.id, discoveryId, input.expectedUpdatedAt));
+  try {
+    const results = await env.DB.batch(statements);
+    if ((results[candidateUpdateIndex]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "conflict" }, 409);
+    if (caseUpdateIndex >= 0 && (results[caseUpdateIndex]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "conflict" }, 409);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("court_case_client_mismatch")) return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+    if (error instanceof Error && error.message.includes("FOREIGN KEY")) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+
+  const [discoveryRow, caseRow] = await Promise.all([
+    env.DB.prepare(`SELECT d.*, c.case_id AS registered_case_id FROM court_case_discoveries d
+      LEFT JOIN court_cases c ON c.tenant_id = d.tenant_id AND c.deleted_at IS NULL
+        AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(c.case_number, ''), '.', ''), '-', ''), '/', ''), ' ', '') = d.case_number
+      WHERE d.tenant_id = ?1 AND d.discovery_id = ?2`).bind(auth.tenant.id, discoveryId).first<Record<string, unknown>>(),
+    courtCaseRow(env, auth.tenant.id, caseId),
+  ]);
+  if (!discoveryRow || !caseRow) return jsonResponse({ error: "write_failed" }, 500);
+  const resolvedClientId = effectiveClientId ?? (caseRow.linked_client_id as string | null) ?? null;
+  const clientRow = resolvedClientId
+    ? await env.DB.prepare("SELECT * FROM clients WHERE tenant_id = ?1 AND client_id = ?2").bind(auth.tenant.id, resolvedClientId).first<Record<string, unknown>>()
+    : null;
+  const matterRow = (caseRow.matter_id as string | null)
+    ? await env.DB.prepare(`SELECT m.*, c.client_id AS linked_client_id, c.display_name AS linked_client_display_name, c.status AS linked_client_status
+        FROM matters m LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
+        LEFT JOIN clients c ON c.tenant_id = mc.tenant_id AND c.client_id = mc.client_id
+        WHERE m.tenant_id = ?1 AND m.matter_id = ?2`)
+      .bind(auth.tenant.id, caseRow.matter_id as string).first<Record<string, unknown>>()
+    : null;
+  return jsonResponse(CourtCaseDiscoveryResolveResponseSchema.parse({
+    discovery: mapCourtCaseDiscovery(discoveryRow),
+    courtCase: mapRow("court_case", caseRow),
+    client: clientRow ? clientFromRow(clientRow) : null,
+    matter: matterRow ? mapRow("matter", matterRow) : null,
   }), 200);
 }
 
 async function writeCourtPublicationSync(
   env: Bindings,
-  request: Request,
-  auth: TenantSession,
+  request: Request | null,
+  auth: CourtActor,
   caseId: string,
   expectedCaseNumber: string,
   status: CourtPublicationSyncRow["status"],
@@ -1841,17 +2593,30 @@ async function writeCourtPublicationSync(
   publications: Awaited<ReturnType<typeof fetchDjenPublications>>["items"] = [],
 ): Promise<"saved" | "case_changed" | "environment_conflict" | "failed"> {
   const statements = publications.map((publication) => env.DB.prepare(`INSERT INTO court_publications (
-        tenant_id, case_id, source_hash, source_environment, tribunal_code, communication_type, available_on, first_seen_at, last_seen_at
-      ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8
+        tenant_id, case_id, source_hash, source_environment, tribunal_code, communication_type, available_on, first_seen_at, last_seen_at,
+        mentioned_deadline_start_on, mentioned_deadline_early_read, deadline_source_inactive, details_json
+      ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?10, ?11, ?12, ?13
       WHERE EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND case_number = ?9 AND status = 'active' AND deleted_at IS NULL)
       ON CONFLICT (tenant_id, case_id, source_hash) DO UPDATE SET
         source_environment = excluded.source_environment,
         tribunal_code = excluded.tribunal_code,
         communication_type = excluded.communication_type,
         available_on = excluded.available_on,
+        mentioned_deadline_start_on = excluded.mentioned_deadline_start_on,
+        mentioned_deadline_early_read = excluded.mentioned_deadline_early_read,
+        deadline_source_inactive = excluded.deadline_source_inactive,
+        details_json = CASE
+          WHEN excluded.details_json IS NULL THEN court_publications.details_json
+          WHEN court_publications.details_json IS NULL THEN excluded.details_json
+          WHEN json_type(excluded.details_json, '$.excerpt') IS NOT NULL
+            THEN json_patch(json_remove(court_publications.details_json, '$.movement'), excluded.details_json)
+          ELSE json_patch(court_publications.details_json, excluded.details_json)
+        END,
         last_seen_at = excluded.last_seen_at`)
     .bind(auth.tenant.id, caseId, publication.sourceHash, environment, publication.tribunalCode,
-      publication.communicationType, publication.availableOn, checkedAt, expectedCaseNumber));
+      publication.communicationType, publication.availableOn, checkedAt, expectedCaseNumber,
+      publication.deadlineMention?.startOn ?? null, publication.deadlineMention?.earlyReadingQualification ? 1 : 0, publication.deadlineSourceInactive ? 1 : 0,
+      publication.details ? JSON.stringify(publication.details) : null));
   statements.push(env.DB.prepare(`INSERT INTO court_publication_syncs (
         tenant_id, case_id, status, source_environment, checked_at, returned_count, warning_code, checked_by_user_id
       ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
@@ -1868,7 +2633,7 @@ async function writeCourtPublicationSync(
         tenant_id, event_id, case_id, actor_user_id, status, returned_count, created_at, request_id
       ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE changes() = 1`)
     .bind(auth.tenant.id, crypto.randomUUID(), caseId, auth.user.id, status, returnedCount, checkedAt,
-      request.headers.get("CF-Ray") ?? crypto.randomUUID()));
+      request?.headers.get("CF-Ray") ?? crypto.randomUUID()));
   try {
     const results = await env.DB.batch(statements);
     if ((results.at(-2)?.meta.changes ?? 0) === 1 && (results.at(-1)?.meta.changes ?? 0) === 1) return "saved";
@@ -1881,9 +2646,9 @@ async function writeCourtPublicationSync(
   }
 }
 
-async function syncCourtPublications(request: Request, env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+async function syncCourtPublications(request: Request | null, env: Bindings, auth: CourtActor, caseId: string): Promise<Response> {
   const localTestFixture = env.DJEN_TEST_FIXTURES === "true";
-  const requestHost = new URL(request.url).hostname;
+  const requestHost = request ? new URL(request.url).hostname : "";
   const gate = djenGate({
     enabled: env.DJEN_ENABLED,
     schemaVerified: env.DJEN_SCHEMA_VERIFIED,
@@ -1912,12 +2677,13 @@ async function syncCourtPublications(request: Request, env: Bindings, auth: Tena
 
   const requestedAt = new Date().toISOString();
   const retryAfterSeconds = await acquireCourtProviderSlot(env, requestedAt);
-  if (retryAfterSeconds !== null) return jsonResponse({ error: "djen_rate_limited", retryAfterSeconds }, 429);
+  if (retryAfterSeconds !== null) return request
+    ? jsonResponse({ error: "djen_rate_limited", retryAfterSeconds }, 429)
+    : new Response(null, { status: 204 });
 
   let sourceResult: Awaited<ReturnType<typeof fetchDjenPublications>>;
   try {
-    if (localTestFixture) {
-      const fixtureFetcher: typeof fetch = async (input) => {
+    const fixtureFetcher: typeof fetch | undefined = localTestFixture ? async (input) => {
         const url = new URL(input instanceof Request ? input.url : input.toString());
         if (url.searchParams.get("numeroProcesso") !== processNumber.replace(/\D/g, "")) {
           return new Response("", { status: 400 });
@@ -1930,21 +2696,27 @@ async function syncCourtPublications(request: Request, env: Bindings, auth: Tena
             data_disponibilizacao: "2099-01-02",
             siglaTribunal: "TJXX",
             tipoComunicacao: "Comunicado sintético para teste",
+            nomeOrgao: "Vara Cível Sintética",
+            tipoDocumento: "Intimação",
+            nomeClasse: "Classe sintética",
+            numeroComunicacao: 150,
+            texto: "Intimação referente ao movimento (seq. 45) JUNTADA SINTÉTICA (01/01/2099). Início do prazo: 05/01/2099, salvo se for realizada a leitura antecipada no Projudi.",
           }],
         }), {
           status: 200,
           headers: { "Content-Type": "application/json", "X-RateLimit-Remaining": "100" },
         });
-      };
-      sourceResult = await fetchDjenPublications(processNumber, environment, fixtureFetcher);
-    } else {
-      sourceResult = await fetchDjenPublications(processNumber, environment);
-    }
+    } : undefined;
+    sourceResult = await monitorCourtJob(env.DB, auth.tenant.id, {
+      job: "djen_publications", trigger: request ? "manual" : "automatic", environment: localTestFixture ? "fixture" : environment, method: "GET",
+    }, fixtureFetcher ?? fetch, (fetcher) => fetchDjenPublications(processNumber, environment, fetcher, courtQueryUserAgent(request ?? undefined)),
+    (response) => ({ received: response.items.length, accepted: response.items.length, sample: response.items.slice(0, 5)
+      .map((item) => courtJobSample(item.tribunalCode, item.availableOn)) }));
   } catch (error) {
     const providerError = error instanceof DjenProviderError ? error : new DjenProviderError("source_unavailable");
     const checkedAt = new Date().toISOString();
     const rateLimited = providerError.code === "rate_limited";
-    const retryAfter = rateLimited ? Math.max(3, providerError.retryAfterSeconds ?? 30) : null;
+    const retryAfter = rateLimited ? Math.max(10, providerError.retryAfterSeconds ?? 30) : null;
     if (retryAfter !== null) await extendCourtProviderPause(env, retryAfter);
     const warningCode = providerError.code;
     const recorded = await writeCourtPublicationSync(env, request, auth, caseId, processNumber,
@@ -1969,7 +2741,9 @@ async function syncCourtPublications(request: Request, env: Bindings, auth: Tena
   if (saved === "case_changed") return jsonResponse({ error: "court_case_changed_during_query" }, 409);
   if (saved === "environment_conflict") return jsonResponse({ error: "djen_environment_conflict" }, 409);
   if (saved !== "saved") return jsonResponse({ error: "write_failed" }, 500);
-  return readCourtPublications(env, auth, caseId);
+  if (!request) return jsonResponse({ status }, 200);
+  const query = new URL(request.url).searchParams;
+  return readCourtPublications(env, auth, caseId, null, query.get("order") === "event", query.get("details") === "1");
 }
 
 async function clients(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
@@ -2037,8 +2811,30 @@ async function changeClientStatus(request: Request, env: Bindings, auth: TenantS
       return exists ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
     }
     if ((results[1]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
-    return jsonResponse({ status: parsed.data.status }, 200);
+    return jsonResponse({ status: parsed.data.status, updatedAt: now }, 200);
   } catch { return jsonResponse({ error: "write_failed" }, 500); }
+}
+
+async function readProfessionalOab(env: Bindings, auth: TenantSession) {
+  return env.DB.prepare(`SELECT oab_number AS oabNumber, oab_state AS oabState
+    FROM professional_oab_preferences WHERE tenant_id = ?1 AND user_id = ?2`)
+    .bind(auth.tenant.id, auth.user.id).first<{ oabNumber: string; oabState: string }>();
+}
+
+async function saveProfessionalOab(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  const parsed = ProfessionalOabPreferenceSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request" }, 400);
+  const { professionalOab } = parsed.data;
+  if (professionalOab) {
+    await env.DB.prepare(`INSERT INTO professional_oab_preferences (tenant_id, user_id, oab_number, oab_state)
+      VALUES (?1, ?2, ?3, ?4) ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+      oab_number = excluded.oab_number, oab_state = excluded.oab_state`)
+      .bind(auth.tenant.id, auth.user.id, professionalOab.oabNumber, professionalOab.oabState).run();
+  } else {
+    await env.DB.prepare("DELETE FROM professional_oab_preferences WHERE tenant_id = ?1 AND user_id = ?2")
+      .bind(auth.tenant.id, auth.user.id).run();
+  }
+  return jsonResponse(parsed.data, 200);
 }
 
 const tenantSessionCache = new WeakMap<Request, Promise<TenantSession | null>>();
@@ -2153,15 +2949,20 @@ async function listCourtCases(request: Request, env: Bindings, auth: TenantSessi
   if (rawCursor !== undefined && !cursor) return jsonResponse({ error: "invalid_cursor" }, 400);
 
   const limit = CourtCasePageSize + 1;
+  const select = `SELECT c.*,
+      COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+    FROM court_cases c
+    LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
+    LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id`;
   const statement = cursor
-    ? env.DB.prepare(`SELECT * FROM court_cases
-        WHERE tenant_id = ?1 AND deleted_at IS NULL
-          AND (created_at < ?2 OR (created_at = ?2 AND case_id < ?3))
-        ORDER BY created_at DESC, case_id DESC LIMIT ?4`)
+    ? env.DB.prepare(`${select}
+        WHERE c.tenant_id = ?1 AND c.deleted_at IS NULL
+          AND (c.created_at < ?2 OR (c.created_at = ?2 AND c.case_id < ?3))
+        ORDER BY c.created_at DESC, c.case_id DESC LIMIT ?4`)
       .bind(auth.tenant.id, cursor.createdAt, cursor.caseId, limit)
-    : env.DB.prepare(`SELECT * FROM court_cases
-        WHERE tenant_id = ?1 AND deleted_at IS NULL
-        ORDER BY created_at DESC, case_id DESC LIMIT ?2`)
+    : env.DB.prepare(`${select}
+        WHERE c.tenant_id = ?1 AND c.deleted_at IS NULL
+        ORDER BY c.created_at DESC, c.case_id DESC LIMIT ?2`)
       .bind(auth.tenant.id, limit);
   const rows = (await statement.all<Record<string, unknown>>()).results;
   const hasMore = rows.length > CourtCasePageSize;
@@ -2174,14 +2975,35 @@ async function listCourtCases(request: Request, env: Bindings, auth: TenantSessi
   return jsonResponse(response, 200);
 }
 
+async function getCourtCase(env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+  const row = await courtCaseRow(env, auth.tenant.id, caseId);
+  if (!row) return jsonResponse({ error: "not_found" }, 404);
+  return jsonResponse(CourtCaseSchema.parse(mapRow("court_case", row)), 200);
+}
+
+async function courtCaseRow(env: Bindings, tenantId: string, caseId: string): Promise<Record<string, unknown> | null> {
+  return env.DB.prepare(`SELECT c.*, COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+    FROM court_cases c
+    LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
+    LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id
+    WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND c.deleted_at IS NULL LIMIT 1`)
+    .bind(tenantId, caseId).first<Record<string, unknown>>();
+}
+
 function mapRow(entity: DomainEntity, row: Record<string, unknown>): unknown {
   const base = { tenantId: row.tenant_id, createdAt: row.created_at, updatedAt: row.updated_at };
   switch (entity) {
     case "matter": return MatterSchema.parse({ ...base, id: row.matter_id, title: row.title, description: row.description,
       client: row.linked_client_id ? MatterClientSchema.parse({ id: row.linked_client_id, displayName: row.linked_client_display_name, status: row.linked_client_status }) : null,
       status: row.status });
-    case "court_case": return CourtCaseSchema.parse({ ...base, id: row.case_id, matterId: row.matter_id, courtName: row.court_name, jurisdiction: row.jurisdiction, caseNumber: row.case_number, label: row.label, status: row.status });
-    case "task": return TaskRecordSchema.parse({ ...base, id: row.task_id, matterId: row.matter_id, title: row.title, notes: row.notes, status: row.status, scheduledOn: row.scheduled_on });
+    case "court_case": return CourtCaseSchema.parse({ ...base, id: row.case_id, matterId: row.matter_id, clientId: row.linked_client_id ?? null, courtName: row.court_name, jurisdiction: row.jurisdiction, caseNumber: row.case_number, label: row.label, status: row.status });
+    case "task": return TaskRecordSchema.parse({ ...base, id: row.task_id, matterId: row.matter_id, title: row.title, notes: row.notes, status: row.status, scheduledOn: row.scheduled_on,
+      ...(row.deadline_publication_hash ? { deadlineSource: {
+        caseId: row.deadline_case_id, publicationHash: row.deadline_publication_hash,
+        baseOn: row.deadline_base_on, confirmedAt: row.deadline_confirmed_at,
+        confirmedByUserId: row.deadline_confirmed_by_user_id,
+      } } : {}),
+    });
     case "appointment": return AppointmentSchema.parse({ ...base, id: row.appointment_id, matterId: row.matter_id, caseId: row.case_id, title: row.title, startsAt: row.starts_at, endsAt: row.ends_at, timezone: row.timezone, location: row.location, notes: row.notes, status: row.status });
     case "financial_entry": return FinancialEntrySchema.parse({ ...base, id: row.entry_id, matterId: row.matter_id, caseId: row.case_id, kind: row.kind, description: row.description, amountCents: row.amount_cents, currency: row.currency, status: row.status, dueOn: row.due_on, occurredAt: row.occurred_at, timezone: row.timezone, category: row.category });
   }
@@ -2202,11 +3024,55 @@ async function insertWithAudit(
   return (results[0]?.meta.changes ?? 0) === 1 && (results[1]?.meta.changes ?? 0) === 1;
 }
 
+async function createCourtCaseItem(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  const parsed = CourtCaseCreateSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  const item = parsed.data;
+  if (item.matterId) {
+    const matter = await env.DB.prepare(`SELECT mc.client_id FROM matters m
+      LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
+      WHERE m.tenant_id = ?1 AND m.matter_id = ?2 AND m.status = 'active' AND m.deleted_at IS NULL`)
+      .bind(auth.tenant.id, item.matterId).first<{ client_id: string | null }>();
+    if (!matter) return jsonResponse({ error: "not_found" }, 404);
+    if (item.clientId && matter.client_id && item.clientId !== matter.client_id) {
+      return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+    }
+  }
+  if (item.clientId) {
+    const activeClient = await env.DB.prepare("SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?2 AND status = 'active'")
+      .bind(auth.tenant.id, item.clientId).first();
+    if (!activeClient) return jsonResponse({ error: "not_found" }, 404);
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [env.DB.prepare(`INSERT INTO court_cases (
+      tenant_id, case_id, matter_id, court_name, jurisdiction, case_number, label, status, created_at, updated_at, created_by_user_id, updated_by_user_id
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?9, ?9)`)
+    .bind(auth.tenant.id, id, item.matterId ?? null, item.courtName, item.jurisdiction ?? null, item.caseNumber ?? null, item.label ?? null, now, auth.user.id)];
+  if (item.clientId) statements.push(env.DB.prepare(`INSERT INTO court_case_clients (tenant_id, case_id, client_id, created_at, created_by_user_id)
+    VALUES (?1, ?2, ?3, ?4, ?5)`).bind(auth.tenant.id, id, item.clientId, now, auth.user.id));
+  statements.push(env.DB.prepare(`INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
+    SELECT ?1, ?2, ?3, 'court_case', ?4, 'created', ?5, ?6, ?7 WHERE EXISTS
+      (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?4 AND created_at = ?5)`)
+    .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ source: "manual", clientLinked: Boolean(item.clientId), matterLinked: Boolean(item.matterId) })));
+  try {
+    const results = await env.DB.batch(statements);
+    if ((results[0]?.meta.changes ?? 0) !== 1 || (results.at(-1)?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
+    const row = await courtCaseRow(env, auth.tenant.id, id);
+    return row ? jsonResponse({ item: mapRow("court_case", row) }, 201) : jsonResponse({ error: "write_failed" }, 500);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("court_case_client_mismatch")) return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+    if (error instanceof Error && error.message.includes("FOREIGN KEY")) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+}
+
 async function createItem(request: Request, env: Bindings, auth: TenantSession, entity: DomainEntity): Promise<Response> {
   if (entity === "matter") return createMatter(request, env, auth);
+  if (entity === "court_case") return createCourtCaseItem(request, env, auth);
   const parsedBody = await readJson(request);
-  const schema = entity === "court_case" ? CourtCaseCreateSchema
-    : entity === "task" ? TaskCreateSchema : entity === "appointment" ? AppointmentCreateSchema : FinancialEntryCreateSchema;
+  const schema = entity === "task" ? TaskCreateSchema : entity === "appointment" ? AppointmentCreateSchema : FinancialEntryCreateSchema;
   const parsed = schema.safeParse(parsedBody);
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
   const value = parsed.data;
@@ -2215,12 +3081,6 @@ async function createItem(request: Request, env: Bindings, auth: TenantSession, 
   const common = [auth.tenant.id, id];
   let insert: D1PreparedStatement;
   switch (entity) {
-    case "court_case": {
-      const item = value as z.infer<typeof CourtCaseCreateSchema>;
-      insert = env.DB.prepare(`INSERT INTO court_cases (tenant_id, case_id, matter_id, court_name, jurisdiction, case_number, label, status, created_at, updated_at, created_by_user_id, updated_by_user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?9, ?9)`)
-        .bind(...common, item.matterId ?? null, item.courtName, item.jurisdiction ?? null, item.caseNumber ?? null, item.label ?? null, now, auth.user.id);
-      break;
-    }
     case "task": {
       const item = value as z.infer<typeof TaskCreateSchema>;
       if (item.matterId) {
@@ -2335,7 +3195,7 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
       return current ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
     }
     if (auditChanges !== 1) return jsonResponse({ error: "write_failed" }, 500);
-    return jsonResponse({ status: statusValue }, 200);
+    return jsonResponse({ status: statusValue, updatedAt: now }, 200);
   } catch {
     return jsonResponse({ error: "write_failed" }, 500);
   }
@@ -2406,6 +3266,24 @@ async function updateMatterOrCourtCase(request: Request, env: Bindings, auth: Te
     const value = data[spec.key];
     if (value !== undefined) updates.push({ column: spec.column, value: value as string | null });
   }
+  const clientRequested = data.clientId !== undefined;
+  if (!updates.length && !clientRequested) return jsonResponse({ error: "invalid_request" }, 400);
+
+  if (clientRequested && data.clientId) {
+    const linked = await env.DB.prepare(`SELECT CASE WHEN ?3 = 1
+        THEN (SELECT client_id FROM matter_clients WHERE tenant_id = c.tenant_id AND matter_id = ?4)
+        ELSE (SELECT client_id FROM matter_clients WHERE tenant_id = c.tenant_id AND matter_id = c.matter_id)
+      END AS expected_client_id FROM court_cases c
+      WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND c.deleted_at IS NULL`)
+      .bind(auth.tenant.id, itemId, data.matterId === undefined ? 0 : 1, data.matterId ?? null).first<{ expected_client_id: string | null }>();
+    const activeClient = await env.DB.prepare("SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?2 AND status = 'active'")
+      .bind(auth.tenant.id, data.clientId).first();
+    const existingDirectLink = await env.DB.prepare("SELECT 1 FROM court_case_clients WHERE tenant_id = ?1 AND case_id = ?2 AND client_id = ?3")
+      .bind(auth.tenant.id, itemId, data.clientId).first();
+    if (!linked) return jsonResponse({ error: "not_found" }, 404);
+    if (!activeClient && !existingDirectLink) return jsonResponse({ error: "not_found" }, 404);
+    if (linked.expected_client_id && linked.expected_client_id !== data.clientId) return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+  }
 
   const config = entityTable[entity];
   const now = new Date(Math.max(Date.now(), Date.parse(data.expectedUpdatedAt as string) + 1)).toISOString();
@@ -2421,17 +3299,30 @@ async function updateMatterOrCourtCase(request: Request, env: Bindings, auth: Te
     OR (NOT EXISTS (SELECT 1 FROM court_publications WHERE tenant_id = ?${tenantIndex} AND case_id = ?${itemIndex})
       AND NOT EXISTS (SELECT 1 FROM court_publication_syncs WHERE tenant_id = ?${tenantIndex} AND case_id = ?${itemIndex})))` : "";
   const update = env.DB.prepare(
-    `UPDATE ${config.table} SET ${setValues.join(", ")}, updated_at = ?${updatedAtIndex}, updated_by_user_id = ?${updatedByIndex}
+    `UPDATE ${config.table} SET ${[...setValues, `updated_at = ?${updatedAtIndex}`, `updated_by_user_id = ?${updatedByIndex}`].join(", ")}
      WHERE tenant_id = ?${tenantIndex} AND ${config.idColumn} = ?${itemIndex} AND updated_at = ?${expectedIndex} AND status = 'active' AND deleted_at IS NULL${caseIdentityGuard}`,
   ).bind(...updates.map((item) => item.value), now, auth.user.id, auth.tenant.id, itemId, data.expectedUpdatedAt as string);
+  const statements: D1PreparedStatement[] = [update];
+  if (clientRequested) statements.push(data.clientId === null
+    ? env.DB.prepare(`DELETE FROM court_case_clients WHERE tenant_id = ?1 AND case_id = ?2 AND EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?3)`)
+      .bind(auth.tenant.id, itemId, now)
+    : env.DB.prepare(`INSERT INTO court_case_clients (tenant_id, case_id, client_id, created_at, created_by_user_id)
+        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS
+          (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?4 AND deleted_at IS NULL)
+          AND EXISTS (SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?3 AND (status = 'active' OR EXISTS
+            (SELECT 1 FROM court_case_clients existing_link WHERE existing_link.tenant_id = ?1 AND existing_link.case_id = ?2 AND existing_link.client_id = ?3)))
+        ON CONFLICT (tenant_id, case_id) DO UPDATE SET client_id = excluded.client_id, created_at = excluded.created_at, created_by_user_id = excluded.created_by_user_id`)
+      .bind(auth.tenant.id, itemId, data.clientId as string, now, auth.user.id));
   const audit = env.DB.prepare(
     `INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
-     SELECT ?1, ?2, ?3, ?4, ?5, 'updated', ?6, ?7, ?8 WHERE changes() = 1 AND EXISTS
+     SELECT ?1, ?2, ?3, ?4, ?5, 'updated', ?6, ?7, ?8 WHERE EXISTS
        (SELECT 1 FROM ${config.table} WHERE tenant_id = ?1 AND ${config.idColumn} = ?5 AND updated_at = ?6 AND updated_by_user_id = ?3 AND deleted_at IS NULL)`,
-  ).bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entity, itemId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ fields: updates.map((item) => item.column) }));
+  ).bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entity, itemId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ fields: [...updates.map((item) => item.column), ...(clientRequested ? ["clientId"] : [])] }));
+  statements.push(audit);
 
   try {
-    const results = await env.DB.batch([update, audit]);
+    const results = await env.DB.batch(statements);
     if ((results[0]?.meta.changes ?? 0) !== 1) {
       const current = await env.DB.prepare(`SELECT status, updated_at, case_number,
         EXISTS (SELECT 1 FROM court_publications WHERE tenant_id = ?1 AND case_id = ?2)
@@ -2446,12 +3337,13 @@ async function updateMatterOrCourtCase(request: Request, env: Bindings, auth: Te
       }
       return current ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
     }
-    if ((results[1]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
-    const row = await env.DB.prepare(`SELECT * FROM ${config.table} WHERE tenant_id = ?1 AND ${config.idColumn} = ?2 AND deleted_at IS NULL`)
-      .bind(auth.tenant.id, itemId).first<Record<string, unknown>>();
+    if ((results.at(-1)?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
+    if (clientRequested && typeof data.clientId === "string" && (results[1]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "court_case_client_mismatch" }, 409);
+    const row = await courtCaseRow(env, auth.tenant.id, itemId);
     if (!row) return jsonResponse({ error: "write_failed" }, 500);
     return jsonResponse({ item: mapRow(entity, row) }, 200);
   } catch (error) {
+    if (error instanceof Error && error.message.includes("court_case_client_mismatch")) return jsonResponse({ error: "court_case_client_mismatch" }, 409);
     if (error instanceof Error && error.message.includes("case_number_has_publication_history")) return jsonResponse({ error: "case_number_has_publication_history" }, 409);
     if (error instanceof Error && error.message.includes("FOREIGN KEY")) return jsonResponse({ error: "not_found" }, 404);
     return jsonResponse({ error: "write_failed" }, 500);
@@ -2528,7 +3420,7 @@ async function updateTask(request: Request, env: Bindings, auth: TenantSession, 
   const update = env.DB.prepare(
     `UPDATE tasks SET ${setValues.join(", ")}, updated_at = ?${updatedAtIndex}, updated_by_user_id = ?${updatedByIndex}
      WHERE tenant_id = ?${tenantIndex} AND task_id = ?${itemIndex} AND updated_at = ?${expectedIndex}
-       AND status IN ('todo', 'in_progress') AND deleted_at IS NULL
+       AND status IN ('todo', 'in_progress') AND deleted_at IS NULL AND deadline_publication_hash IS NULL
        AND (?${targetMatterIndex} IS NULL OR EXISTS (
          SELECT 1 FROM matters WHERE tenant_id = ?${tenantIndex} AND matter_id = ?${targetMatterIndex} AND status = 'active' AND deleted_at IS NULL
        ) OR matter_id = ?${targetMatterIndex})`,
@@ -2751,7 +3643,8 @@ function mutationRateLimitScopes(pathname: string, method: string): Array<{ scop
     scopes.push({ scope: "document-import", policy: apiRateLimitPolicies.documentImports });
   }
   if (method === "POST" && (pathname === "/api/court-cases/discover-djen"
-    || /^\/api\/court-cases\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/publications\/sync$/.test(pathname))) {
+    || /^\/api\/court-cases\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/publications\/sync$/.test(pathname)
+    || /^\/api\/court-cases\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/movements$/.test(pathname))) {
     scopes.push({ scope: "court-sync", policy: apiRateLimitPolicies.courtSync });
   }
   return scopes;
@@ -2910,6 +3803,9 @@ const responseHeadersForHealth = {
 };
 
 export default {
+  async scheduled(_controller: ScheduledController, env: Bindings, executionContext: ExecutionContext): Promise<void> {
+    executionContext.waitUntil(runScheduledCourtPolling(env));
+  },
   async fetch(request: Request, env: Bindings, executionContext: ExecutionContext): Promise<Response> {
     try {
     const requestUrl = new URL(request.url);
@@ -3005,7 +3901,15 @@ export default {
         if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, OPTIONS" });
         const auth = await tenantSession(request, env);
         if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
-        return jsonResponse(SessionResponseSchema.parse({ user: auth.user, tenant: auth.tenant }), 200, cors);
+        const profile = requestUrl.searchParams.get("profile") === "1"
+          ? { professionalOab: await readProfessionalOab(env, auth) } : {};
+        return jsonResponse(SessionResponseSchema.parse({ user: auth.user, tenant: auth.tenant, ...profile }), 200, cors);
+      }
+      if (pathname === "/api/profile/professional-oab") {
+        if (request.method !== "PUT") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "PUT, OPTIONS" });
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        return secureApiResponse(await saveProfessionalOab(request, env, auth), cors);
       }
       if (pathname === "/api/data-export") {
         const auth = await tenantSession(request, env);
@@ -3044,6 +3948,17 @@ export default {
         if (request.method === "GET") return secureApiResponse(await readIntegrationSettings(env, auth), cors);
         return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, OPTIONS" }), cors);
       }
+      if (pathname === "/api/court-polling-settings") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        return secureApiResponse(await courtPollingSettings(request, env, auth), cors);
+      }
+      if (pathname === "/api/court-jobs") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
+        return secureApiResponse(await courtJobsOverview(request, env, auth), cors);
+      }
       const integrationSegments = pathname.split("/").filter(Boolean);
       if (integrationSegments[0] === "api" && integrationSegments[1] === "integrations" && integrationSegments.length >= 3) {
         const provider: IntegrationProvider | null = integrationSegments[2] === "google-drive"
@@ -3070,12 +3985,43 @@ export default {
         if (integrationSegments.length === 4 && integrationSegments[3] === "disconnect" && request.method === "POST") return secureApiResponse(await disconnectIntegration(request, env, auth, provider), cors);
         return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, PATCH, POST, OPTIONS" }), cors);
       }
+      if (pathname === "/api/court-case-discoveries") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
+        return secureApiResponse(await listCourtCaseDiscoveries(request, env, auth), cors);
+      }
+      const discoverySegments = pathname.split("/").filter(Boolean);
+      if (discoverySegments[0] === "api" && discoverySegments[1] === "court-case-discoveries" && discoverySegments.length === 4) {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
+        const discoveryId = discoverySegments[2] ?? "";
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(discoveryId)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if (discoverySegments[3] === "resolve" && request.method === "POST") {
+          return secureApiResponse(await resolveCourtCaseDiscovery(request, env, auth, discoveryId), cors);
+        }
+        if (discoverySegments[3] === "dismiss" && request.method === "POST") {
+          return secureApiResponse(await dismissCourtCaseDiscovery(request, env, auth, discoveryId), cors);
+        }
+        return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "POST, OPTIONS" });
+      }
       if (pathname === "/api/court-cases/discover-djen") {
         const auth = await tenantSession(request, env);
         if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
         if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
         if (request.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "POST, OPTIONS" });
         return secureApiResponse(await searchDjenCasesByOab(request, env, auth), cors);
+      }
+      const movementSegments = pathname.split("/").filter(Boolean);
+      if (movementSegments[0] === "api" && movementSegments[1] === "court-cases" && movementSegments[3] === "movements") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        const caseId = movementSegments[2] ?? "";
+        if (movementSegments.length !== 4 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId)) {
+          return jsonResponse({ error: "not_found" }, 404, cors);
+        }
+        return secureApiResponse(await courtMovements(request, env, auth, caseId), cors);
       }
       const caseNoteSegments = pathname.split("/").filter(Boolean);
       if (caseNoteSegments[0] === "api" && caseNoteSegments[1] === "court-cases" && caseNoteSegments[3] === "notes") {
@@ -3095,12 +4041,19 @@ export default {
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId)) return jsonResponse({ error: "not_found" }, 404, cors);
         if (publicationSegments.length === 4 && request.method === "GET") {
           const query = new URL(request.url).searchParams;
-          if ([...query.keys()].some((key) => key !== "cursor") || query.getAll("cursor").length > 1) return jsonResponse({ error: "invalid_request" }, 400, cors);
-          return secureApiResponse(await readCourtPublications(env, auth, caseId, query.get("cursor")), cors);
+          if ([...query.keys()].some((key) => key !== "cursor" && key !== "order" && key !== "details")
+            || query.getAll("cursor").length > 1 || query.getAll("order").length > 1
+            || query.getAll("details").length > 1 || (query.has("details") && query.get("details") !== "1")
+            || (query.has("order") && query.get("order") !== "event")) return jsonResponse({ error: "invalid_request" }, 400, cors);
+          return secureApiResponse(await readCourtPublications(env, auth, caseId, query.get("cursor"), query.get("order") === "event", query.get("details") === "1"), cors);
         }
         if (publicationSegments.length === 5 && publicationSegments[4] === "sync" && request.method === "POST") {
           if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
           return secureApiResponse(await syncCourtPublications(request, env, auth, caseId), cors);
+        }
+        if (publicationSegments.length === 6 && publicationSegments[5] === "deadline" && request.method === "POST"
+          && /^[A-Za-z0-9_-]{12,128}$/.test(publicationSegments[4] ?? "")) {
+          return secureApiResponse(await saveCourtPublicationDeadline(request, env, auth, caseId, publicationSegments[4]!), cors);
         }
         if (publicationSegments.length === 6 && publicationSegments[5] === "review" && request.method === "POST"
           && /^[A-Za-z0-9_-]{12,128}$/.test(publicationSegments[4] ?? "")) {
@@ -3115,6 +4068,7 @@ export default {
         if (legalResearchSegments.length === 2) return secureApiResponse(await legalResearches(request, env, auth), cors);
         const researchId = legalResearchSegments[2] ?? "";
         if (legalResearchSegments.length >= 3 && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(researchId)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if (legalResearchSegments.length === 3 && request.method === "GET") return secureApiResponse(await getLegalResearch(env, auth, researchId), cors);
         if (legalResearchSegments.length === 3 && request.method === "PATCH") return secureApiResponse(await updateLegalResearch(request, env, auth, researchId), cors);
         if (legalResearchSegments.length === 4 && legalResearchSegments[3] === "status" && request.method === "POST") {
           return secureApiResponse(await changeLegalResearchStatus(request, env, auth, researchId), cors);
@@ -3165,9 +4119,10 @@ export default {
         return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, POST, OPTIONS" });
       }
       if (entityById) {
-        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "PATCH, OPTIONS" });
         const id = segments[2]!;
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if (entityById === "court_case" && request.method === "GET") return secureApiResponse(await getCourtCase(env, auth, id), cors);
+        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: entityById === "court_case" ? "GET, PATCH, OPTIONS" : "PATCH, OPTIONS" });
         if (entityById === "financial_entry") return secureApiResponse(await updateFinancialEntry(request, env, auth, id), cors);
         if (entityById === "matter") return secureApiResponse(await updateMatter(request, env, auth, id), cors);
         if (entityById === "court_case") return secureApiResponse(await updateMatterOrCourtCase(request, env, auth, entityById, id), cors);

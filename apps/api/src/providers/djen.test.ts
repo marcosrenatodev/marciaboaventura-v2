@@ -57,6 +57,53 @@ describe("DJEN OAB case discovery", () => {
 });
 
 describe("DJEN public read-only response parser", () => {
+  it("extracts one explicit deadline date and its early-reading qualification from the notice text", async () => {
+    const result = await fetchDjenPublications(requestedProcess, "production", vi.fn<typeof fetch>().mockResolvedValue(response({
+      items: [{
+        ...basePublication,
+        numero_processo: requestedProcess,
+        texto: "Intimação. Início do prazo: 07/02/2025, salvo se for realizada a leitura antecipada no Projudi.",
+      }],
+    })));
+
+    expect(result.items[0]?.deadlineMention).toEqual({ startOn: "2025-02-07", earlyReadingQualification: true });
+  });
+
+  it.each([
+    ["an impossible date", "Início do prazo: 31/02/2025."],
+    ["multiple dates", "Início do prazo: 07/02/2025. Início do prazo: 10/02/2025."],
+    ["an oversized text", `Início do prazo: 07/02/2025. ${"x".repeat(16_000)}`],
+  ])("does not extract a deadline mention from %s", async (_description, texto) => {
+    const result = await fetchDjenPublications(requestedProcess, "production", vi.fn<typeof fetch>().mockResolvedValue(response({
+      items: [{ ...basePublication, numero_processo: requestedProcess, texto }],
+    })));
+
+    expect(result.items[0]).not.toHaveProperty("deadlineMention");
+  });
+
+  it("keeps the excerpt and selected metadata without importing recipients", async () => {
+    const texto = "Intimação referente ao movimento (seq. 45) JUNTADA SINTÉTICA (01/01/2099).";
+    const result = await fetchDjenPublications(requestedProcess, "production", vi.fn<typeof fetch>().mockResolvedValue(response({
+      items: [{ ...basePublication, numero_processo: requestedProcess, texto,
+        nomeOrgao: "Vara Cível Sintética", nomeClasse: "Classe sintética", tipoDocumento: "Intimação",
+        numeroComunicacao: 150, destinatarios: [{ nome: "Pessoa fictícia" }],
+      }],
+    })));
+    expect(result.items[0]?.details).toEqual({
+      excerpt: texto, excerptTruncated: false, courtUnit: "Vara Cível Sintética", caseClass: "Classe sintética",
+      documentType: "Intimação", communicationNumber: "150",
+      movement: { title: "JUNTADA SINTÉTICA", sequence: "45", occurredOn: "2099-01-01" },
+    });
+  });
+
+  it("bounds the excerpt and does not infer an act date from an invalid calendar date", async () => {
+    const texto = `Intimação referente ao movimento (seq. 45) JUNTADA SINTÉTICA (30/02/2099). ${"a".repeat(4000)}`;
+    const result = await fetchDjenPublications(requestedProcess, "production", vi.fn<typeof fetch>().mockResolvedValue(response({
+      items: [{ ...basePublication, numero_processo: requestedProcess, texto }],
+    })));
+    expect(result.items[0]?.details).toEqual({ excerpt: texto.slice(0, 4000), excerptTruncated: true });
+  });
+
   it("maps the snake_case fields observed in the manual response without claiming coverage", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response({
       count: 99,

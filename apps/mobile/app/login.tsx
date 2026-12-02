@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { Redirect, useLocalSearchParams } from "expo-router";
-import { AuthButton, AuthFrame, AuthLink, Field, StatusMessage } from "@/AuthUi";
+import { AuthButton, AuthFrame, AuthLink, AuthOpening, Field, StatusMessage } from "@/AuthUi";
 import { useAuth } from "@/auth";
 
 export default function LoginScreen() {
   const params = useLocalSearchParams<{ passwordReset?: string | string[] }>();
-  const { apiConfigured, serviceMaintenance, session, signIn, verifySecondFactor } = useAuth();
+  const { apiConfigured, checkingSession, connectionIssue, serviceMaintenance, session, signIn, verifySecondFactor } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -17,31 +17,39 @@ export default function LoginScreen() {
   async function submit() {
     setMessage("");
     setBusy(true);
-    if (twoFactorRequired) {
-      const error = await verifySecondFactor(code, useBackupCode ? "backup" : "totp");
-      setBusy(false);
-      if (error) setMessage(error);
-      else setCode("");
-      return;
-    }
+    try {
+      if (twoFactorRequired) {
+        const error = await verifySecondFactor(code, useBackupCode ? "backup" : "totp");
+        if (error) setMessage(error);
+        else setCode("");
+        return;
+      }
 
-    const result = await signIn(email, password);
-    setBusy(false);
-    if (result.error) setMessage(result.error);
-    else if (result.twoFactorRequired) {
-      setPassword("");
-      setTwoFactorRequired(true);
-      setMessage("Esta conta tem proteção em duas etapas. Digite o código do autenticador para continuar.");
-    } else {
-      setPassword("");
+      const result = await signIn(email, password);
+      if (result.error) setMessage(result.error);
+      else if (result.twoFactorRequired) {
+        setPassword("");
+        setTwoFactorRequired(true);
+        setMessage("Esta conta tem proteção em duas etapas. Digite o código do autenticador para continuar.");
+      } else {
+        setPassword("");
+      }
+    } catch {
+      setMessage(twoFactorRequired
+        ? "Não foi possível confirmar o código. Verifique a conexão e tente novamente."
+        : "Não foi possível conectar à API. Verifique a conexão e tente novamente.");
+    } finally {
+      setBusy(false);
     }
   }
 
+  if (checkingSession) return <AuthOpening />;
   if (session) return <Redirect href="/(tabs)" />;
 
   return (
     <AuthFrame title={twoFactorRequired ? "Confirmar acesso" : "Entrar"} subtitle={twoFactorRequired ? "Use o app autenticador ou um código de recuperação salvo anteriormente." : "Use o e-mail e a senha da sua conta do escritório."}>
       {!apiConfigured && <StatusMessage>A API não está configurada. Entre em contato com quem administra o app.</StatusMessage>}
+      {connectionIssue ? <StatusMessage>Não foi possível verificar sua sessão. Confira a conexão e tente entrar novamente.</StatusMessage> : null}
       {serviceMaintenance ? <StatusMessage>O sistema está em manutenção. Tente novamente depois que a tela inicial indicar que voltou.</StatusMessage> : null}
       {params.passwordReset === "success" ? <StatusMessage>Sua senha foi alterada e as sessões anteriores foram encerradas. Entre com a senha nova.</StatusMessage> : null}
       {twoFactorRequired ? <Field

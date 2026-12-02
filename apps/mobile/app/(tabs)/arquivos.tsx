@@ -1,16 +1,19 @@
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
+import Ionicons from "@expo/vector-icons/Ionicons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View, useWindowDimensions, type ViewInstance } from "react-native";
 import * as DocumentPicker from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
 import { useFocusEffect } from "expo-router";
 import { openGooglePdfPicker } from "@/google-picker";
 import { ActionButton, Card, Heading, Screen } from "@/components/Ui";
+import { FormDrawer } from "@/components/FormDrawer";
+import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
-import { colors, styles } from "@/theme";
+import { colors, desktopWidth, radii, space, styles } from "@/theme";
 import { DocumentConsentText } from "@marcia/contracts";
 
 const maxDocumentBytes = 10 * 1024 * 1024;
@@ -21,6 +24,7 @@ const formatBytes = (bytes: number) => bytes < 1024 * 1024
   : `${(bytes / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
 
 export default function DocumentsScreen() {
+  const { width, fontScale } = useWindowDimensions();
   const { demoMode, session } = useAuth();
   const api = useWorkData();
   const loadDocuments = api.loadDocuments;
@@ -28,6 +32,9 @@ export default function DocumentsScreen() {
   const sessionTenantId = api.sessionInfo?.tenant.id ?? null;
   const signerProfileName = typeof api.sessionInfo?.user.name === "string" ? api.sessionInfo.user.name : "";
   const loadedTenantId = useRef<string | null>(null);
+  const [loadedTenantKey, setLoadedTenantKey] = useState<string | null>(null);
+  const documentFormTrigger = useRef<ViewInstance | null>(null);
+  const showDocumentGrid = width >= desktopWidth && fontScale <= 1.2;
   const [documents, setDocuments] = useState<Awaited<ReturnType<typeof api.loadDocuments>>["items"]>([]);
   const [documentFormOpen, setDocumentFormOpen] = useState(false);
   const [formNavigationVersion, setFormNavigationVersion] = useState(0);
@@ -37,7 +44,8 @@ export default function DocumentsScreen() {
   const [caseQuery, setCaseQuery] = useState("");
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [includeArchived, setIncludeArchived] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loadingState, setLoading] = useState(false);
+  const loading = loadingState || Boolean(!demoMode && session && sessionTenantId && loadedTenantKey !== sessionTenantId);
   const [saving, setSaving] = useState(false);
   const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
   const [pendingArchiveId, setPendingArchiveId] = useState<string | null>(null);
@@ -76,14 +84,17 @@ export default function DocumentsScreen() {
   const load = useCallback(async () => {
     if (demoMode || !session || !sessionTenantId) {
       loadedTenantId.current = null;
+      setLoadedTenantKey(null);
       setDocuments([]); setSelectedFile(null); setDisplayName(""); setSelectedCaseId(null);
       setSelectedDriveFile(null); setDocumentFormOpen(false); setCaseQuery("");
       setSigningRecords({}); setOpenSigningDocumentId(null); setSigningConfirmName(""); setSigningConsentAccepted(false);
       setDriveFiles([]); setDriveFolderStack([]); setDrivePageToken(null); setDriveFilter(""); setDriveOpened(false); setDriveTenantId(null);
+      setLoading(false);
       return;
     }
     if (loadedTenantId.current !== sessionTenantId) {
       loadedTenantId.current = sessionTenantId;
+      setLoadedTenantKey(sessionTenantId);
       setDocuments([]); setSelectedFile(null); setDisplayName(""); setSelectedCaseId(null);
       setSelectedDriveFile(null); setDocumentFormOpen(false); setCaseQuery("");
       setSigningRecords({}); setOpenSigningDocumentId(null); setSigningConfirmName(""); setSigningConsentAccepted(false);
@@ -342,10 +353,12 @@ export default function DocumentsScreen() {
     }
   };
 
-  const documentSourceForm = documentFormOpen ? <View testID="documents-source-form">
+  const documentSourceForm = <FormDrawer visible={documentFormOpen} title="Adicionar documento" testID="documents-source-form"
+    closeLabel="Fechar formulário de documento" returnFocusRef={documentFormTrigger} onClose={closeDocumentForm}>
     <Card>
+      <Text style={styles.eyebrow}>1 · ESCOLHA A ORIGEM</Text>
       <Heading>Adicionar documento</Heading>
-      <Text style={styles.small}>Escolha um PDF do aparelho, Google Drive ou OneDrive. O app guarda uma cópia privada; o arquivo original continua na origem. Limite: 10 MB.</Text>
+      <Text style={styles.small}>Escolha de onde vem o PDF. O app guarda uma cópia privada; o arquivo original continua na origem. Limite: 10 MB.</Text>
       <TourAnchor id="files.choose-pdf">
         <ActionButton label={selectedFile ? "Escolher outro PDF" : "Escolher PDF do dispositivo"} secondary
           onPress={() => void selectPdf()} disabled={saving || Boolean(driveImportingId) || Boolean(selectedDriveFile)} />
@@ -441,45 +454,65 @@ export default function DocumentsScreen() {
         <ActionButton label="Cancelar seleção do arquivo do Drive" secondary onPress={() => { setSelectedDriveFile(null); setSelectedCaseId(null); setCaseQuery(""); }} disabled={Boolean(driveImportingId)} />
       </View> : null}
     </Card> : null}
-  </View> : null;
+  </FormDrawer>;
 
-  if (demoMode) return <Screen title="Documentos" subtitle="Arquivos do escritório, organizados com segurança." tourScreenId="files">
+  if (demoMode) return <Screen eyebrow="Cofre" title="Arquivos" subtitle="Arquivos do escritório, organizados com segurança." tourScreenId="files">
     <Card><Heading>Entre para guardar documentos</Heading><Text style={styles.text}>A demonstração não envia, armazena nem compartilha arquivos. Entre na conta do escritório para usar o cofre privado.</Text></Card>
   </Screen>;
 
-  return <Screen title="Documentos" subtitle="Guarde PDFs do escritório e encontre-os pelo processo." tourScreenId="files"
+  return <Screen eyebrow="Cofre" title="Arquivos" subtitle="Guarde PDFs do escritório e encontre-os pelo processo." tourScreenId="files"
     scrollToTop={formNavigationVersion}
-    headerAction={<TourAnchor id="files.add-document"><ActionButton
+    headerAction={<TourAnchor id="files.add-document"><ActionButton ref={documentFormTrigger}
       label={documentFormOpen ? "Fechar formulário de documento" : hasDocumentDraft ? "Continuar adição de documento" : "Adicionar documento"}
       accessibilityHint={documentFormOpen ? "Fecha as opções e mantém o rascunho para continuar depois." : "Abre as opções para escolher um PDF do aparelho ou de uma conta conectada."}
       secondary={documentFormOpen} disabled={saving || Boolean(driveImportingId)}
       onPress={() => documentFormOpen ? closeDocumentForm() : openDocumentForm()} /></TourAnchor>}>
-    {issue ? <Card testID="documents-issue"><Heading>Não foi possível concluir</Heading><Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => void load()} /></Card> : null}
+    {issue || (api.issue && !api.sessionInfo) ? <Card testID="documents-issue"><Heading>Não foi possível concluir</Heading><Text accessibilityLiveRegion="assertive" style={styles.error}>{issue || api.issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => issue ? void load() : void api.refresh()} /></Card> : null}
     {message ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{message}</Text> : null}
     {documentSourceForm}
     <Card>
-      <Heading>Arquivos do escritório</Heading>
-      <Text style={styles.small}>Documentos privados do escritório. Arquivar tira um item da lista ativa sem apagar o arquivo.</Text>
-      <ActionButton label={includeArchived ? "Ocultar documentos arquivados" : "Mostrar documentos arquivados"} secondary onPress={() => setIncludeArchived((value) => !value)} />
-      <ActionButton label="Atualizar lista de documentos" secondary onPress={() => void load()} disabled={loading} />
-      {loading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando documentos do escritório…</Text> : null}
-      {!loading && !issue && documents.length === 0 ? <View style={styles.tight}>
+      <View style={[documentStyles.toolbar, width < 640 && documentStyles.toolbarCompact]}>
+        <View style={[styles.flexible, width < 640 && documentStyles.toolbarTitleCompact]}>
+          <Heading compact>Arquivos do escritório</Heading>
+          {!loading && !issue && !api.issue && api.sessionInfo ? <Text style={styles.small}>{documents.length} {documents.length === 1 ? "arquivo" : "arquivos"} {includeArchived ? "na lista" : "ativos"}</Text> : null}
+        </View>
+        <View style={[documentStyles.toolbarActions, width < 640 && documentStyles.toolbarActionsCompact]}>
+          <ActionButton compact label={includeArchived ? "Ocultar documentos arquivados" : "Mostrar documentos arquivados"} secondary onPress={() => setIncludeArchived((value) => !value)} />
+          <ActionButton compact icon="refresh-outline" label="Atualizar" accessibilityLabel="Atualizar lista de documentos" secondary onPress={() => void load()} disabled={loading} />
+        </View>
+      </View>
+      {(loading || (api.loading && !api.sessionInfo)) && documents.length > 0 ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando documentos…</Text> : null}
+      {(loading || (api.loading && !api.sessionInfo)) && documents.length === 0 ? <SkeletonGroup testID="documents-first-load-skeleton" label="Carregando documentos do escritório">
+        {[0, 1].map((item) => <View key={item} style={documentStyles.documentCard}>
+          <Skeleton width="44%" height={16} /><Skeleton width="72%" height={22} /><SkeletonLines count={1} />
+          <View style={{ flexDirection: "row", gap: space.xs }}><Skeleton width="46%" height={44} radius="card" /><Skeleton width="46%" height={44} radius="card" /></View>
+        </View>)}
+      </SkeletonGroup> : null}
+      {!loading && !(api.loading && !api.sessionInfo) && !issue && !api.issue && documents.length === 0 ? <View style={styles.tight}>
         <Heading>Nenhum documento nesta lista</Heading>
         <Text style={styles.text}>{includeArchived ? "Ainda não há documentos disponíveis." : "Seus PDFs aparecerão aqui. Use Adicionar documento para guardar um arquivo do aparelho ou de uma conta conectada."}</Text>
       </View> : null}
     </Card>
+    <View style={showDocumentGrid ? documentStyles.grid : styles.stack}>
     {documents.map((item) => {
       const linkedCase = api.courtCases.find((courtCase) => courtCase.id === item.caseId);
       const currentUserId = typeof api.sessionInfo?.user.id === "string" ? api.sessionInfo.user.id : null;
       const ownSigningRecord = currentUserId !== null && (signingRecords[item.id] ?? []).some((record) => record.signerUserId === currentUserId);
-      return <Card key={item.id}>
-        <Text style={styles.badge}>{item.status === "archived" ? "Arquivado" : "Disponível"} · {formatBytes(item.byteSize)}</Text>
-        <Heading>{item.fileName}</Heading>
+      return <Card key={item.id} style={[documentStyles.documentCard, showDocumentGrid && documentStyles.gridCard]}>
+        <View style={documentStyles.fileHeading}>
+          <View style={documentStyles.fileIcon}><Ionicons accessible={false} name="document-text-outline" size={23} color={colors.wine} /></View>
+          <View style={styles.flexible}>
+            <Text style={styles.badge}>{item.status === "archived" ? "Arquivado" : "Disponível"} · {formatBytes(item.byteSize)}</Text>
+            <Heading compact>{item.fileName}</Heading>
+          </View>
+        </View>
         <Text style={styles.small}>Adicionado em {new Date(item.createdAt).toLocaleDateString("pt-BR")}{linkedCase ? ` · ${linkedCase.label || linkedCase.courtName}` : " · Sem processo vinculado"}</Text>
-        <ActionButton label={activeDocumentId === item.id ? "Preparando documento…" : `Baixar / compartilhar: ${item.fileName}`} accessibilityLabel={`Baixar / compartilhar documento: ${item.fileName}`} onPress={() => void shareDocument(item.id, item.fileName)} disabled={Boolean(activeDocumentId)} />
-        <ActionButton label={openSigningDocumentId === item.id ? "Fechar assinaturas" : item.status === "ready" ? "Assinar eletronicamente" : "Ver assinaturas"}
+        <View style={documentStyles.actions}>
+          <View style={documentStyles.actionItem}><ActionButton compact icon="download-outline" label={activeDocumentId === item.id ? "Preparando documento…" : "Baixar / compartilhar"} accessibilityLabel={`Baixar / compartilhar documento: ${item.fileName}`} onPress={() => void shareDocument(item.id, item.fileName)} disabled={Boolean(activeDocumentId)} /></View>
+          <View style={documentStyles.actionItem}><ActionButton compact secondary icon="create-outline" label={openSigningDocumentId === item.id ? "Fechar assinaturas" : item.status === "ready" ? "Assinar eletronicamente" : "Ver assinaturas"}
           accessibilityLabel={`${openSigningDocumentId === item.id ? "Fechar assinaturas" : item.status === "ready" ? "Assinar eletronicamente" : "Ver assinaturas"}: ${item.fileName}`}
-          secondary onPress={() => void openSigningRecords(item.id)} disabled={Boolean(signingDocumentId)} />
+          onPress={() => void openSigningRecords(item.id)} disabled={Boolean(signingDocumentId)} /></View>
+        </View>
         {openSigningDocumentId === item.id ? <View style={styles.tight}>
           <Heading>Assinatura eletrônica simples</Heading>
           <Text style={styles.small}>A assinatura usa sua conta autenticada, nome confirmado, consentimento e hash desta versão do PDF. O original fica intacto. Não é assinatura ICP-Brasil/PAdES nem substitui uma exigência do tribunal; confirme se o destinatário aceita este método.</Text>
@@ -509,14 +542,30 @@ export default function DocumentsScreen() {
             : <Text style={styles.small}>O documento está arquivado. As assinaturas existentes continuam disponíveis, mas não é possível criar outra.</Text>}
         </View> : null}
         {item.status === "ready" ? <>
-          <ActionButton label={`Arquivar documento: ${item.fileName}`} secondary onPress={() => setPendingArchiveId(item.id)} disabled={Boolean(activeDocumentId)} />
+          <ActionButton compact label={`Arquivar documento: ${item.fileName}`} icon="archive-outline" secondary onPress={() => setPendingArchiveId(item.id)} disabled={Boolean(activeDocumentId)} />
           {pendingArchiveId === item.id ? <View style={styles.tight}>
             <Text style={styles.small}>O arquivo continuará guardado e poderá ser restaurado. Confirma o arquivamento?</Text>
             <ActionButton label="Confirmar arquivamento" onPress={() => void changeStatus(item.id, "archived", item.updatedAt)} disabled={activeDocumentId === item.id} />
             <ActionButton label="Cancelar arquivamento" secondary onPress={() => setPendingArchiveId(null)} />
           </View> : null}
-        </> : <ActionButton label={`Restaurar documento: ${item.fileName}`} secondary onPress={() => void changeStatus(item.id, "ready", item.updatedAt)} disabled={Boolean(activeDocumentId)} />}
+        </> : <ActionButton compact label={`Restaurar documento: ${item.fileName}`} icon="refresh-outline" secondary onPress={() => void changeStatus(item.id, "ready", item.updatedAt)} disabled={Boolean(activeDocumentId)} />}
       </Card>;
     })}
+    </View>
   </Screen>;
 }
+
+const documentStyles = StyleSheet.create({
+  grid: { flexDirection: "row", flexWrap: "wrap", alignItems: "stretch", gap: space.md },
+  documentCard: { gap: space.sm },
+  gridCard: { flexBasis: "47%", flexGrow: 1, minWidth: 320, maxWidth: "100%" },
+  toolbar: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs },
+  toolbarCompact: { flexDirection: "column", alignItems: "stretch" },
+  toolbarTitleCompact: { width: "100%" },
+  toolbarActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs },
+  toolbarActionsCompact: { width: "100%", justifyContent: "flex-start" },
+  fileHeading: { flexDirection: "row", alignItems: "flex-start", gap: space.sm },
+  fileIcon: { width: 44, height: 44, borderRadius: radii.button, backgroundColor: colors.wineWash, alignItems: "center", justifyContent: "center" },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: space.xs },
+  actionItem: { flexGrow: 1, flexBasis: 210, minWidth: 160 },
+});

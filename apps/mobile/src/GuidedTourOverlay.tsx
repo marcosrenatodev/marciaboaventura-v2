@@ -7,6 +7,7 @@ import { useWorkData } from "@/work-api";
 import { colors, styles } from "@/theme";
 import { TourSpotlight } from "@/TourSpotlight";
 import { TourHelpActionContext } from "@/TourHelpAction";
+import { TourPortalContext } from "@/TourPortal";
 
 const guidedTourSteps = [
   {
@@ -14,7 +15,7 @@ const guidedTourSteps = [
     title: "Hoje",
     route: "/(tabs)" as const,
     purpose: "Comece pelo que pede atenção e veja tarefas e compromissos próximos.",
-    action: "Abra a agenda para organizar um próximo passo ou compromisso.",
+    action: "Toque em Nova tarefa para abrir a Agenda e registrar um próximo passo.",
     limit: "Uma tarefa organiza o trabalho; ela não confirma prazo processual.",
   },
   {
@@ -70,6 +71,7 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
   const [dismissedAt, setDismissedAt] = useState<string | null>(null);
   const [helpFocused, setHelpFocused] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [activeTourPortals, setActiveTourPortals] = useState<Set<string>>(() => new Set());
   const [message, setMessage] = useState("");
   const [screenGuide, setScreenGuide] = useState<{ accountKey: string; screenId: TourStep["screenId"] } | null>(null);
   const [dismissedScreenGuideKeys, setDismissedScreenGuideKeys] = useState<string[]>([]);
@@ -204,14 +206,24 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
     : "guide-pending";
   const screenSeenKey = displayedStep && accountKey ? `${accountKey}:${displayedStep.screenId}` : null;
 
+  const registerTourPortal = useCallback((id: string, active: boolean) => {
+    setActiveTourPortals((current) => {
+      if (current.has(id) === active) return current;
+      const next = new Set(current);
+      if (active) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
   const closeGuide = async () => {
     if (isScreenGuide) {
       if (screenGuideStep && accountKey) {
         const key = `${accountKey}:${screenGuideStep.screenId}`;
-        const wasSpotlighted = spotlightedScreenKeys.current.has(key);
         const alreadySeen = completedScreenSeen.current.has(key) || api.guidedTourScreenIds.includes(screenGuideStep.screenId);
         const previousAttemptFailed = screenSeenErrorKey === key;
-        if (wasSpotlighted && !alreadySeen && !previousAttemptFailed) {
+        // Closing an explicit first-visit guide counts as seeing it even if layout/spotlight measurement is still settling.
+        if (!alreadySeen && !previousAttemptFailed) {
           const saved = await persistScreenSeen(screenGuideStep.screenId);
           if (!saved) return;
         }
@@ -253,24 +265,27 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
         } else if (currentStep) openScreenGuide(currentStep);
         else void openFullTour();
       }} onFocus={() => setHelpFocused(true)} onBlur={() => setHelpFocused(false)}
-      style={({ pressed }) => [{ minHeight: 48, minWidth: 96, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: 12, borderWidth: 3, borderColor: "transparent", paddingHorizontal: 12, backgroundColor: colors.wineWash, alignSelf: "flex-end" }, helpFocused && styles.focused, pressed && styles.pressed]}>
+      style={({ pressed }) => [styles.helpAction, helpFocused && styles.focused, pressed && styles.pressed]}>
       <Ionicons accessible={false} name="help-circle-outline" size={20} color={colors.wine} />
-      <Text style={{ color: colors.wine, fontSize: 15, fontWeight: "700" }}>Ajuda</Text>
+      <Text style={styles.helpActionLabel}>Ajuda</Text>
     </Pressable>
     {message && !visible && !showScreenGuide ? <Text accessibilityLiveRegion="polite" style={[styles.small, { maxWidth: 280, textAlign: "right", backgroundColor: colors.paper }]}>{message}</Text> : null}
   </View> : null;
 
+  const tourLayer = guideIsVisible && displayedStep ? <TourSpotlight activeKey={guideInstanceKey} step={displayedStep} isScreenGuide={isScreenGuide}
+    stepIndex={progress?.stepIndex ?? guidedTourSteps.findIndex((candidate) => candidate.screenId === displayedStep.screenId)} totalSteps={guidedTourSteps.length}
+    saving={saving} message={message} persistenceError={screenPersistenceError} onClose={closeGuide} onSkip={skipTour} onBack={goBack}
+    onNext={goNext} onViewFullTour={() => void openFullTour()} onRetryPersistence={retryScreenSeen} onSpotlightReady={onSpotlightReady} /> : null;
+  const tourPortalValue = { layer: tourLayer, registerPortal: registerTourPortal };
+
   return (
-    <TourHelpActionContext.Provider value={{ activeScreenId: currentStep?.screenId ?? null, action: helpAction }}>
-      <View style={{ flex: 1 }}>
-        {children}
-        {guideIsVisible && displayedStep ? <View pointerEvents="box-none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
-          <TourSpotlight activeKey={guideInstanceKey} step={displayedStep} isScreenGuide={isScreenGuide}
-            stepIndex={progress?.stepIndex ?? guidedTourSteps.findIndex((candidate) => candidate.screenId === displayedStep.screenId)} totalSteps={guidedTourSteps.length}
-            saving={saving} message={message} persistenceError={screenPersistenceError} onClose={closeGuide} onSkip={skipTour} onBack={goBack}
-            onNext={goNext} onViewFullTour={() => void openFullTour()} onRetryPersistence={retryScreenSeen} onSpotlightReady={onSpotlightReady} />
-        </View> : null}
-      </View>
-    </TourHelpActionContext.Provider>
+    <TourPortalContext.Provider value={tourPortalValue}>
+      <TourHelpActionContext.Provider value={{ activeScreenId: currentStep?.screenId ?? null, action: helpAction }}>
+        <View style={{ flex: 1 }}>
+          {children}
+          {activeTourPortals.size === 0 && tourLayer ? <View pointerEvents="box-none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>{tourLayer}</View> : null}
+        </View>
+      </TourHelpActionContext.Provider>
+    </TourPortalContext.Provider>
   );
 }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Redirect } from "expo-router";
 import { z } from "zod";
-import { AuthButton, AuthFrame, AuthLink, Field, StatusMessage } from "@/AuthUi";
+import { AuthButton, AuthFrame, AuthLink, AuthOpening, Field, StatusMessage } from "@/AuthUi";
 import { useAuth } from "@/auth";
 
 const setupEmail = z.string().trim().email().max(320);
@@ -15,7 +15,7 @@ function lengthFeedback(length: number, minimum: number, maximum: number) {
 }
 
 export default function SetupScreen() {
-  const { apiConfigured, serviceMaintenance, session, setupOwner } = useAuth();
+  const { apiConfigured, checkingSession, serviceMaintenance, session, setupOwner } = useAuth();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -42,6 +42,7 @@ export default function SetupScreen() {
     }
   }
 
+  if (checkingSession) return <AuthOpening />;
   if (session) return <Redirect href="/(tabs)" />;
 
   return (

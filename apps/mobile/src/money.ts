@@ -2,11 +2,15 @@ const MAX_SAFE_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 
 /** Converts a plain decimal amount (comma or dot, at most two decimals) to safe BRL cents. */
 export function parseMoneyInput(value: string): number | null {
-  const match = /^(\d+)(?:[,.](\d{1,2}))?$/.exec(value.trim());
-  if (!match) return null;
+  const trimmed = value.trim();
+  const grouped = /^(\d{1,3}(?:\.\d{3})+),(\d{1,2})$/.exec(trimmed);
+  const plain = grouped ? null : /^(\d+)(?:[,.](\d{1,2}))?$/.exec(trimmed);
+  if (!grouped && !plain) return null;
 
-  const whole = BigInt(match[1]!);
-  const fraction = BigInt((match[2] ?? "").padEnd(2, "0"));
+  const wholeText = grouped ? grouped[1]!.replace(/\./g, "") : plain![1]!;
+  const fractionText = grouped ? grouped[2]! : plain![2] ?? "";
+  const whole = BigInt(wholeText);
+  const fraction = BigInt(fractionText.padEnd(2, "0"));
   const cents = whole * 100n + fraction;
   if (cents <= 0n || cents > MAX_SAFE_CENTS) return null;
   return Number(cents);

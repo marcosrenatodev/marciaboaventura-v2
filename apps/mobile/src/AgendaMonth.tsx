@@ -1,14 +1,14 @@
 import { useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import { ActionButton } from "@/components/Ui";
+import { Pressable, Text, View, useWindowDimensions } from "react-native";
+import { ActionButton, Card } from "@/components/Ui";
 import type { AppointmentItem, TaskItem } from "@/work-api";
-import { colors, styles } from "@/theme";
+import { colors, desktopWidth, space, styles } from "@/theme";
 
 type CalendarEvent =
-  | { kind: "task"; id: string; title: string; status: string }
+  | { kind: "task"; id: string; title: string; status: string; fromDjen: boolean }
   | { kind: "appointment"; id: string; title: string; startsAt: string; timezone: string; location: string | null };
 
-const WEEKDAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+const WEEKDAYS = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 
 function dateKeyAtTimeZone(value: Date, timeZone: string) {
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -49,18 +49,20 @@ function dayCountLabel(taskCount: number, appointmentCount: number) {
   return `${tasks} e ${appointments}`;
 }
 
-export function AgendaMonth({ tasks, appointments, loading, issue, onCreateTaskForDay, onCreateAppointmentForDay }: {
+export function AgendaMonth({ tasks, appointments, loading, issue, initialLoading = false, initialDay, onCreateTaskForDay, onCreateAppointmentForDay }: {
   tasks: TaskItem[];
   appointments: AppointmentItem[];
   loading: boolean;
   issue: string | null;
+  initialLoading?: boolean;
+  initialDay?: string;
   onCreateTaskForDay: (isoDate: string) => void;
   onCreateAppointmentForDay: (isoDate: string) => void;
 }) {
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Sao_Paulo";
   const todayKey = dateKeyAtTimeZone(new Date(), timeZone);
-  const [selectedDay, setSelectedDay] = useState(todayKey);
-  const [month, setMonth] = useState(() => monthStartFromKey(todayKey));
+  const [selectedDay, setSelectedDay] = useState(initialDay ?? todayKey);
+  const [month, setMonth] = useState(() => monthStartFromKey(initialDay ?? todayKey));
   const [focusedDay, setFocusedDay] = useState<string | null>(null);
 
   const eventsByDay = useMemo(() => {
@@ -68,7 +70,7 @@ export function AgendaMonth({ tasks, appointments, loading, issue, onCreateTaskF
     const addEvent = (key: string, event: CalendarEvent) => result.set(key, [...(result.get(key) ?? []), event]);
     for (const task of tasks) {
       if (task.scheduledOn && task.status !== "cancelled") {
-        addEvent(task.scheduledOn, { kind: "task", id: task.id, title: task.title, status: task.status ?? "todo" });
+        addEvent(task.scheduledOn, { kind: "task", id: task.id, title: task.title, status: task.status ?? "todo", fromDjen: Boolean(task.deadlineSource) });
       }
     }
     for (const appointment of appointments) {
@@ -88,8 +90,8 @@ export function AgendaMonth({ tasks, appointments, loading, issue, onCreateTaskF
 
   const days = useMemo(() => {
     const first = new Date(month.getFullYear(), month.getMonth(), 1);
-    const mondayOffset = (first.getDay() + 6) % 7;
-    const gridStart = new Date(first.getFullYear(), first.getMonth(), 1 - mondayOffset);
+    const sundayOffset = first.getDay();
+    const gridStart = new Date(first.getFullYear(), first.getMonth(), 1 - sundayOffset);
     return Array.from({ length: 42 }, (_, index) => {
       const date = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + index);
       return { date, key: dateKeyAtDeviceTimeZone(date), inMonth: date.getMonth() === month.getMonth() };
@@ -97,59 +99,74 @@ export function AgendaMonth({ tasks, appointments, loading, issue, onCreateTaskF
   }, [month]);
 
   const selectedEvents = eventsByDay.get(selectedDay) ?? [];
+  const { width } = useWindowDimensions();
+  const desktop = width >= desktopWidth;
   const selectedDateLabel = fullDayLabel(selectedDay, timeZone);
   const previousMonth = () => setMonth((value) => new Date(value.getFullYear(), value.getMonth() - 1, 1));
   const nextMonth = () => setMonth((value) => new Date(value.getFullYear(), value.getMonth() + 1, 1));
   const goToToday = () => { setSelectedDay(todayKey); setMonth(monthStartFromKey(todayKey)); };
 
-  return <View style={styles.card}>
-    <View style={styles.tight}>
-      <Text accessibilityRole="header" style={styles.heading}>Calendário mensal</Text>
-      <Text style={styles.small}>Tarefas e compromissos para organizar a rotina. Não calcula nem confirma prazos judiciais.</Text>
-    </View>
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-      <Pressable accessibilityRole="button" accessibilityLabel="Mês anterior" onPress={previousMonth}
-        style={({ pressed }) => [calendarStyles.monthButton, pressed && styles.pressed]}>
-        <Text accessible={false} style={calendarStyles.monthArrow}>‹</Text>
-      </Pressable>
-      <Text testID="agenda-month-title" accessibilityRole="header" accessibilityLiveRegion="polite" style={[styles.strong, { textAlign: "center", flex: 1 }]}>{monthTitle(month)}</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel="Mês seguinte" onPress={nextMonth}
-        style={({ pressed }) => [calendarStyles.monthButton, pressed && styles.pressed]}>
-        <Text accessible={false} style={calendarStyles.monthArrow}>›</Text>
-      </Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel="Voltar para hoje" onPress={goToToday}
-        style={({ pressed }) => [calendarStyles.todayButton, pressed && styles.pressed]}>
-        <Text style={calendarStyles.todayLabel}>Hoje</Text>
-      </Pressable>
-    </View>
-    <View accessibilityRole="list" style={calendarStyles.grid}>
-      {WEEKDAYS.map((weekday) => <Text key={weekday} accessibilityRole="text" style={calendarStyles.weekday}>{weekday}</Text>)}
-      {days.map(({ date, key, inMonth }) => {
-        const dayEvents = eventsByDay.get(key) ?? [];
-        const taskCount = dayEvents.filter((event) => event.kind === "task").length;
-        const appointmentCount = dayEvents.length - taskCount;
-        const selected = key === selectedDay;
-        const accessibilityLabel = `${fullDayLabel(key, timeZone)}, ${dayCountLabel(taskCount, appointmentCount)}`;
-        return <Pressable key={key} testID={selected ? "agenda-selected-day" : undefined} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
-          accessibilityState={{ selected }} onPress={() => {
-            setSelectedDay(key);
-            if (!inMonth) setMonth(new Date(date.getFullYear(), date.getMonth(), 1));
-          }} onFocus={() => setFocusedDay(key)} onBlur={() => setFocusedDay((value) => value === key ? null : value)}
-          style={({ pressed }) => [calendarStyles.day, selected && calendarStyles.selectedDay,
-            focusedDay === key && calendarStyles.focusedDay, pressed && styles.pressed]}>
-          <Text style={[calendarStyles.dayNumber, selected && calendarStyles.selectedDayNumber, !inMonth && calendarStyles.outsideMonth]}>{date.getDate()}</Text>
-          <Text style={[calendarStyles.dayCount, selected && calendarStyles.selectedDayNumber]}>{dayEvents.length ? dayEvents.length : " "}</Text>
-        </Pressable>;
-      })}
-    </View>
-    <Text style={styles.small}>O número pequeno abaixo do dia mostra quantas tarefas e compromissos estão organizados.</Text>
-    <Text style={styles.eyebrow}>DIA SELECIONADO</Text>
-    <Text accessibilityLiveRegion="polite" style={styles.strong}>{selectedDateLabel}</Text>
-    {loading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando tarefas e compromissos…</Text>
-      : issue ? <Text accessibilityLiveRegion="assertive" style={styles.small}>A agenda não pôde ser atualizada. Confira a conexão antes de considerar este dia vazio.</Text>
-      : selectedEvents.length === 0 ? <Text style={styles.small}>Nada organizado para este dia. Tarefas sem data aparecem na aba Tarefas.</Text>
-      : selectedEvents.map((event) => <View key={`${event.kind}:${event.id}`} style={calendarStyles.event}>
-        <Text style={styles.eyebrow}>{event.kind === "task" ? "TAREFA" : "COMPROMISSO"}</Text>
+  return <View style={[desktop ? styles.columns : styles.stack, agendaMonth.layout]}>
+    <Card style={[agendaMonth.calendarCard, desktop && agendaMonth.calendarDesktop]}>
+      <View style={styles.tight}>
+        <Text accessibilityRole="header" style={styles.heading}>Calendário mensal</Text>
+        <Text style={styles.small}>Tarefas e compromissos para organizar a rotina. Não calcula nem confirma prazos judiciais.</Text>
+      </View>
+      <View style={agendaMonth.monthNavigation}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Mês anterior" onPress={previousMonth}
+          style={({ pressed }) => [calendarStyles.monthButton, pressed && styles.pressed]}>
+          <Text accessible={false} style={calendarStyles.monthArrow}>‹</Text>
+        </Pressable>
+        <Text testID="agenda-month-title" accessibilityRole="header" accessibilityLiveRegion="polite" style={[styles.strong, agendaMonth.monthTitle]}>{monthTitle(month)}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="Mês seguinte" onPress={nextMonth}
+          style={({ pressed }) => [calendarStyles.monthButton, pressed && styles.pressed]}>
+          <Text accessible={false} style={calendarStyles.monthArrow}>›</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" accessibilityLabel="Voltar para hoje" onPress={goToToday}
+          style={({ pressed }) => [calendarStyles.todayButton, pressed && styles.pressed]}>
+          <Text style={calendarStyles.todayLabel}>Hoje</Text>
+        </Pressable>
+      </View>
+      <View accessibilityRole="list" style={calendarStyles.grid}>
+        {WEEKDAYS.map((weekday) => <Text key={weekday} accessibilityRole="text" style={calendarStyles.weekday}>{weekday}</Text>)}
+        {days.map(({ date, key, inMonth }) => {
+          const dayEvents = eventsByDay.get(key) ?? [];
+          const taskCount = dayEvents.filter((event) => event.kind === "task").length;
+          const appointmentCount = dayEvents.length - taskCount;
+          const selected = key === selectedDay;
+          const accessibilityLabel = `${fullDayLabel(key, timeZone)}, ${dayCountLabel(taskCount, appointmentCount)}`;
+          return <Pressable key={key} testID={selected ? "agenda-selected-day" : undefined} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+            accessibilityState={{ selected }} onPress={() => {
+              setSelectedDay(key);
+              if (!inMonth) setMonth(new Date(date.getFullYear(), date.getMonth(), 1));
+            }} onFocus={() => setFocusedDay(key)} onBlur={() => setFocusedDay((value) => value === key ? null : value)}
+            style={({ pressed }) => [calendarStyles.day, selected && calendarStyles.selectedDay,
+              focusedDay === key && calendarStyles.focusedDay, pressed && styles.pressed]}>
+            <Text style={[calendarStyles.dayNumber, selected && calendarStyles.selectedDayNumber, !inMonth && calendarStyles.outsideMonth]}>{date.getDate()}</Text>
+            <Text style={[calendarStyles.dayCount, selected && calendarStyles.selectedDayNumber]}>{dayEvents.length ? dayEvents.length : " "}</Text>
+          </Pressable>;
+        })}
+      </View>
+      <Text style={styles.small}>O número pequeno abaixo do dia mostra quantas tarefas e compromissos estão organizados.</Text>
+    </Card>
+    <Card style={[agendaMonth.dayCard, desktop && agendaMonth.dayDesktop]}>
+      <View style={styles.tight}>
+        <Text accessibilityRole="header" style={styles.heading}>{selectedDay === todayKey ? "Hoje" : "Dia selecionado"}</Text>
+        <Text style={styles.small}>{selectedDateLabel}</Text>
+      </View>
+      <View style={[styles.actionRow, !desktop && styles.stack]}>
+        <ActionButton label="Criar tarefa" accessibilityLabel="Criar tarefa para este dia" accessibilityHint={`Para ${selectedDateLabel}.`}
+          compact secondary onPress={() => onCreateTaskForDay(selectedDay)} />
+        <ActionButton label="Criar compromisso" accessibilityLabel="Criar compromisso para este dia" accessibilityHint={`Para ${selectedDateLabel}.`}
+          compact secondary onPress={() => onCreateAppointmentForDay(selectedDay)} />
+      </View>
+      {initialLoading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando tarefas e compromissos…</Text>
+        : loading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando agenda…</Text> : null}
+      {issue ? <Text accessibilityLiveRegion="assertive" style={styles.small}>A agenda não pôde ser atualizada. Confira a conexão antes de considerar este dia vazio.</Text> : null}
+      {!initialLoading && !loading && !issue && selectedEvents.length === 0
+        ? <Text style={styles.small}>Nada organizado para este dia. Tarefas sem data aparecem na aba Tarefas.</Text> : null}
+      {selectedEvents.map((event) => <View key={`${event.kind}:${event.id}`} style={calendarStyles.event}>
+        <Text style={styles.eyebrow}>{event.kind === "task" ? event.fromDjen ? "PRAZO CONFERIDO · DJEN" : "TAREFA" : "COMPROMISSO"}</Text>
         <Text style={styles.strong}>{event.title}</Text>
         {event.kind === "task" ? <Text style={styles.small}>
           {event.status === "done" ? "Concluída · organização de trabalho" : event.status === "in_progress" ? "Em andamento · organização de trabalho" : "A fazer · organização de trabalho"}
@@ -158,12 +175,19 @@ export function AgendaMonth({ tasks, appointments, loading, issue, onCreateTaskF
           {event.location ? <Text style={styles.small}>{event.location}</Text> : null}
         </>}
       </View>)}
-    <View style={styles.tight}>
-      <ActionButton label="Criar tarefa para este dia" secondary onPress={() => onCreateTaskForDay(selectedDay)} />
-      <ActionButton label="Criar compromisso para este dia" secondary onPress={() => onCreateAppointmentForDay(selectedDay)} />
-    </View>
+    </Card>
   </View>;
 }
+
+const agendaMonth = {
+  layout: { alignItems: "stretch" as const, gap: space.md },
+  calendarCard: { minWidth: 0 as const },
+  calendarDesktop: { flex: 1.15 as const },
+  dayCard: { minWidth: 0 as const },
+  dayDesktop: { flex: 0.85 as const },
+  monthNavigation: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "space-between" as const, gap: 8 },
+  monthTitle: { textAlign: "center" as const, flex: 1 as const },
+};
 
 const calendarStyles = {
   grid: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 2 },

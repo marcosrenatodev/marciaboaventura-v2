@@ -12,4 +12,4 @@
 - Prefer one clear primary action, Portuguese labels understandable to a lawyer, explicit loading/empty/error/success states and responsive behavior.
 - Meet WCAG 2.2 AA; make primary touch controls comfortable for mobile, keep focus visible, support keyboard/screen readers and do not rely on color alone.
 - Keep marketing content within OAB advertising rules. Never publish client identity, case facts, outcomes or promises.
-- Follow local project scripts from root `AGENTS.md`; tests in this folder use `src/test` and synthetic fixtures only.
+- Follow local project scripts from root `Agents.md`. Tests in this folder use `src/test` and synthetic fixtures only.

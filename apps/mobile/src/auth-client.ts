@@ -20,7 +20,10 @@ export const authClient = createAuthClient({
   // This fallback is never contacted: auth requests are disabled when the
   // public API URL is missing, and the UI explains that state to the user.
   baseURL: apiBaseUrl ?? "http://127.0.0.1:8787",
-  fetchOptions: { credentials: Platform.OS === "web" ? "include" : "omit" },
+  fetchOptions: {
+    credentials: Platform.OS === "web" ? "include" : "omit",
+    timeout: 10_000,
+  },
   plugins: authPlugins,
 });
 

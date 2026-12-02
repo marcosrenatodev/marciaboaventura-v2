@@ -107,6 +107,7 @@ const CourtCaseNumberInputSchema = z.string().trim().max(80).nullable().optional
 
 export const CourtCaseCreateSchema = z.object({
   matterId: OpaqueIdSchema.nullable().optional(),
+  clientId: OpaqueIdSchema.nullable().optional(),
   courtName: ShortTextSchema,
   jurisdiction: z.string().trim().max(120).nullable().optional(),
   caseNumber: CourtCaseNumberInputSchema,
@@ -117,6 +118,7 @@ export const CourtCaseSchema = z.object({
   id: OpaqueIdSchema,
   tenantId: OpaqueIdSchema,
   matterId: OpaqueIdSchema.nullable(),
+  clientId: OpaqueIdSchema.nullable(),
   courtName: ShortTextSchema,
   jurisdiction: z.string().max(120).nullable(),
   caseNumber: z.string().max(80).nullable(),
@@ -140,6 +142,7 @@ export const CourtCaseListResponseSchema = z.object({
 export const CourtCaseUpdateSchema = z.object({
   expectedUpdatedAt: TimestampSchema,
   matterId: OpaqueIdSchema.nullable().optional(),
+  clientId: OpaqueIdSchema.nullable().optional(),
   courtName: ShortTextSchema.optional(),
   jurisdiction: z.string().trim().max(120).nullable().optional(),
   caseNumber: CourtCaseNumberInputSchema,
@@ -260,6 +263,48 @@ export const CourtPublicationReviewStateSchema = z.object({
   updatedAt: TimestampSchema.nullable(),
 }).strict();
 
+export const CourtPublicationDeadlineSaveSchema = z.object({
+  title: ShortTextSchema,
+  baseOn: DateOnlySchema,
+  dueOn: DateOnlySchema,
+  confirmed: z.literal(true),
+  expectedUpdatedAt: TimestampSchema.nullable(),
+}).strict().refine((item) => item.dueOn >= item.baseOn, {
+  path: ["dueOn"], message: "dueOn_before_baseOn",
+});
+
+export const CourtPublicationDeadlineSchema = z.object({
+  id: OpaqueIdSchema,
+  title: ShortTextSchema,
+  baseOn: DateOnlySchema,
+  dueOn: DateOnlySchema,
+  confirmedAt: TimestampSchema,
+  updatedAt: TimestampSchema,
+  status: z.enum(["todo", "in_progress", "done", "cancelled"]),
+}).strict();
+
+export const DjenDeadlineSourceSchema = z.object({
+  caseId: OpaqueIdSchema,
+  publicationHash: z.string().regex(/^[A-Za-z0-9_-]{12,128}$/),
+  baseOn: DateOnlySchema,
+  confirmedAt: TimestampSchema,
+  confirmedByUserId: OpaqueIdSchema,
+}).strict();
+
+export const DjenPublicationDetailsSchema = z.object({
+  movement: z.object({
+    title: z.string().min(1).max(240),
+    sequence: z.string().regex(/^\d{1,12}$/),
+    occurredOn: DateOnlySchema,
+  }).strict().optional(),
+  excerpt: z.string().min(1).max(4000).optional(),
+  excerptTruncated: z.boolean().optional(),
+  courtUnit: z.string().min(1).max(250).optional(),
+  caseClass: z.string().min(1).max(250).optional(),
+  documentType: z.string().min(1).max(120).optional(),
+  communicationNumber: z.string().regex(/^\d{1,24}$/).optional(),
+}).strict();
+
 export const CourtPublicationSchema = z.object({
   id: OpaqueIdSchema,
   tenantId: OpaqueIdSchema,
@@ -270,10 +315,14 @@ export const CourtPublicationSchema = z.object({
   tribunalCode: z.string().trim().max(24).nullable(),
   communicationType: z.string().trim().max(120).nullable(),
   availableOn: DateOnlySchema.nullable(),
+  details: DjenPublicationDetailsSchema.optional(),
   certificateUrl: z.string().url(),
   firstSeenAt: TimestampSchema,
   lastSeenAt: TimestampSchema,
   review: CourtPublicationReviewStateSchema,
+  deadlineMention: z.object({ startOn: DateOnlySchema, earlyReadingQualification: z.boolean() }).strict().nullable().optional(),
+  agendaDeadline: CourtPublicationDeadlineSchema.nullable().optional(),
+  deadlineSourceInactive: z.boolean().optional(),
 }).strict();
 
 export const CourtPublicationReviewChangeSchema = z.object({
@@ -291,6 +340,99 @@ export const CourtPublicationSyncSchema = z.object({
   warningCode: z.enum(["coverage_unverified", "empty_unconfirmed", "rate_limited", "source_unavailable", "invalid_response", "process_number_required"]).nullable(),
 }).strict();
 
+export const CourtPollingZones = [
+  "America/Sao_Paulo", "America/Noronha", "America/Manaus", "America/Rio_Branco",
+] as const;
+const CourtPollingDaySchema = z.number().int().min(1).max(7);
+export const CourtPollingScheduleSchema = z.object({
+  weekdays: z.array(CourtPollingDaySchema).min(1).max(7).refine((days) => new Set(days).size === days.length),
+  time: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
+  timeZone: z.enum(CourtPollingZones),
+}).strict();
+
+export const CourtPollingOutcomeSchema = z.enum([
+  "items_returned", "empty_unconfirmed", "rate_limited", "source_error", "skipped",
+]);
+
+export const CourtPollingSettingsSchema = z.object({
+  enabled: z.boolean(),
+  providerAvailable: z.boolean(),
+  schedulerAvailable: z.boolean(),
+  schedule: CourtPollingScheduleSchema.nullable(),
+  windowOpen: z.boolean(),
+  nextWindowOn: DateOnlySchema.nullable(),
+  lastRunAt: TimestampSchema.nullable(),
+  lastOutcome: CourtPollingOutcomeSchema.nullable(),
+  updatedAt: TimestampSchema.nullable(),
+}).strict();
+
+export const ScheduledCourtJobKeySchema = z.enum(["datajud_movements", "djen_publications"]);
+export const CourtPollingSettingsUpdateSchema = z.object({
+  enabled: z.boolean(),
+  schedule: CourtPollingScheduleSchema.optional(),
+  job: ScheduledCourtJobKeySchema.optional(),
+}).strict();
+
+export const CourtJobKeySchema = z.enum(["datajud_movements", "djen_publications", "djen_oab"]);
+export const CourtJobEventOutcomeSchema = z.enum(["ok", "empty", "rate_limited", "source_unavailable", "invalid_response", "timeout", "network_error"]);
+const CourtJobCountSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable();
+export const CourtJobEventSchema = z.object({
+  id: z.string().uuid(),
+  job: CourtJobKeySchema,
+  trigger: z.enum(["manual", "automatic"]),
+  environment: z.enum(["production", "homologation", "fixture"]),
+  startedAt: TimestampSchema,
+  durationMs: z.number().int().nonnegative(),
+  method: z.enum(["GET", "POST"]),
+  endpoint: z.string().url().max(250).nullable(),
+  httpStatus: z.number().int().min(100).max(599).nullable(),
+  outcome: CourtJobEventOutcomeSchema,
+  response: z.object({
+    received: CourtJobCountSchema,
+    accepted: CourtJobCountSchema,
+    omitted: CourtJobCountSchema,
+    reportedTotal: CourtJobCountSchema,
+    retryAfterSeconds: CourtJobCountSchema,
+    sample: z.array(z.object({
+      tribunal: z.string().regex(/^[A-Z0-9]{2,12}$/).nullable(),
+      date: z.union([DateOnlySchema, TimestampSchema]).nullable(),
+      movementCode: z.string().regex(/^\d{1,12}$/).nullable(),
+    }).strict()).max(5).default([]),
+  }).strict(),
+}).strict();
+
+export const CourtJobsOverviewSchema = z.object({
+  jobs: z.array(z.object({ id: CourtJobKeySchema, available: z.boolean(), polling: CourtPollingSettingsSchema.nullable() }).strict()).max(3),
+  events: z.array(CourtJobEventSchema).max(50),
+}).strict();
+
+export const CourtMovementSchema = z.object({
+  source: z.literal("DataJud/CNJ"),
+  sourceHash: z.string().trim().min(20).max(64).regex(/^[A-Za-z0-9_-]+$/),
+  code: z.string().trim().max(64).nullable(),
+  name: z.string().trim().min(1).max(500),
+  sourceDate: z.union([DateOnlySchema, TimestampSchema]),
+  grade: z.string().trim().max(40).nullable(),
+  firstSeenAt: TimestampSchema,
+  lastSeenAt: TimestampSchema,
+}).strict();
+
+export const CourtMovementSyncSchema = z.object({
+  status: z.enum(["not_checked", "items_returned", "empty_unconfirmed", "rate_limited", "source_error", "provider_disabled", "unsupported_tribunal", "process_number_required"]),
+  checkedAt: TimestampSchema.nullable(),
+  sourceUpdatedAt: z.union([DateOnlySchema, TimestampSchema]).nullable(),
+  returnedCount: z.number().int().min(0).max(100),
+  warningCode: z.enum(["coverage_unverified", "empty_unconfirmed", "rate_limited", "source_unavailable", "invalid_response", "process_number_required", "unsupported_tribunal"]).nullable(),
+}).strict();
+
+export const CourtMovementsResponseSchema = z.object({
+  providerEnabled: z.boolean(),
+  tribunalCode: z.string().trim().max(12).nullable(),
+  sourceUrl: z.string().url(),
+  sync: CourtMovementSyncSchema,
+  items: z.array(CourtMovementSchema).max(200),
+}).strict();
+
 export const CourtPublicationsResponseSchema = z.object({
   providerEnabled: z.boolean(),
   sourceUrl: z.string().url(),
@@ -303,9 +445,16 @@ export const CourtPublicationsResponseSchema = z.object({
 export const DjenDiscoveryPageLimit = 10;
 const oabStates = ["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO"] as const;
 
-export const DjenDiscoveryRequestSchema = z.object({
+export const ProfessionalOabSchema = z.object({
   oabNumber: z.string().regex(/^[0-9]{1,12}$/).refine((value) => /[1-9]/.test(value)),
   oabState: z.enum(oabStates),
+}).strict();
+
+export const ProfessionalOabPreferenceSchema = z.object({
+  professionalOab: ProfessionalOabSchema.nullable(),
+}).strict();
+
+export const DjenDiscoveryRequestSchema = ProfessionalOabSchema.extend({
   startDate: DateOnlySchema,
   endDate: DateOnlySchema,
   page: z.number().int().min(1).max(DjenDiscoveryPageLimit),
@@ -323,11 +472,62 @@ export const DjenDiscoveryResponseSchema = z.object({
   omittedCount: z.number().int().min(0).max(5),
   hasMore: z.boolean(),
   items: z.array(z.object({
+    discoveryId: OpaqueIdSchema,
+    discoveryStatus: z.enum(["pending", "linked", "dismissed"]),
+    discoveryUpdatedAt: TimestampSchema,
+    existingCaseId: OpaqueIdSchema.nullable(),
     caseNumber: z.string().regex(/^[0-9]{20}$/).refine(isValidCnjCaseNumber),
     tribunalCode: z.string().regex(/^[A-Z0-9]{2,12}$/),
     availableOn: DateOnlySchema,
     alreadyRegistered: z.boolean(),
   }).strict()).max(5),
+}).strict();
+
+export const CourtCaseDiscoverySchema = z.object({
+  id: OpaqueIdSchema,
+  tenantId: OpaqueIdSchema,
+  caseNumber: z.string().regex(/^[0-9]{20}$/).refine(isValidCnjCaseNumber),
+  tribunalCode: z.string().regex(/^[A-Z0-9]{2,12}$/),
+  availableOn: DateOnlySchema,
+  status: z.enum(["pending", "linked", "dismissed"]),
+  linkedCaseId: OpaqueIdSchema.nullable(),
+  registeredCaseId: OpaqueIdSchema.nullable(),
+  firstSeenAt: TimestampSchema,
+  lastSeenAt: TimestampSchema,
+  updatedAt: TimestampSchema,
+}).strict();
+
+export const CourtCaseDiscoveryListResponseSchema = z.object({
+  items: z.array(CourtCaseDiscoverySchema).max(100),
+}).strict();
+
+export const CourtCaseDiscoveryResolveSchema = z.object({
+  expectedUpdatedAt: TimestampSchema,
+  clientId: OpaqueIdSchema.nullable().optional(),
+  newClientName: ShortTextSchema.optional(),
+  matterId: OpaqueIdSchema.nullable().optional(),
+  newMatterTitle: ShortTextSchema.optional(),
+}).strict().refine((value) => !(value.clientId && value.newClientName), {
+  path: ["newClientName"], message: "choose_existing_or_new_client",
+}).refine((value) => !(value.matterId && value.newMatterTitle), {
+  path: ["newMatterTitle"], message: "choose_existing_or_new_matter",
+}).refine((value) => !value.newMatterTitle || value.clientId || value.newClientName, {
+  path: ["newMatterTitle"], message: "matter_requires_client",
+});
+
+export const CourtCaseDiscoveryDismissSchema = z.object({
+  expectedUpdatedAt: TimestampSchema,
+}).strict();
+
+export const CourtCaseDiscoveryDismissResponseSchema = z.object({
+  item: CourtCaseDiscoverySchema,
+}).strict();
+
+export const CourtCaseDiscoveryResolveResponseSchema = z.object({
+  discovery: CourtCaseDiscoverySchema,
+  courtCase: CourtCaseSchema,
+  client: ClientSchema.nullable(),
+  matter: MatterSchema.nullable(),
 }).strict();
 
 export const TaskCreateSchema = z.object({
@@ -568,6 +768,7 @@ export const StatusChangeSchema = ExpectedUpdatedAtSchema.extend({ status: z.str
 export const SessionResponseSchema = z.object({
   user: z.object({ id: OpaqueIdSchema, name: ShortTextSchema, email: z.string().email() }).strict(),
   tenant: z.object({ id: OpaqueIdSchema, role: z.enum(["owner", "member"]) }).strict(),
+  professionalOab: ProfessionalOabSchema.nullable().optional(),
 }).strict();
 
 export const GuidedTourStatusSchema = z.enum(["not_started", "in_progress", "skipped", "completed"]);
@@ -619,8 +820,9 @@ export const TaskSchema = z
     matterId: OpaqueIdSchema.nullable(),
     title: ShortTextSchema,
     status: z.enum(["todo", "in_progress", "done", "cancelled"]),
-    // Agendamento de trabalho informado pela pessoa; não é prazo jurídico.
+    // Data de trabalho informada pela pessoa, incluindo registros manuais vinculados ao DJEN.
     scheduledOn: DateOnlySchema.nullable(),
+    deadlineSource: DjenDeadlineSourceSchema.optional(),
     updatedAt: TimestampSchema,
   })
   .strict();

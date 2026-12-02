@@ -47,6 +47,9 @@ const environment = {
   DJEN_SCHEMA_VERIFIED: djenFixtures ? "true" : "false",
   DJEN_ENVIRONMENT: "homologation",
   DJEN_TEST_FIXTURES: djenFixtures ? "true" : "false",
+  // Never inherit DATAJUD credentials from apps/api/.dev.vars in E2E.
+  DATAJUD_ENABLED: "false",
+  DATAJUD_TEST_FIXTURES: "false",
   WEB_ORIGIN: webOrigin,
 };
 
@@ -264,8 +267,10 @@ const server = spawn("pnpm", [
   "--var", `MARCIA_E2E_OAUTH_FIXTURES:${oauthFixtures ? "1" : "0"}`,
   "--var", `DJEN_ENABLED:${djenFixtures ? "true" : "false"}`,
   "--var", `DJEN_SCHEMA_VERIFIED:${djenFixtures ? "true" : "false"}`,
-  "--var", "DJEN_ENVIRONMENT:homologation",
+  "--var", `DJEN_ENVIRONMENT:${djenFixtures ? "production" : "homologation"}`,
   "--var", `DJEN_TEST_FIXTURES:${djenFixtures ? "true" : "false"}`,
+  "--var", "DATAJUD_ENABLED:false",
+  "--var", "DATAJUD_TEST_FIXTURES:false",
   "--var", `MARCIA_E2E_AUTH_FIXTURES:${authFixtures ? "1" : "0"}`,
   ...(authFixtures ? ["--var", `MARCIA_E2E_AUTH_CONTROL_SECRET:${authControlSecret}`] : []),
 ], { cwd: projectDir, env: environment, stdio: "inherit" });

@@ -75,6 +75,8 @@ Usar pesquisas de tarefa com Márcia para ajustar posição; normas dão um piso
 
 ### Identidade visual do app jurídico
 
+O [plano Clearpath/Lovable](12_REESTRUTURACAO_VISUAL_LOVABLE.md) define a composição e o comportamento das telas. A identidade da marca vem do site institucional da Márcia, incluindo o lockup, a paleta vinho/dourado/creme e o tom editorial.
+
 **Critério de primeira impressão acrescentado em 19/11/2026:** em cada área, a marca institucional precisa ser perceptível no primeiro viewport: lockup MB visível e um acento dourado intencional no conteúdo/ação principal — uma linha fina, um logo existente em arquivo ou um botão escondido após rolar não bastam. Manter a leitura leve e a hierarquia de trabalho; em Hoje, procurar uma ação dourada que não desloque a busca ou o próximo passo. Capturar desktop/celular e comparar com a página pública. P1 permanece aberta até reconciliar o URL/hash que Márcia usa e obter aceite humano.
 
 **Ajuste entregue em Hoje (19/11/2026):** **Nova tarefa** virou ação primária dourada do cabeçalho e abre a Agenda com o título focado; removi o botão duplicado abaixo. A E2E mede no primeiro viewport o CTA e o campo de busca, valida a cor computada e executa o fluxo em desktop e celular. Isso resolve a lacuna de dourado observada na prévia local; a P1 continua aberta para confirmar que a versão entregue a Márcia é essa e obter a revisão visual dela.

@@ -1,0 +1,55 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "marcia-escritorio-prod",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-16",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "app.marciaboaventura.adv.br", "custom_domain": true }
+  ],
+  "triggers": { "crons": [] },
+  "assets": {
+    "directory": "../../.local/cloudflare-office-production-web",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/health"],
+    "not_found_handling": "single-page-application"
+  },
+  "send_metrics": false,
+  "logpush": false,
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true,
+      "persist": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "marcia-escritorio-app",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "AUTH_BASE_URL": "https://app.marciaboaventura.adv.br",
+    "WEB_ORIGIN": "https://app.marciaboaventura.adv.br",
+    "AUTH_EMAIL_FROM": "nao-responda@example.com",
+    "PASSWORD_RESET_ENABLED": "false",
+    "SERVICE_MODE": "normal",
+    "INTEGRATION_CREDENTIALS_ENABLED": "false",
+    "INTEGRATION_OAUTH_ENABLED": "false",
+    "DJEN_ENABLED": "false",
+    "DJEN_SCHEMA_VERIFIED": "false",
+    "DJEN_ENVIRONMENT": "production",
+    "DJEN_OAB_ENABLED": "false",
+    "DATAJUD_ENABLED": "false",
+    "COURT_SCHEDULER_ENABLED": "false",
+    "DOCUMENT_BACKUP_ENABLED": "false"
+  }
+}

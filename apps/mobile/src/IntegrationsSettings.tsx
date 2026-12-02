@@ -11,7 +11,7 @@ import { colors, styles } from "@/theme";
 
 type IntegrationUpdate = z.infer<typeof IntegrationSettingsUpdateSchema>;
 
-export function IntegrationsSettings({ onBack }: { onBack: () => void }) {
+export function IntegrationsSettings({ onBack, onCourtJobs }: { onBack: () => void; onCourtJobs: () => void }) {
   const { demoMode } = useAuth();
   const api = useWorkData();
   const [settings, setSettings] = useState<Awaited<ReturnType<typeof api.loadIntegrationSettings>> | null>(null);
@@ -137,10 +137,13 @@ export function IntegrationsSettings({ onBack }: { onBack: () => void }) {
     <Card><Text accessibilityLiveRegion="polite" style={styles.text}>Carregando…</Text></Card>
   </Screen>;
 
-  return <Screen title="Integrações" subtitle="Configure as credenciais do aplicativo. Cada conta só poderá ser conectada depois, com consentimento OAuth." tourScreenId="cases">
-    <ActionButton label="Voltar para assuntos e processos" secondary onPress={onBack} />
-    <ActionButton label="Atualizar status das conexões" secondary onPress={() => { setLoading(true); void load(); }} disabled={saving} />
+  return <Screen eyebrow="Operação" title="Integrações" subtitle="Configure as credenciais e autorize as conexões do escritório." tourScreenId="cases"
+    headerAction={<View style={styles.actionRow}>
+      <ActionButton label="Voltar para assuntos e processos" compact secondary onPress={onBack} />
+      <ActionButton label="Atualizar status das conexões" icon="refresh-outline" compact secondary onPress={() => { setLoading(true); void load(); }} disabled={saving} />
+    </View>}>
     {issue ? <Card><Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text><ActionButton label="Tentar carregar novamente" secondary onPress={() => { setLoading(true); setIssue(""); void load(); }} /></Card> : null}
+    <ActionButton label="Central de automações" secondary onPress={onCourtJobs} />
     {settings && !settings.encryptionAvailable ? <Card style={styles.priority}>
       <Heading>Cofre ainda não configurado</Heading>
       <Text style={styles.text}>A administração precisa cadastrar uma chave AES de 32 bytes no segredo <Text style={styles.strong}>INTEGRATION_CREDENTIALS_KEY</Text> do Worker. Sem essa chave, o app não aceita nem grava credenciais.</Text>
