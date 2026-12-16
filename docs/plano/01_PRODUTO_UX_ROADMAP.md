@@ -1,5 +1,7 @@
 # 01 — Produto, experiência e roadmap
 
+> **Complemento de 13/12/2026.** O [plano 15](./15_ROTINA_JURIDICA_E_GESTAO_FINANCEIRA.md) orienta a próxima versão interna. A primeira entrega liga agenda, atendimento, acervo, documentos e dinheiro no mesmo contexto. A segunda introduz pagamentos parciais e controle de caixa. A conciliação por extrato permanece opcional e posterior ao MVP. Perguntas de entrevista, roteiro sem ajuda e metas propostas estão no plano 15.
+
 ## 1. Ambição traduzida em produto
 
 Ser a ferramenta que Márcia abre sem treinamento para responder “o que faço agora?” e concluir o trabalho com segurança. O diferencial a perseguir não é um painel cheio de números: é reduzir a fricção entre processo, intimação, tarefa, documento, cliente, honorários e próximo passo, mantendo a origem de cada informação visível.
@@ -52,6 +54,20 @@ No celular, usar navegação inferior com as áreas mais frequentes (“Hoje”,
 5. **Pesquisar precedente:** descrever questão → receber perguntas de refinamento → filtrar tribunal/data/órgão/classe/força do precedente → comparar argumentos favoráveis e contrários → abrir a fonte primária/inteiro teor → salvar pesquisa com consulta e data.
 6. **Conectar documentos:** configurar aplicativo OAuth do escritório → conectar conta com consentimento → escolher pasta/arquivo → mostrar sincronização, erros e revogação.
 7. **Assinar documento:** revisar o PDF e signatários → escolher explicitamente assinatura simples própria ou o nível exigido pelo destinatário → confirmar intenção → guardar o original e o comprovante ligado ao hash. A tela identifica o nível e não sugere que assinatura simples substitui certificado ou requisito do tribunal.
+
+### Compromissos e busca de vínculos
+
+**13/12/2026 · local.** Uma reunião com cliente pode ser marcada mesmo sem processo ou assunto. A tarefa é uma ação que se pode concluir. O compromisso reserva um horário com início e fim. Ambos admitem um único vínculo principal opcional, com nomes associados para conferência. Um vínculo com processo ou assunto acompanha o cliente relacionado, sem duplicar a associação. Um compromisso antigo que já tem processo e assunto mantém ambos se a edição não trocar o vínculo.
+
+A busca de vínculo na Agenda começa vazia, mostra no máximo quatro sugestões iniciais após digitação e permite refinar ou ver mais. Digitar um nome não cadastra cliente nem confirma o vínculo. Documento aceita apenas processo. Lançamento financeiro preserva a regra de cliente pagador nos planos de honorários. A pessoa pode trabalhar sem abrir configurações técnicas. Detalhes no [plano 12](12_REESTRUTURACAO_VISUAL_LOVABLE.md#vínculos-e-busca-em-13-de-dezembro-de-2026).
+
+### Associação de tarefas a contextos
+
+**Implementado localmente (12/12/2026).** A tarefa recebe um vínculo principal opcional escolhido em uma busca única por processo, assunto ou cliente. Quando se escolhe um processo, a tela mostra assunto e cliente relacionados como contexto, sem pedir que a advogada selecione cada vínculo outra vez; quando se escolhe um assunto, mostra o cliente relacionado. Uma tarefa sem vínculo continua sendo tarefa geral do escritório. Atalhos iniciados na ficha do processo, assunto ou cliente podem pré-selecionar esse contexto. A edição permite trocar ou remover o vínculo.
+
+O protótipo é apenas uma prévia interativa isolada, com dados fictícios: [abrir no navegador](http://localhost:4195/), [tarefa iniciada na ficha](../../.local/prototypes/vinculo-tarefa/desktop-da-ficha.png), [processo sem cliente](../../.local/prototypes/vinculo-tarefa/desktop-processo-sem-cliente.png), [publicação de origem](../../.local/prototypes/vinculo-tarefa/desktop-publicacao.png), [busca para trocar o vínculo](../../.local/prototypes/vinculo-tarefa/desktop-alterar-vinculo.png), [processo sem cliente no celular](../../.local/prototypes/vinculo-tarefa/celular-processo-sem-cliente.png), [publicação no celular — parte superior](../../.local/prototypes/vinculo-tarefa/celular-publicacao-topo.png) e [publicação no celular — contexto e ações](../../.local/prototypes/vinculo-tarefa/celular-publicacao-contexto.png). As imagens acima são do protótipo aprovado. Comparar a implementação com Clearpath 21–23 no desktop e no celular quando a revisão visual for retomada.
+
+O seletor usa registros carregados e apresenta seis opções por vez, com paginação manual de processos na visão atual. A API resolve os rótulos em uma leitura conjunta por escritório e grava tarefa, auditoria e leitura do registro no mesmo lote D1. O app atualiza somente a tarefa retornada. A origem DJEN é independente do vínculo editável e preserva a referência ao processo e à comunicação originais. O início citado permanece informativo. O horário opcional é local, exige uma data e não dispara notificações. Um rascunho anterior prevalece se outro atalho for acionado. Validar retomada, troca e remoção, processo sem cliente, origem cancelada, isolamento, arquivados e conflito de versão na próxima rodada de testes.
 
 **Pesquisa jurídica guiada — orientação por tribunal (18/11/2026):** a tela Pesquisa mostra ajuda contextual para TJPR, TJSC, TJRS, TRF4, STJ e STF. A orientação muda ao selecionar o tribunal, explica somente operadores/filtros confirmados nas fontes oficiais e liga ao guia quando disponível. Ela não envia a consulta, não traz decisões para dentro do app e não confunde os filtros entre sistemas. E2E renderizado foi ampliado para alternar TJPR, TJSC e TRF4; sua execução continua na rodada final.
 

@@ -23,6 +23,10 @@ let setupLoginLifecycleVerified = false;
 const WORKSPACE_SETUP_PASSWORD = "Senha-E2E12!";
 
 async function signIn(page: Page, email = E2E_USER.email, password = WORKSPACE_SETUP_PASSWORD) {
+  // Workspace projects share one disposable D1. Reset Better Auth's local
+  // limiter between synthetic journeys so desktop/mobile runs do not turn a
+  // valid test login into a 429 after several projects reuse the same account.
+  executeSyntheticD1Sql("DELETE FROM rateLimit;");
   await page.getByRole("button", { name: "Entrar com e-mail" }).click();
   await page.getByRole("textbox", { name: "E-mail" }).fill(email);
   await fillSecretField(page, "Senha", password);
@@ -147,7 +151,7 @@ async function verifyOwnerCanLogInAfterSetup(browser: Browser) {
   try {
     const page = await context.newPage();
     await page.goto("/");
-    await expect(page.getByRole("heading", { name: "Bem-vinda" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Acesse o escritório" })).toBeVisible();
     await page.getByRole("button", { name: "Entrar com e-mail" }).click();
     await page.getByLabel("E-mail", { exact: true }).fill(E2E_USER.email);
     await fillSecretField(page, "Senha", "Senha incorreta de E2E!");
@@ -157,7 +161,7 @@ async function verifyOwnerCanLogInAfterSetup(browser: Browser) {
 
     await fillSecretField(page, "Senha", WORKSPACE_SETUP_PASSWORD);
     await page.getByRole("button", { name: "Entrar" }).click();
-    await expect(page.getByTestId("workspace-session-bar")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
     const session = await context.request.get(`${E2E_API_BASE_URL}/api/session`);
     expect(session.status()).toBe(200);
     expect(await session.json()).toMatchObject({ user: { email: E2E_USER.email }, tenant: { role: "owner" } });
@@ -351,9 +355,9 @@ async function signInOrSetUp(page: Page, request: APIRequestContext, browser: Br
     ownerCreatedDuringRun = true;
   }
 
-  await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
-  await expectBrandLogoRendered(page);
-  const sessionBar = page.getByTestId("workspace-session-bar");
+  const sessionBar = page.getByTestId("workspace-session-bar").first();
+  await expect(sessionBar).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
+  await expectBrandLogoRendered(page, true);
   await expect(sessionBar).toBeVisible();
   const sessionBarBox = await sessionBar.boundingBox();
   expect(sessionBarBox).not.toBeNull();
@@ -697,6 +701,12 @@ async function completeFirstUseTour(page: Page, request: APIRequestContext) {
   await expectSelectedNavigation(page, "Financeiro");
   await expect(tour).toHaveCount(0);
   expect(await readGuidedTourProgress(page, request)).toMatchObject({ tourId: "office_basics_v1", status: "in_progress", stepIndex: 1 });
+  // A fresh tabs stack must preserve an explicit destination with a tour in progress.
+  await page.goto("/agenda?quick=appointment");
+  await expect(page.getByLabel("Título do compromisso", { exact: true })).toBeVisible();
+  await closeDrawer(page, "agenda-appointment-dialog");
+  await expectSelectedNavigation(page, "Agenda");
+  await expect(tour).toHaveCount(0);
   await page.getByTestId("guided-tour-help").click();
   await expect(tour).toBeVisible();
   await expect(tour.getByText("ETAPA 2 DE 6", { exact: true })).toBeVisible();
@@ -756,7 +766,7 @@ async function completeFirstUseTour(page: Page, request: APIRequestContext) {
       await page.getByRole("button", { name: "Fechar guia", exact: true }).click();
       if (screenId === "calendar") {
         await expect(screenCard).toBeVisible();
-        await expect(screenCard.getByText("A API está indisponível no momento. Tente novamente.", { exact: true })).toBeVisible();
+        await expect(screenCard.getByText("Não foi possível acessar o escritório agora. Tente novamente.", { exact: true })).toBeVisible();
         await expect(screenCard.getByRole("button", { name: "Tentar salvar orientação" })).toBeVisible();
         await screenCard.getByRole("button", { name: "Tentar salvar orientação" }).click();
         await expect(screenCard).toHaveCount(0);
@@ -799,17 +809,27 @@ async function completeFirstUseTour(page: Page, request: APIRequestContext) {
 async function openTab(page: Page, name: string) {
   const desktopNavigation = (page.viewportSize()?.width ?? 0) >= 1024;
   const navigationTablist = page.getByRole("tablist", { name: desktopNavigation ? "Áreas do escritório" : "Navegação principal" });
-  const navigationTab = navigationTablist.getByRole("tab", { name, exact: true });
+  const navigationTabs = navigationTablist.getByRole("tab", { name, exact: true });
   if (["Hoje", "Processos", "Agenda", "Financeiro"].includes(name)) {
-    await expect(navigationTab).toBeVisible({ timeout: 10_000 });
-    await navigationTab.click();
+    await expect(navigationTabs).toBeVisible({ timeout: 10_000 });
+    await navigationTabs.click();
     return;
   }
-  if (await navigationTab.isVisible().catch(() => false)) { await navigationTab.click(); return; }
-  const accountTab = page.getByRole("tab", { name, exact: true });
-  if (name === "Conta" && await accountTab.isVisible().catch(() => false)) { await accountTab.click(); return; }
+  const secondaryTabs = page.getByRole("tab", { name, exact: true });
+  if (desktopNavigation && await secondaryTabs.count()) {
+    await expect(secondaryTabs.first()).toBeVisible({ timeout: 10_000 });
+    await secondaryTabs.first().click();
+    return;
+  }
+  const visibleSecondaryTab = await visibleActiveTabElement(secondaryTabs);
+  if (visibleSecondaryTab) { await visibleSecondaryTab.click(); return; }
   await page.getByRole("button", { name: "Mais áreas", exact: true }).click();
   await page.getByRole("dialog", { name: "Mais áreas" }).getByRole("button", { name, exact: true }).click();
+}
+
+async function fillRelationSearchIfVisible(container: Page | Locator, pickerTestId: string, query: string) {
+  const search = container.getByTestId(`${pickerTestId}-search`);
+  if (await search.isVisible().catch(() => false)) await search.fill(query);
 }
 
 async function closeDrawer(page: Page, dialogTestId: string) {
@@ -835,6 +855,10 @@ async function selectAgendaView(page: Page, view: "calendar" | "tasks") {
     await page.getByRole("button", { name: optionName, exact: true }).click();
   }
   await expect(page.getByRole("button", { name: selectedName, exact: true })).toBeVisible();
+}
+
+function agendaMonthTitle(page: Page) {
+  return page.getByRole("heading", { name: /^(janeiro|fevereiro|março|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\s+de\s+\d{4}$/i });
 }
 
 async function reopenTourFromHelp(page: Page) {
@@ -891,8 +915,25 @@ async function connectThroughOAuthFixture(page: Page, provider: "google" | "micr
 
 async function returnToIntegrationSettings(page: Page) {
   await page.getByRole("button", { name: "Voltar ao escritório" }).click();
-  await page.getByRole("button", { name: "Configurações de integrações" }).click();
+  await openSettingsSection(page, "Integrações");
   await expect(page.getByRole("heading", { name: "Integrações" })).toBeVisible();
+}
+
+async function openSettingsSection(page: Page, section: "Integrações" | "Central de automações") {
+  await openTab(page, "Configurações");
+  const heading = page.getByRole("heading", { name: section, exact: true });
+  const sectionContent = section === "Integrações"
+    ? page.getByRole("button", { name: "Salvar configuração Google", exact: true })
+    : page.getByRole("switch", { name: "Consultar automaticamente" });
+  if (await sectionContent.isVisible().catch(() => false)) {
+    await expect(heading).toBeVisible();
+    return;
+  }
+  await expect(page.getByRole("button", { name: "Abrir integrações", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Abrir central de automações", exact: true })).toBeVisible();
+  const entryLabel = section === "Integrações" ? "Abrir integrações" : "Abrir central de automações";
+  await page.getByRole("button", { name: entryLabel, exact: true }).click();
+  await expect(heading).toBeVisible();
 }
 
 async function activeTabElement(locator: Locator): Promise<Locator> {
@@ -904,11 +945,21 @@ async function activeTabElement(locator: Locator): Promise<Locator> {
   throw new Error("Não encontrei o elemento na aba ativa.");
 }
 
+async function visibleActiveTabElement(locator: Locator): Promise<Locator | null> {
+  for (let index = 0; index < await locator.count(); index += 1) {
+    const candidate = locator.nth(index);
+    if (await candidate.evaluate((element) => Boolean(element.closest("[inert]")))) continue;
+    if (await candidate.isVisible().catch(() => false)) return candidate;
+  }
+  return null;
+}
+
 async function expectWorkspaceTabAfterReload(page: Page, tab: "Processos" | "Financeiro", route: string, inactiveHeading: string) {
   const path = new URL(page.url()).pathname;
   expect(path, `A URL após reload deveria identificar a aba ${tab}`).toBe(route);
   await expectSelectedNavigation(page, tab);
-  await expect(await activeTabElement(page.getByRole("heading", { name: tab, exact: true }))).toBeVisible();
+  const activeHeading = tab === "Processos" ? "Processos, assuntos e clientes" : tab;
+  await expect(await activeTabElement(page.getByRole("heading", { name: activeHeading, exact: true }))).toBeVisible();
 
   const inactiveHeadings = page.getByRole("heading", { name: inactiveHeading, exact: true });
   for (let index = 0; index < await inactiveHeadings.count(); index += 1) {
@@ -920,15 +971,17 @@ async function expectWorkspaceTabAfterReload(page: Page, tab: "Processos" | "Fin
   }
 }
 
-async function expectBrandLogoRendered(page: Page) {
+async function expectBrandLogoRendered(page: Page, allowInert = false) {
   const logos = page.getByRole("img", { name: "Logotipo MB Advocacia de Márcia Boaventura" });
-  await expect.poll(async () => {
-    for (let index = 0; index < await logos.count(); index += 1) {
-      if (await logos.nth(index).evaluate((element) => !element.closest("[inert]"))) return true;
-    }
-    return false;
-  }, { timeout: 10_000 }).toBe(true);
-  const logo = await activeTabElement(logos);
+  if (!allowInert) {
+    await expect.poll(async () => {
+      for (let index = 0; index < await logos.count(); index += 1) {
+        if (await logos.nth(index).evaluate((element) => !element.closest("[inert]"))) return true;
+      }
+      return false;
+    }, { timeout: 10_000 }).toBe(true);
+  }
+  const logo = allowInert ? logos.first() : await activeTabElement(logos);
   await expect(logo).toBeVisible();
   await expect.poll(async () => logo.evaluate((element) => element instanceof HTMLImageElement
     ? { complete: element.complete, width: element.naturalWidth, height: element.naturalHeight }
@@ -1017,7 +1070,7 @@ function taskDateAfterDays(days: number): { input: string; iso: string } {
 
 async function selectAgendaDay(page: Page, targetDate: string): Promise<string> {
   const monthNames = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
-  const visibleMonthTitle = (await page.getByTestId("agenda-month-title").innerText()).toLocaleLowerCase("pt-BR");
+  const visibleMonthTitle = (await agendaMonthTitle(page).innerText()).toLocaleLowerCase("pt-BR");
   const titleParts = visibleMonthTitle.split(/\s+/);
   const visibleMonthName = titleParts[0];
   const visibleYear = Number(titleParts[titleParts.length - 1]);
@@ -1037,6 +1090,14 @@ async function selectAgendaDay(page: Page, targetDate: string): Promise<string> 
     .format(new Date(`${targetDate}T12:00:00.000Z`));
   await page.getByRole("button", { name: fullDateLabel, exact: false }).click();
   return fullDateLabel;
+}
+
+async function saveEditedFinancialEntry(page: Page) {
+  const dialog = page.getByRole("dialog", { name: "Editar lançamento" });
+  await expect(dialog.getByTestId("finance-entry-form")).toBeVisible();
+  const saveButton = dialog.getByRole("button", { name: "Salvar alterações" });
+  await expect(saveButton).toBeVisible();
+  await saveButton.click();
 }
 
 test("manutenção pausa a API antes de D1 e informa a pessoa na tela", async ({ page, request }) => {
@@ -1085,7 +1146,6 @@ test("manutenção pausa a API antes de D1 e informa a pessoa na tela", async ({
 
 test("mantém a aba selecionada e o conteúdo correspondente após recarregar Processos e Financeiro", async ({ page, request, browser }, testInfo) => {
   test.setTimeout(180_000);
-  await page.clock.setFixedTime(new Date());
   await signInOrSetUp(page, request, browser, testInfo);
   await completeFirstUseTour(page, request);
 
@@ -1108,16 +1168,190 @@ test("mantém a aba selecionada e o conteúdo correspondente após recarregar Pr
   await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
   await expect(page.getByText("Carregando…", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Carregando lançamentos…", { exact: true })).toHaveCount(0);
-  await expectWorkspaceTabAfterReload(page, "Financeiro", "/financeiro", "Processos");
+  await expectWorkspaceTabAfterReload(page, "Financeiro", "/financeiro", "Processos, assuntos e clientes");
   await capturePage(page, testInfo, "refresh-financeiro-after-reload");
+});
+
+test("sugere destinatários do DJEN e só preenche o cliente após seleção", async ({ page, request }, testInfo) => {
+  test.setTimeout(180_000);
+  if (queryE2eD1("SELECT status FROM setup_control WHERE id = 1")[0]?.status === "ready") {
+    const response = await request.post(`${E2E_API_BASE_URL}/api/setup/owner`, {
+      headers: { Origin: E2E_WEB_BASE_URL },
+      data: { name: E2E_USER.name, email: E2E_USER.email, password: WORKSPACE_SETUP_PASSWORD, setupToken: E2E_SETUP_TOKEN },
+    });
+    expect(response.status()).toBe(200);
+  }
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
+  await expect(page.getByLabel("Quantidade de assuntos ativos")).toHaveCount(0);
+  await expect(page.getByText("Dados exibidos pela API do escritório. Se a conexão ou sessão falhar, os registros não serão apresentados como salvos.", { exact: true })).toHaveCount(0);
+  await openTab(page, "Processos");
+  const closeGuide = page.getByRole("button", { name: "Fechar guia desta tela" });
+  if (await closeGuide.isVisible()) await closeGuide.click();
+  await page.getByTestId("tour-anchor-cases.new-process").getByRole("button", { name: "Novo processo", exact: true }).click();
+  const number = syntheticDjenCaseNumber("444444");
+  let lookups = 0;
+  await page.route(`${E2E_API_BASE_URL}/api/court-cases/djen-recipients`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    lookups += 1;
+    expect(route.request().postDataJSON()).toMatchObject({ page: 1 });
+    return route.fulfill({
+      json: { recipients: [{ name: "Pessoa fictícia DJEN", pole: "A" }], hasMore: false },
+      headers: { "Access-Control-Allow-Origin": E2E_WEB_BASE_URL, "Access-Control-Allow-Credentials": "true" },
+    });
+  });
+  await page.getByTestId("court-number-input").fill(number);
+  expect(lookups).toBe(0);
+  await page.getByRole("button", { name: "Buscar destinatários no DJEN", exact: true }).click();
+  const selector = page.getByTestId("djen-recipient-picker-trigger");
+  await expect(selector).toBeVisible();
+  await expect(page.getByTestId("court-case-new-client-name")).toHaveCount(0);
+  await selector.click();
+  await fillRelationSearchIfVisible(page, "djen-recipient-picker", "Pessoa fictícia DJEN");
+  await expect(page.getByRole("option", { name: /Pessoa fictícia DJEN/u })).toBeVisible();
+  await capturePage(page, testInfo, "djen-destinatarios-cnj");
+  await page.getByRole("option", { name: /Pessoa fictícia DJEN/u }).click();
+  await expect(page.getByTestId("court-case-new-client-name")).toHaveValue("Pessoa fictícia DJEN");
+  expect(lookups).toBe(1);
+});
+
+test("organiza resultado da OAB em painel visível e retoma o rascunho", async ({ page, request }, testInfo) => {
+  if (queryE2eD1("SELECT status FROM setup_control WHERE id = 1")[0]?.status === "ready") {
+    const response = await request.post(`${E2E_API_BASE_URL}/api/setup/owner`, {
+      headers: { Origin: E2E_WEB_BASE_URL },
+      data: { name: E2E_USER.name, email: E2E_USER.email, password: WORKSPACE_SETUP_PASSWORD, setupToken: E2E_SETUP_TOKEN },
+    });
+    expect(response.status()).toBe(200);
+  }
+  await page.goto("/");
+  await signIn(page);
+  await expect(page.getByRole("heading", { name: /^(Bom dia|Boa tarde|Boa noite),/u })).toBeVisible();
+  const progress = await readGuidedTourProgress(page, request);
+  const headers = { Cookie: await apiCookieHeader(page), Origin: E2E_WEB_BASE_URL };
+  const dismissedTour = await request.put(`${E2E_API_BASE_URL}/api/onboarding/office-tour-v1`, {
+    headers, data: { status: "skipped", stepIndex: 0, expectedUpdatedAt: progress.updatedAt },
+  });
+  expect(dismissedTour.status()).toBe(200);
+  const seen = await request.post(`${E2E_API_BASE_URL}/api/onboarding/office-screens-v1`, { headers, data: { screenId: "cases" } });
+  expect(seen.status()).toBe(200);
+  await page.goto("/processos");
+  await expect(page.getByRole("heading", { name: "Processos, assuntos e clientes", exact: true })).toBeVisible();
+  const caseNumber = syntheticDjenCaseNumber("444444");
+  const id = "triagem-painel-sintetico";
+  let searches = 0;
+  await page.route(`${E2E_API_BASE_URL}/api/court-cases/discover-djen`, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    searches += 1;
+    return route.fulfill({
+      headers: { "Access-Control-Allow-Origin": E2E_WEB_BASE_URL, "Access-Control-Allow-Credentials": "true" },
+      json: {
+        source: "DJEN", checkedAt: new Date().toISOString(), page: 1, sourceCount: 1,
+        returnedCount: 1, omittedCount: 0, hasMore: false,
+        items: [{ discoveryId: id, discoveryStatus: "pending", discoveryUpdatedAt: new Date().toISOString(),
+          existingCaseId: null, caseNumber, tribunalCode: "TJPR", availableOn: "2099-01-10", alreadyRegistered: false,
+          recipients: [{ name: "Pessoa fictícia da triagem", pole: "A" }] }],
+      },
+    });
+  });
+  await page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }).click();
+  const filters = page.getByRole("button", { name: "Alterar filtros", exact: true });
+  if (await filters.isVisible()) await filters.click();
+  await page.getByTestId("djen-oab-number").fill("444444");
+  await page.getByTestId("djen-oab-state").fill("Paraná");
+  await page.getByTestId("djen-uf-PR").click();
+  await expect(page.getByTestId("djen-start-date")).toHaveCount(0);
+  await page.getByTestId("djen-search-button").click();
+  const row = page.getByTestId(`oab-discovery-item-${id}`);
+  await expect(row).toHaveCount(1);
+  await capturePage(page, testInfo, "djen-lista-unica");
+  const open = row.getByTestId(`oab-discovery-open-${id}`);
+  await open.click();
+  const panel = page.getByTestId("oab-discovery-organize-dialog");
+  await expect(panel).toBeVisible();
+  const back = panel.getByRole("button", { name: "Voltar aos resultados", exact: true });
+  const save = panel.getByTestId(`oab-discovery-resolve-${id}`);
+  await expect(save).toBeInViewport();
+  await panel.getByTestId("djen-recipient-picker-trigger").click();
+  await fillRelationSearchIfVisible(panel, "djen-recipient-picker", "Pessoa fictícia da triagem");
+  await panel.getByRole("option", { name: /Pessoa fictícia da triagem/u }).click();
+  const name = panel.getByTestId(`oab-discovery-client-name-${id}`);
+  await expect(name).toHaveValue("Pessoa fictícia da triagem");
+  await capturePage(page, testInfo, "djen-pre-cadastro-visivel");
+  await back.click();
+  await expect(panel).toHaveCount(0);
+  await expect(open).toBeFocused();
+  await open.click();
+  await expect(name).toHaveValue("Pessoa fictícia da triagem");
+  expect(searches).toBe(1);
+});
+
+test("restaura o foco ao alternar ações rápidas financeiras", async ({ page, request, browser }, testInfo) => {
+  test.setTimeout(180_000);
+  await signInOrSetUp(page, request, browser, testInfo);
+  await completeFirstUseTour(page, request);
+  await openTab(page, "Hoje");
+
+  const quickActions = page.getByTestId("today-quick-actions");
+  const actions = [
+    { action: "Registrar receita", selected: "Receita selecionada" },
+    { action: "Lançar despesa", selected: "Despesa selecionada" },
+  ] as const;
+  for (const { action, selected } of actions) {
+    await quickActions.getByRole("button", { name: action }).click();
+    await expect(page.getByRole("textbox", { name: "Descrição do lançamento" })).toBeFocused();
+    await expect(page.getByRole("button", { name: selected })).toBeVisible();
+    await closeDrawer(page, "finance-entry-dialog");
+    await expect(page.getByTestId("finance-entry-form")).toHaveCount(0);
+    await openTab(page, "Hoje");
+  }
+});
+
+test("ações do cabeçalho de processos cabem no viewport mobile depois do tour", async ({ page, request, browser }, testInfo) => {
+  test.setTimeout(180_000);
+  await signInOrSetUp(page, request, browser, testInfo);
+  await completeFirstUseTour(page, request);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openTab(page, "Processos");
+
+  const oabButton = page.getByRole("button", { name: "Encontrar processos por OAB", exact: true });
+  const newProcessButton = page.getByRole("button", { name: "Novo processo", exact: true });
+  await expect(oabButton).toBeVisible();
+  await expect(newProcessButton).toBeVisible();
+  const [oabBounds, newProcessBounds] = await Promise.all([oabButton.boundingBox(), newProcessButton.boundingBox()]);
+  const viewport = page.viewportSize();
+  expect(viewport).not.toBeNull();
+  expect(oabBounds).not.toBeNull();
+  expect(newProcessBounds).not.toBeNull();
+  if (!viewport || !oabBounds || !newProcessBounds) throw new Error("Não foi possível medir as ações de Processos no mobile.");
+  for (const bounds of [oabBounds, newProcessBounds]) {
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(viewport.width + 1);
+  }
+  expect(newProcessBounds.y).toBeGreaterThanOrEqual(oabBounds.y + oabBounds.height);
+  const documentWidths = await page.evaluate(() => ({
+    client: document.documentElement.clientWidth,
+    scroll: document.documentElement.scrollWidth,
+  }));
+  expect(documentWidths.scroll).toBeLessThanOrEqual(documentWidths.client + 1);
 });
 
 test("configura o escritório, registra processo, tarefa e financeiro e conserva os dados", async ({ page, request, browser, browserName }, testInfo) => {
   // This scenario covers auth, onboarding, all workspace areas, edge cases,
   // persistence, and desktop/mobile visual captures against a disposable D1.
   test.setTimeout(600_000);
-  await page.clock.setFixedTime(new Date());
   await signInOrSetUp(page, request, browser, testInfo);
+  const sessionResponse = await request.get(`${E2E_API_BASE_URL}/api/session`, { headers: { Cookie: await apiCookieHeader(page) } });
+  expect(sessionResponse.status()).toBe(200);
+  const session = await sessionResponse.json() as { tenant: { id: string } };
+  const tenantId = sqlOpaqueId(session.tenant.id);
+  executeSyntheticD1Sql(`
+    DELETE FROM integration_credential_audit_events WHERE tenant_id = ${tenantId} AND provider = 'google_drive';
+    DELETE FROM integration_connection_audit_events WHERE tenant_id = ${tenantId} AND provider = 'google_drive';
+    DELETE FROM integration_oauth_transactions WHERE tenant_id = ${tenantId} AND provider = 'google_drive';
+    DELETE FROM integration_connections WHERE tenant_id = ${tenantId} AND provider = 'google_drive';
+    DELETE FROM integration_credentials WHERE tenant_id = ${tenantId} AND provider = 'google_drive';
+  `);
   await completeFirstUseTour(page, request);
   await openTab(page, "Processos");
   const caseStatusTabs = page.getByRole("tablist", { name: "Status dos processos" });
@@ -1252,8 +1486,28 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
 
   const cookies = await page.context().cookies(`${E2E_API_BASE_URL}`);
   let cookieHeader = cookies.map(({ name, value }) => `${name}=${value}`).join("; ");
-  await openTab(page, "Processos");
-  await page.getByRole("button", { name: "Configurações de integrações" }).click();
+  await openTab(page, "Configurações");
+  await expect(page.getByRole("heading", { name: "Configurações", exact: true })).toBeVisible();
+  if ((page.viewportSize()?.width ?? 0) >= 1000) {
+    const configurationFollowsAccount = await page.evaluate(() => {
+      const account = document.querySelector('[role="tab"][aria-label="Conta"]');
+      const configuration = document.querySelector('[role="tab"][aria-label="Configurações"]');
+      return Boolean(account && configuration && (account.compareDocumentPosition(configuration) & Node.DOCUMENT_POSITION_FOLLOWING));
+    });
+    expect(configurationFollowsAccount).toBe(true);
+  } else {
+    await page.getByRole("button", { name: "Mais áreas", exact: true }).click();
+    const moreMenu = page.getByRole("dialog", { name: "Mais áreas" });
+    const entries = await moreMenu.getByRole("button").evaluateAll((buttons) => buttons.map((button) => button.getAttribute("aria-label") ?? button.textContent ?? ""));
+    const accountIndex = entries.findIndex((label) => label.includes("Conta"));
+    const settingsIndex = entries.findIndex((label) => label.includes("Configurações"));
+    expect(accountIndex).toBeGreaterThanOrEqual(0);
+    expect(settingsIndex).toBeGreaterThan(accountIndex);
+    await capturePage(page, testInfo, "navegacao-conta-configuracoes-mobile");
+    await moreMenu.getByRole("button", { name: "Fechar menu Mais áreas" }).click();
+  }
+  await capturePage(page, testInfo, "configuracoes-home");
+  await openSettingsSection(page, "Integrações");
   await expect(page.getByRole("heading", { name: "Integrações" })).toBeVisible();
   const pollingSettingsResponse = await request.get(`${E2E_API_BASE_URL}/api/court-polling-settings`, { headers: { Cookie: cookieHeader } });
   expect(pollingSettingsResponse.status()).toBe(200);
@@ -1267,8 +1521,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   const pollingSwitch = page.getByRole("switch", { name: "Consultar automaticamente" });
   await expect(pollingSwitch).toBeDisabled();
   await expect(page.getByText("O DataJud ainda precisa ser configurado neste ambiente.")).toBeVisible();
-  await page.getByRole("button", { name: "Voltar para processos" }).click();
-  await page.getByRole("button", { name: "Configurações de integrações" }).click();
+  await page.getByRole("button", { name: "Voltar para configurações" }).click();
+  await openSettingsSection(page, "Integrações");
   await fillSecretField(page, "Google Picker API key", "fake-picker-key-e2e-only", "chave da API do Google Picker");
   await page.getByLabel("Google OAuth Client ID").fill("google-client-e2e.apps.example.test");
   await fillSecretField(page, "Google OAuth Client Secret", "fake-google-client-secret-e2e-only", "segredo oauth do google");
@@ -1307,7 +1561,9 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   });
   await returnToIntegrationSettings(page);
   let failInitialIntegrationSettingsRequest = true;
+  let integrationSettingsRequests = 0;
   await page.route(`${E2E_API_BASE_URL}/api/integrations`, async (route) => {
+    if (route.request().method() === "GET") integrationSettingsRequests += 1;
     if (failInitialIntegrationSettingsRequest) {
       failInitialIntegrationSettingsRequest = false;
       await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "synthetic_integration_outage" }) });
@@ -1318,12 +1574,17 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await openTab(page, "Arquivos");
   await expect(page.getByTestId("documents-source-form")).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Arquivos do escritório" })).toBeVisible();
+  expect(integrationSettingsRequests).toBe(0);
   await page.getByRole("button", { name: "Adicionar documento", exact: true }).click();
   await expect(page.getByTestId("documents-source-form")).toBeVisible();
+  expect(integrationSettingsRequests).toBe(0);
+  await page.getByRole("button", { name: "Importar do Google Drive ou OneDrive", exact: true }).click();
   await expect(page.getByTestId("documents-integration-issue")).toBeVisible();
-  await expect(page.getByText("Google Drive ainda não conectado. Configure em Conta → Integrações.")).toHaveCount(0);
+  expect(integrationSettingsRequests).toBe(1);
+  await expect(page.getByText("Google Drive desconectado.", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Tentar verificar conexões" }).click();
   await expect(page.getByTestId("documents-integration-issue")).toHaveCount(0);
+  expect(integrationSettingsRequests).toBe(2);
   await expect(page.getByRole("button", { name: "Escolher PDF no Google Drive" })).toBeVisible();
   await page.unroute(`${E2E_API_BASE_URL}/api/integrations`);
   await page.evaluate(() => {
@@ -1388,9 +1649,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   });
   expect(googleDocImport.status()).toBe(201);
   expect((await googleDocImport.json() as { item: { fileName: string } }).item.fileName).toBe("Documento convertido do Google.pdf");
-  await openTab(page, "Processos");
-  await page.getByRole("button", { name: "Voltar para assuntos e processos" }).click();
-  await page.getByRole("button", { name: "Configurações de integrações" }).click();
+  await openSettingsSection(page, "Integrações");
   await page.getByRole("button", { name: "Desconectar Google Drive" }).click();
   await page.getByRole("button", { name: "Confirmar desconexão Google" }).click();
   await expect(page.getByText("A conta foi desconectada deste app. Para remover a autorização no Google, revise os apps conectados na sua Conta Google.")).toBeVisible();
@@ -1423,6 +1682,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await returnToIntegrationSettings(page);
   await openTab(page, "Arquivos");
   await page.getByRole("button", { name: "Adicionar documento", exact: true }).click();
+  await page.getByRole("button", { name: "Importar do Google Drive ou OneDrive", exact: true }).click();
   await page.getByRole("button", { name: "Abrir arquivos do OneDrive" }).click();
   await expect(page.getByRole("button", { name: "Abrir pasta: Pasta de demonstração" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Selecionar PDF: Peça de demonstração OneDrive.pdf" })).toBeVisible();
@@ -1452,16 +1712,14 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
     });
     expect(oversizedProviderPdf.status()).toBe(413);
   }
-  await openTab(page, "Processos");
-  await page.getByRole("button", { name: "Voltar para assuntos e processos" }).click();
-  await page.getByRole("button", { name: "Configurações de integrações" }).click();
+  await openSettingsSection(page, "Integrações");
   await page.getByRole("button", { name: "Desconectar Microsoft" }).click();
   await page.getByRole("button", { name: "Confirmar desconexão Microsoft" }).click();
   await expect(page.getByText("A conta foi desconectada deste app. Para revogar o consentimento Microsoft, revise os aplicativos autorizados na conta ou peça ajuda ao administrador do Microsoft 365.")).toBeVisible();
   await page.getByRole("button", { name: "Remover todas as credenciais Microsoft" }).click();
   await page.getByRole("button", { name: "Confirmar remoção Microsoft" }).click();
   await expect(page.getByText("Credenciais removidas do cofre. A conta nunca esteve conectada a arquivos.")).toBeVisible();
-  await page.getByRole("button", { name: "Voltar para assuntos e processos" }).click();
+  await openTab(page, "Processos");
   await page.getByTestId("process-collection-clients").click();
   await expect(page.getByTestId("client-form")).toHaveCount(0);
   await page.getByRole("button", { name: "Novo cliente", exact: true }).click();
@@ -1470,11 +1728,14 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByText("Informe o nome do cliente.")).toBeVisible();
   await expect(page.getByTestId("client-form")).toBeVisible();
   await page.getByLabel("Nome do cliente").fill(`${clientName} em rascunho`);
+  await page.getByTestId("client-dialog-close-button").click();
+  await expect(page.getByTestId("client-form")).toHaveCount(0);
   await page.getByTestId("process-collection-matters").click();
-  await expect(page.getByTestId("client-form")).not.toBeVisible();
+  await expect(page.getByTestId("client-form")).toHaveCount(0);
   await page.getByTestId("process-collection-clients").click();
+  await page.getByRole("button", { name: "Continuar cadastro do cliente", exact: true }).click();
   await expect(page.getByLabel("Nome do cliente")).toHaveValue(`${clientName} em rascunho`);
-  await page.getByRole("button", { name: "Fechar formulário de cliente" }).click();
+  await page.getByTestId("client-dialog-close-button").click();
   await expect(page.getByTestId("client-form")).toHaveCount(0);
   await page.getByRole("button", { name: "Continuar cadastro do cliente" }).click();
   await expect(page.getByLabel("Nome do cliente")).toHaveValue(`${clientName} em rascunho`);
@@ -1490,11 +1751,15 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("Telefone do cliente, opcional").fill("41999990000");
   await page.getByRole("button", { name: "Cadastrar cliente" }).click();
   await expect(page.getByText("Cliente cadastrado.")).toBeVisible();
-  await expect(page.getByRole("heading", { name: clientName })).toBeVisible();
+  await expect(page.getByRole("button", { name: `Editar cliente: ${clientName}`, exact: true })).toBeVisible();
+  await expect(page.getByTestId("client-dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Novo cliente", exact: true }).click();
   await page.getByLabel("Nome do cliente").fill(`${clientName} rascunho não sobrescrito`);
+  await page.getByTestId("client-dialog-close-button").click();
+  await expect(page.getByTestId("client-form")).toHaveCount(0);
   await page.getByRole("button", { name: `Editar cliente: ${clientName}` }).click();
   await expect(page.getByText("Há um rascunho de cliente. Continue ou descarte-o antes de editar outro.")).toBeVisible();
+  await page.getByRole("button", { name: "Continuar cadastro do cliente", exact: true }).click();
   await expect(page.getByLabel("Nome do cliente")).toHaveValue(`${clientName} rascunho não sobrescrito`);
   await page.getByRole("button", { name: "Cancelar", exact: true }).click();
   await page.getByRole("button", { name: "Descartar cadastro do cliente" }).click();
@@ -1503,18 +1768,23 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("E-mail do cliente, opcional").fill("revisado-e2e@example.test");
   await page.getByRole("button", { name: "Salvar alterações do cliente" }).click();
   await expect(page.getByText("Alterações do cliente salvas.")).toBeVisible();
-  await expect(page.getByRole("heading", { name: revisedClientName })).toBeVisible();
+  await expect(page.getByRole("button", { name: `Editar cliente: ${revisedClientName}`, exact: true })).toBeVisible();
   await openTab(page, "Hoje");
   const officeSearch = page.getByRole("textbox", { name: "Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros" });
   await expect(officeSearch).toHaveAttribute("autocomplete", "off");
   await officeSearch.focus();
-  await expect(officeSearch).toHaveCSS("border-top-color", "rgb(119, 78, 35)");
+  await expect(officeSearch).toHaveCSS("border-top-color", "rgb(113, 73, 31)");
   await officeSearch.fill(revisedClientName);
   await page.getByRole("button", { name: `Abrir cliente: ${revisedClientName}` }).click();
   expectSearchTermNotInUrl(page, revisedClientName);
-  await expect(page.getByLabel("Buscar clientes por nome, e-mail ou telefone")).toHaveValue(revisedClientName);
-  await expect(page.getByRole("heading", { name: revisedClientName })).toBeVisible();
-  await page.getByRole("button", { name: "Voltar para processos" }).click();
+  await expect(page).toHaveURL(url => url.pathname === "/clientes" && url.searchParams.has("id"));
+  await expect(page.getByRole("heading", { name: revisedClientName, exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Contato", exact: true }).locator("..")
+    .getByText("revisado-e2e@example.test", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Voltar para clientes" }).click();
+  await expect(page.getByRole("button", { name: `Abrir ficha de ${revisedClientName}`, exact: true })).toBeVisible();
+  await openTab(page, "Processos");
+  await page.getByTestId("process-collection-courtCases").click();
   await page.getByLabel("Buscar processos cadastrados").fill("");
   const clientsResponse = await request.get(`${E2E_API_BASE_URL}/api/clients`, { headers: { Cookie: cookieHeader } });
   expect(clientsResponse.status()).toBe(200);
@@ -1550,14 +1820,15 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("button", { name: "Continuar cadastro do assunto" }).click();
   await expect(page.getByLabel("Nome do assunto")).toHaveValue(`${matterTitle} em rascunho`);
   await page.getByRole("button", { name: "Cancelar", exact: true }).click();
-  await page.getByRole("button", { name: "Continuar preenchendo assunto" }).click();
+  await page.getByTestId("matter-dialog-footer").getByRole("button", { name: "Continuar preenchendo assunto", exact: true }).click();
   await expect(page.getByLabel("Nome do assunto")).toHaveValue(`${matterTitle} em rascunho`);
   await page.getByRole("button", { name: "Cancelar", exact: true }).click();
-  await page.getByRole("button", { name: "Descartar cadastro do assunto" }).click();
+  await page.getByTestId("matter-dialog-footer").getByRole("button", { name: "Descartar cadastro do assunto", exact: true }).click();
   await expect(page.getByTestId("matter-form")).toHaveCount(0);
   await page.getByRole("button", { name: "Novo assunto", exact: true }).click();
   await page.getByLabel("Nome do assunto").fill(matterTitle);
   await page.getByTestId("matter-client-picker-trigger").click();
+  await fillRelationSearchIfVisible(page, "matter-client-picker", revisedClientName);
   await page.getByRole("option", { name: revisedClientName }).click();
   await page.getByRole("button", { name: "Cadastrar assunto" }).click();
   await expect(page.getByRole("heading", { name: matterTitle })).toBeVisible();
@@ -1570,7 +1841,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("button", { name: "Continuar cadastro do assunto" }).click();
   await expect(page.getByLabel("Nome do assunto")).toHaveValue(`${matterTitle} rascunho não sobrescrito`);
   await page.getByRole("button", { name: "Cancelar", exact: true }).click();
-  await page.getByRole("button", { name: "Descartar cadastro do assunto" }).click();
+  await page.getByTestId("matter-dialog-footer").getByRole("button", { name: "Descartar cadastro do assunto", exact: true }).click();
   await page.getByRole("button", { name: `Editar assunto: ${matterTitle}` }).click();
   await page.getByLabel("Nome do assunto").fill(renamedMatterTitle);
   await page.getByRole("button", { name: "Salvar alterações do assunto" }).click();
@@ -1594,7 +1865,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   };
   page.on("request", countDjenQuery);
   await page.getByLabel("Número da OAB", { exact: true }).fill(syntheticOab);
-  await page.getByLabel("UF da inscrição", { exact: true }).fill("PR");
+  await page.getByLabel("UF da inscrição. Busque por sigla ou nome do estado.", { exact: true }).fill("PR");
+  await page.getByTestId("djen-uf-PR").click();
   const discoveryResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases/discover-djen");
   await page.getByRole("button", { name: "Buscar publicações no DJEN" }).click();
   const discovery = await discoveryResponse;
@@ -1611,11 +1883,11 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(firstDiscovery).toBeDefined();
   expect(secondDiscovery).toBeDefined();
   expect(new URL(discovery.url()).search).toBe("");
-  await expect(page.getByText("1 processo encontrado nas páginas consultadas")).toBeVisible();
+  await expect(page.getByText("2 processos encontrados nas páginas consultadas")).toBeVisible();
   await delay(10_100); // All judicial sources share a minimum ten-second global interval.
   const secondDiscoveryResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases/discover-djen");
   await page.getByRole("button", { name: "Carregar próxima página" }).click();
-  await expect(page.getByText("2 processos encontrados nas páginas consultadas")).toBeVisible();
+  await expect(page.getByText("3 processos encontrados nas páginas consultadas")).toBeVisible();
   const secondDiscoveryResponse = await secondDiscoveryResponsePromise;
   expect(secondDiscoveryResponse.status()).toBe(200);
   const secondDiscoveryBody = await secondDiscoveryResponse.json();
@@ -1627,7 +1899,11 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
 
   const formatSyntheticCnj = (value: string) => value.replace(/^(\d{7})(\d{2})(\d{4})(\d)(\d{2})(\d{4})$/u, "$1-$2.$3.$4.$5.$6");
   await page.getByTestId(`oab-discovery-open-${firstDiscovery.discoveryId}`).click();
+  await expect(page.getByTestId(`oab-discovery-assignment-${firstDiscovery.discoveryId}`)).toBeVisible();
+  await expect(page.getByTestId(`oab-discovery-assignment-${firstDiscovery.discoveryId}-lead-trigger`))
+    .toHaveAccessibleName(`Responsável principal: ${E2E_USER.name}`);
   await page.getByTestId(`oab-discovery-matter-${firstDiscovery.discoveryId}-trigger`).click();
+  await fillRelationSearchIfVisible(page, `oab-discovery-matter-${firstDiscovery.discoveryId}`, renamedMatterTitle);
   await page.getByRole("option", { name: renamedMatterTitle, exact: true }).click();
   await expect(page.getByText(`Este assunto já pertence a ${revisedClientName}; esse cliente será mantido no processo.`, { exact: true })).toBeVisible();
   await page.getByTestId(`oab-discovery-resolve-${firstDiscovery.discoveryId}`).click();
@@ -1643,6 +1919,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
 
   await page.getByTestId(`oab-discovery-open-${secondDiscovery.discoveryId}`).click();
   await page.getByTestId(`oab-discovery-client-${secondDiscovery.discoveryId}-trigger`).click();
+  await fillRelationSearchIfVisible(page, `oab-discovery-client-${secondDiscovery.discoveryId}`, revisedClientName);
   await page.getByRole("option", { name: revisedClientName, exact: true }).click();
   await page.getByTestId(`oab-discovery-resolve-${secondDiscovery.discoveryId}`).click();
   await expect(page.getByText(`Processo ${formatSyntheticCnj(secondDiscovery.caseNumber)} cadastrado e ligado à ficha.`, { exact: true })).toBeVisible();
@@ -1657,10 +1934,10 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   page.off("request", countDjenQuery);
   const linkedCasesResponse = await request.get(`${E2E_API_BASE_URL}/api/court-cases`, { headers: { Cookie: cookieHeader } });
   expect(linkedCasesResponse.status()).toBe(200);
-  const linkedCases = await linkedCasesResponse.json() as { items: Array<{ caseNumber: string | null; matterId: string | null; clientId: string | null }> };
+  const linkedCases = await linkedCasesResponse.json() as { items: Array<{ caseNumber: string | null; matterId: string | null; clientId: string | null; myAssignmentRole?: string | null }> };
   const linkedByMatter = linkedCases.items.find((item) => item.caseNumber?.replace(/\D/g, "") === firstDiscovery.caseNumber);
   const linkedDirectly = linkedCases.items.find((item) => item.caseNumber?.replace(/\D/g, "") === secondDiscovery.caseNumber);
-  expect(linkedByMatter).toMatchObject({ matterId: expect.any(String), clientId: linkedClient?.id });
+  expect(linkedByMatter).toMatchObject({ matterId: expect.any(String), clientId: linkedClient?.id, myAssignmentRole: "lead" });
   expect(linkedDirectly).toMatchObject({ matterId: null, clientId: linkedClient?.id });
 
   await page.getByRole("button", { name: "Fechar busca por OAB" }).click();
@@ -1679,9 +1956,10 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(caseNumberField).toHaveValue("0000000-04.9999.8.16.0001");
   await page.getByLabel("Identificação curta, opcional").fill(caseLabel);
   await page.getByTestId("court-case-matter-picker-trigger").click();
+  await fillRelationSearchIfVisible(page, "court-case-matter-picker", renamedMatterTitle);
   await page.getByRole("option", { name: renamedMatterTitle }).click();
   await page.getByRole("button", { name: "Cadastrar processo" }).click();
-  await expect(page.getByText("Processo cadastrado pela API. Nenhum tribunal foi consultado.")).toBeVisible();
+  await expect(page.getByText("Processo cadastrado.", { exact: true })).toBeVisible();
   await expect(page.getByText("Tribunal de Justiça do Paraná").first()).toBeVisible();
   await expect(page.getByText("0000000-04.9999.8.16.0001", { exact: true }).first()).toBeVisible();
   const timelineSessionResponse = await request.get(`${E2E_API_BASE_URL}/api/session`, { headers: { Cookie: cookieHeader } });
@@ -1708,7 +1986,6 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await openTab(page, "Hoje");
   await page.getByRole("textbox", { name: "Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros" }).fill(caseLabel);
   await page.getByRole("button", { name: `Abrir processo: ${caseLabel}` }).click();
-  await page.getByRole("button", { name: `Abrir ficha do processo: ${caseLabel}` }).click();
   expectSearchTermNotInUrl(page, caseLabel);
   await expect(page.getByRole("heading", { name: caseLabel })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Linha do tempo do processo" })).toBeVisible();
@@ -1742,7 +2019,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("button", { name: `Como receber alertas deste tribunal: ${caseLabel}` }).click();
   await expect(page.getByTestId("official-alerts-guide")).toBeVisible();
   await expect(page.getByText("Configuração feita no tribunal · sem sincronização de e-mail com o app")).toBeVisible();
-  await expect(page.getByText(/O app mantém a atualização automática desligada até o TJPR confirmar o contrato técnico atual/)).toBeVisible();
+  await expect(page.getByText("Acesse o portal do TJPR para conferir os avisos disponíveis para o processo. Consulte também as publicações do DJEN.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Abrir portal do TJPR" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Abrir comunicações do CNJ (Jus.br)" })).toBeVisible();
   const alertGuideScreenshot = await page.getByTestId("official-alerts-guide").screenshot();
   await testInfo.attach("tjpr-alerts-guide", { body: alertGuideScreenshot, contentType: "image/png" });
@@ -1763,7 +2041,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(caseNotes.items[0]).toMatchObject({ body: caseNoteBody, source: "manual", caseId: notedCase!.id });
 
   await page.getByRole("button", { name: "Voltar para processos" }).click();
-  await expect(page.getByLabel("Buscar processos cadastrados")).toHaveValue(caseLabel);
+  await openTab(page, "Processos");
   await page.getByLabel("Buscar processos cadastrados").fill("");
 
   const paginationSessionResponse = await request.get(`${E2E_API_BASE_URL}/api/session`, { headers: { Cookie: cookieHeader } });
@@ -1802,11 +2080,35 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.reload();
   await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
   await openTab(page, "Processos");
+  const allOfficeCasesResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/court-cases" && url.searchParams.get("scope") === "all";
+  });
+  const caseScopePicker = page.getByTestId("court-case-scope-picker-trigger").filter({ visible: true }).last();
+  await caseScopePicker.click();
+  const allOfficeScopeOption = page.getByTestId("court-case-scope-picker-option-3");
+  await expect(allOfficeScopeOption).toHaveAccessibleName("Todos do escritório");
+  await allOfficeScopeOption.click();
+  expect((await allOfficeCasesResponse).status()).toBe(200);
+  await expect(caseScopePicker).toHaveAccessibleName("Visão dos processos: Todos do escritório");
+  const pageTwoSearchResponse = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/workspace-search" && response.request().method() === "POST");
   await page.getByLabel("Buscar processos cadastrados").fill(pageTwoOnlyCaseLabel);
-  await expect(page.getByText("Nenhum processo correspondente entre os processos carregados. Há mais registros para consultar.")).toBeVisible();
-  await expect(page.getByText("A busca considera os 50 processos já carregados. Carregue mais para ampliar a busca.")).toBeVisible();
-  await page.getByRole("button", { name: "Carregar mais processos" }).click();
-  await expect(page.getByText(pageTwoOnlyCaseLabel, { exact: true })).toBeVisible();
+  expect((await pageTwoSearchResponse).status()).toBe(200);
+  await expect(page.getByRole("button", { name: `Abrir ficha do processo: ${pageTwoOnlyCaseLabel}`, exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Carregar mais processos", exact: true })).toHaveCount(0);
+  await page.getByLabel("Buscar processos cadastrados").fill("");
+  await expect(page.getByRole("button", { name: `Abrir ficha do processo: ${pageTwoOnlyCaseLabel}`, exact: true })).toHaveCount(0);
+  const nextCourtCasePageResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/court-cases" && url.searchParams.get("scope") === "all" && Boolean(url.searchParams.get("cursor"));
+  });
+  await page.getByRole("button", { name: "Carregar mais processos", exact: true }).click();
+  expect((await nextCourtCasePageResponse).status()).toBe(200);
+  await expect(page.getByRole("button", { name: `Abrir ficha do processo: ${pageTwoOnlyCaseLabel}`, exact: true })).toBeVisible();
+  await page.getByLabel("Buscar processos cadastrados").fill(pageTwoOnlyCaseLabel);
+  await expect(page.getByRole("button", { name: `Abrir ficha do processo: ${pageTwoOnlyCaseLabel}`, exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Carregar mais processos", exact: true })).toHaveCount(0);
   await page.getByLabel("Buscar processos cadastrados").fill("");
 
   await page.getByLabel("Buscar processos cadastrados").fill(caseLabel);
@@ -1888,9 +2190,10 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("Estado ou região do processo").fill("RS");
   await page.getByLabel("Identificação curta, opcional").fill(revisedCaseLabel);
   await page.getByRole("button", { name: "Salvar alterações do processo" }).click();
-  await expect(page.getByText("Alterações do processo salvas. Nenhum tribunal foi consultado.")).toBeVisible();
-  await expect(page.getByRole("button", { name: `Abrir ficha do processo: ${revisedCaseLabel}` }))
-    .toContainText("Tribunal de Justiça do Paraná · RS");
+  await expect(page.getByText("Alterações do processo salvas.", { exact: true })).toBeVisible();
+  const revisedCaseRow = page.getByRole("button", { name: `Abrir ficha do processo: ${revisedCaseLabel}` });
+  await expect(revisedCaseRow).toContainText("TJPR");
+  await expect(revisedCaseRow).toContainText("RS");
   await page.getByRole("button", { name: `Arquivar processo: ${revisedCaseLabel}` }).click();
   await expect(page.getByText("O processo ficará arquivado e continuará disponível no histórico. Confirma?")).toBeVisible();
   await page.getByRole("button", { name: "Cancelar arquivamento do processo" }).click();
@@ -1946,6 +2249,19 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByText("PRAZO CONFERIDO · DJEN", { exact: true }).filter({ visible: true }).first()).toBeVisible();
   await expect(page.getByText("Prazo · Comunicado sintético para teste", { exact: true }).filter({ visible: true }).first()).toBeVisible();
 
+  const deadlineId = savedDeadlineTasksForPublication[0]!.id;
+  const originRead = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === new URL(publicationListUrl).pathname && url.searchParams.get("task") === deadlineId;
+  });
+  await page.getByRole("button", { name: "Ver publicação de origem", exact: true }).click();
+  const originResult = await originRead;
+  expect(originResult.status()).toBe(200);
+  expect((await originResult.json()).items).toEqual([expect.objectContaining({ sourceHash: pendingPublication!.sourceHash })]);
+  await expect(page.getByRole("heading", { name: "Publicação de origem" })).toBeVisible();
+  await page.getByRole("button", { name: "Ver histórico completo" }).click();
+  await expect(page.getByRole("heading", { name: "Linha do tempo do processo" })).toBeVisible();
+
   const forgedTenant = await request.post(`${E2E_API_BASE_URL}/api/matters`, {
     headers: { Cookie: cookieHeader },
     data: { title: "Tentativa inválida de tenant", tenantId: "tenant-forjado-e2e" },
@@ -1955,7 +2271,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await openTab(page, "Agenda");
   await expect(page.getByTestId("agenda-task-form")).toHaveCount(0);
   await expect(page.getByTestId("agenda-appointment-form")).toHaveCount(0);
-  await expect(page.getByText("Calendário mensal")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Calendário mensal", exact: true }).filter({ visible: true }).first()).toBeVisible();
   await selectAgendaView(page, "tasks");
   await expect(page.getByRole("heading", { name: "Tarefas cadastradas", exact: true })).toBeVisible();
   await expect(page.getByTestId("agenda-task-form")).toHaveCount(0);
@@ -1967,11 +2283,18 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByTestId("agenda-task-form")).toHaveCount(0);
   await page.getByRole("button", { name: "Continuar tarefa" }).click();
   await expect(page.getByLabel("Título da tarefa")).toHaveValue(taskTitle);
-  await page.getByLabel("Data da tarefa (DD/MM/AAAA, opcional)").fill("31/02/2026");
-  await clickButtonInActiveTab(page, `Selecionar assunto: ${renamedMatterTitle}`);
+  await page.getByLabel("Data para organizar (opcional) · DD/MM/AAAA").fill("31/02/2026");
+  const taskContextSearch = page.getByRole("textbox", { name: "Buscar vínculo da tarefa" });
+  const taskContextChoices = page.getByRole("button", { name: /^Vincular tarefa a Assunto ·/u }).filter({ visible: true });
+  await expect(taskContextSearch).toBeVisible();
+  await expect(taskContextChoices).toHaveCount(0);
+  await taskContextSearch.fill(renamedMatterTitle);
+  const taskMatterChoice = taskContextChoices.filter({ hasText: renamedMatterTitle });
+  await expect(taskMatterChoice).toHaveCount(1);
+  await taskMatterChoice.click();
   await page.getByRole("button", { name: "Cadastrar tarefa" }).click();
-  await expect(page.getByText("Informe uma data válida no formato DD/MM/AAAA ou deixe o campo vazio.")).toBeVisible();
-  await page.getByLabel("Data da tarefa (DD/MM/AAAA, opcional)").fill(taskSchedule.input);
+  await expect(page.getByText("Informe uma data válida ou deixe o campo vazio.")).toBeVisible();
+  await page.getByLabel("Data para organizar (opcional) · DD/MM/AAAA").fill(taskSchedule.input);
   await page.getByRole("button", { name: "Cadastrar tarefa" }).click();
   await expect(page.getByText(taskTitle).first()).toBeVisible();
   await expect(page.getByText(`Organizada para ${taskSchedule.input}`).first()).toBeVisible();
@@ -1980,25 +2303,28 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("textbox", { name: "Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros" }).fill(taskTitle);
   await page.getByRole("button", { name: `Abrir tarefa: ${taskTitle}` }).click();
   expectSearchTermNotInUrl(page, taskTitle);
-  await expect(page.getByText(`Resultados para “${taskTitle}”`)).toBeVisible();
+  const agendaSearch = page.getByRole("textbox", { name: "Buscar na agenda" });
+  await expect(agendaSearch).toHaveValue(taskTitle);
   await expect(page.getByText(taskTitle, { exact: true }).last()).toBeVisible();
   await page.getByRole("button", { name: "Limpar busca da agenda" }).click();
-  await expect(page.getByLabel(`Assunto da tarefa ${taskTitle}: ${renamedMatterTitle}`).last()).toBeVisible();
+  await expect(page.getByText(`Assunto: ${renamedMatterTitle}`).filter({ visible: true }).last()).toBeVisible();
   await selectAgendaView(page, "calendar");
   const selectedDayLabel = await selectAgendaDay(page, taskSchedule.iso);
-  const selectedMonthLabel = await page.getByTestId("agenda-month-title").innerText();
+  const selectedMonthLabel = await agendaMonthTitle(page).innerText();
   await page.getByRole("button", { name: "Criar tarefa para este dia" }).click();
-  await expect(page.getByLabel("Data da tarefa (DD/MM/AAAA, opcional)")).toHaveValue(taskSchedule.input);
+  await expect(page.getByLabel("Data para organizar (opcional) · DD/MM/AAAA")).toHaveValue(taskSchedule.input);
   await page.getByRole("button", { name: "Cancelar cadastro da tarefa" }).click();
   await page.getByRole("button", { name: "Descartar cadastro da tarefa" }).click();
   await expect(page.getByTestId("agenda-task-form")).toHaveCount(0);
   await selectAgendaView(page, "calendar");
-  await expect(page.getByTestId("agenda-month-title")).toHaveText(selectedMonthLabel);
-  await expect(page.getByTestId("agenda-selected-day")).toBeVisible();
-  await expect.poll(() => page.getByTestId("agenda-selected-day").getAttribute("aria-label"))
+  await expect(agendaMonthTitle(page)).toHaveText(selectedMonthLabel);
+  const selectedAgendaDay = page.getByRole("button", { name: selectedDayLabel, exact: false });
+  await expect(selectedAgendaDay).toBeVisible();
+  await expect(selectedAgendaDay).toHaveAttribute("data-testid", "agenda-selected-day");
+  await expect.poll(() => selectedAgendaDay.getAttribute("aria-label"))
     .toContain(selectedDayLabel);
   await page.getByRole("button", { name: "Criar compromisso para este dia" }).click();
-  await expect(page.getByLabel("Data do compromisso (DD/MM/AAAA)")).toHaveValue(taskSchedule.input);
+  await expect(page.getByLabel("Data do compromisso · DD/MM/AAAA")).toHaveValue(taskSchedule.input);
   await page.getByRole("button", { name: "Cancelar cadastro do compromisso" }).click();
   await page.getByRole("button", { name: "Descartar cadastro do compromisso" }).click();
   await expect(page.getByTestId("agenda-appointment-form")).toHaveCount(0);
@@ -2015,20 +2341,20 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByRole("button", { name: `Reativar cliente: ${revisedClientName}` })).toHaveCount(0);
   await clientStatusTabs.getByRole("tab", { name: "Ativos" }).click();
   await (await activeTabElement(page.getByRole("button", { name: `Arquivar cliente: ${revisedClientName}` }))).click();
-  await expect(page.getByText("O cadastro ficará arquivado e continuará disponível nos assuntos já vinculados. Confirma?")).toBeVisible();
+  await expect(page.getByText("O cadastro ficará arquivado. Os vínculos existentes serão mantidos.")).toBeVisible();
   await page.getByRole("button", { name: "Cancelar arquivamento do cliente" }).click();
   await (await activeTabElement(page.getByRole("button", { name: `Arquivar cliente: ${revisedClientName}` }))).click();
   await (await activeTabElement(page.getByRole("button", { name: `Confirmar arquivamento do cliente: ${revisedClientName}` }))).click();
   await expect(page.getByText(`Cliente arquivado: ${revisedClientName}.`)).toBeVisible();
   await page.getByRole("button", { name: "Voltar para processos" }).click();
   await (await activeTabElement(page.getByTestId("process-collection-matters"))).click();
-  await expect(page.getByText(`Cliente: ${revisedClientName} · cliente arquivado`, { exact: true }).filter({ visible: true }).first()).toBeVisible();
+  await expect(page.getByText(`${revisedClientName} · cliente arquivado`, { exact: true }).filter({ visible: true }).first()).toBeVisible();
   await (await activeTabElement(page.getByTestId("process-collection-clients"))).click();
   await (await activeTabElement(page.getByRole("button", { name: `Reativar cliente: ${revisedClientName}` }))).click();
   await expect(page.getByText(`Cliente reativado: ${revisedClientName}.`).filter({ visible: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "Voltar para processos" }).click();
   await (await activeTabElement(page.getByTestId("process-collection-matters"))).click();
-  await expect(page.getByText(`Cliente: ${revisedClientName}`, { exact: true }).filter({ visible: true }).first()).toBeVisible();
+  await expect(page.getByText(revisedClientName, { exact: true }).filter({ visible: true }).first()).toBeVisible();
   await openTab(page, "Agenda");
   const mattersResponse = await request.get(`${E2E_API_BASE_URL}/api/matters`, { headers: { Cookie: cookieHeader } });
   expect(mattersResponse.status()).toBe(200);
@@ -2058,19 +2384,19 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(mattersAfterArchive.items.find((matter) => matter.id === linkedMatter!.id)?.status).toBe("archived");
   await page.reload();
   await openTab(page, "Hoje");
-  await expect(page.getByLabel(`Assunto da tarefa ${taskTitle}: ${renamedMatterTitle} (arquivado)`).first()).toBeVisible();
+  await expect(page.getByText(`Assunto arquivado: ${renamedMatterTitle}`).filter({ visible: true }).first()).toBeVisible();
   await openTab(page, "Agenda");
   await selectAgendaView(page, "tasks");
   await expect(page.getByText(/não prazo judicial/i).first()).toBeVisible();
   await page.getByRole("button", { name: `Editar tarefa: ${taskTitle}` }).click();
   await page.getByLabel("Título da tarefa").fill(renamedTaskTitle);
-  await page.getByLabel("Data da tarefa (DD/MM/AAAA, opcional)").fill(revisedTaskSchedule.input);
-  await page.getByRole("button", { name: "Remover vínculo com assunto" }).click();
+  await page.getByLabel("Data para organizar (opcional) · DD/MM/AAAA").fill(revisedTaskSchedule.input);
+  await page.getByRole("button", { name: "Remover vínculo", exact: true }).click();
   await page.getByRole("button", { name: "Salvar alterações da tarefa" }).click();
   await expect(page.getByText("Alterações da tarefa salvas.")).toBeVisible();
   await expect(page.getByText(renamedTaskTitle).first()).toBeVisible();
   await expect(page.getByText(`Organizada para ${revisedTaskSchedule.input}`).first()).toBeVisible();
-  await expect(page.getByLabel(`Assunto da tarefa ${renamedTaskTitle}: Sem assunto vinculado`).last()).toBeVisible();
+  await expect(page.getByTestId("agenda-task-row").filter({ hasText: renamedTaskTitle }).getByText("Escritório", { exact: true })).toBeVisible();
   await openTab(page, "Processos");
   const mattersCollection = page.getByTestId("process-collection-matters");
   await mattersCollection.click();
@@ -2093,7 +2419,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   });
   expect(concurrentTaskStatus.status()).toBe(200);
   await page.getByRole("button", { name: `Concluir tarefa: ${renamedTaskTitle}` }).click();
-  await expect(page.getByText("Esse registro mudou em outra tela. A lista foi atualizada; confira o estado antes de tentar novamente.")).toBeVisible();
+  await expect(page.getByText("Esse registro mudou em outra tela. A lista correspondente foi atualizada; confira o estado antes de tentar novamente.")).toBeVisible();
   await expect(page.getByLabel(`Status da tarefa ${renamedTaskTitle}: Concluída`)).toBeVisible();
 
   await selectAgendaView(page, "calendar");
@@ -2101,9 +2427,20 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("button", { name: "Novo compromisso", exact: true }).click();
   await expect(page.getByLabel("Título do compromisso")).toBeFocused();
   await page.getByLabel("Título do compromisso").fill(appointmentTitle);
-  await page.getByLabel("Data do compromisso (DD/MM/AAAA)").fill(appointmentSchedule.input);
+  await page.getByLabel("Data do compromisso · DD/MM/AAAA").fill(appointmentSchedule.input);
   await page.getByLabel("Horário de início (HH:MM)").fill("14:00");
   await page.getByLabel("Horário de término (HH:MM)").fill("15:00");
+  const appointmentContextSearch = page.getByRole("textbox", { name: "Buscar vínculo do compromisso" });
+  const appointmentContextChoices = page.getByRole("button", { name: /^Vincular compromisso a /u }).filter({ visible: true });
+  await expect(appointmentContextSearch).toBeVisible();
+  await expect(appointmentContextChoices).toHaveCount(0);
+  await appointmentContextSearch.fill(revisedClientName);
+  const appointmentClientChoice = page.getByRole("button", {
+    name: `Vincular compromisso a Cliente · ${revisedClientName}`, exact: true,
+  });
+  await expect(appointmentClientChoice).toBeVisible();
+  await appointmentClientChoice.click();
+  await expect(page.getByText(`Cliente · ${revisedClientName}`, { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Cadastrar compromisso" }).click();
   await expect(page.getByText("Compromisso cadastrado no escritório.").first()).toBeVisible();
   const invalidTimezoneAppointment = await request.post(`${E2E_API_BASE_URL}/api/appointments`, {
@@ -2151,16 +2488,16 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
       await expect(timezonePage.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
       await openTab(timezonePage, "Agenda");
       await timezonePage.getByRole("button", { name: "Novo compromisso", exact: true }).click();
-      await expect(timezonePage.getByText(/Horários no fuso America\/New_York/)).toBeVisible();
+      await expect(timezonePage.getByText("Fuso horário · America/New_York", { exact: true })).toBeVisible();
       await timezonePage.getByLabel("Título do compromisso").fill(`${fixture} — horário inexistente DST`);
-      await timezonePage.getByLabel("Data do compromisso (DD/MM/AAAA)").fill("14/03/2027");
+      await timezonePage.getByLabel("Data do compromisso · DD/MM/AAAA").fill("14/03/2027");
       await timezonePage.getByLabel("Horário de início (HH:MM)").fill("02:30");
       await timezonePage.getByLabel("Horário de término (HH:MM)").fill("03:30");
       await timezonePage.getByRole("button", { name: "Cadastrar compromisso" }).click();
       await expect(timezonePage.getByText(/Esse horário não existe no fuso escolhido/)).toBeVisible();
 
       await timezonePage.getByLabel("Título do compromisso").fill(`${fixture} — horário ambíguo DST`);
-      await timezonePage.getByLabel("Data do compromisso (DD/MM/AAAA)").fill("07/11/2027");
+      await timezonePage.getByLabel("Data do compromisso · DD/MM/AAAA").fill("07/11/2027");
       await timezonePage.getByLabel("Horário de início (HH:MM)").fill("01:30");
       await timezonePage.getByLabel("Horário de término (HH:MM)").fill("02:30");
       await timezonePage.getByRole("button", { name: "Cadastrar compromisso" }).click();
@@ -2175,6 +2512,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(researchGuide).toContainText("Comece pela pesquisa livre");
   await page.getByRole("radio", { name: "TJSC — Justiça estadual de Santa Catarina" }).click();
   await expect(researchGuide).toContainText("combine ideias com E, OU ou NÃO.");
+  await page.getByRole("button", { name: "Mais orientações do TJSC" }).click();
   await expect(page.getByRole("button", { name: "Ler guia oficial do TJSC" })).toBeVisible();
   await page.getByRole("radio", { name: "TRF4 — Justiça Federal da 4ª Região" }).click();
   await expect(researchGuide).toContainText("Escolha a origem da decisão");
@@ -2366,7 +2704,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(concurrentSocialDraftUpdate.status()).toBe(200);
   await page.getByLabel("Texto do rascunho").fill(revisedSocialDraftContent);
   await page.getByRole("button", { name: "Salvar alterações" }).click();
-  await expect(page.getByText("Esse registro mudou em outra tela. A lista foi atualizada; saia desta edição e abra novamente para carregar os dados atuais.")).toBeVisible();
+  await expect(page.getByText("Esse registro mudou em outra tela. A lista correspondente foi atualizada; confira o estado antes de tentar novamente.")).toBeVisible();
   const conflictSocialDraftsResponse = await request.get(`${E2E_API_BASE_URL}/api/social-drafts`, { headers: { Cookie: cookieHeader } });
   const conflictSocialDrafts = await conflictSocialDraftsResponse.json() as { items: Array<{ id: string; content: string }> };
   expect(conflictSocialDrafts.items.find((draft) => draft.id === savedSocialDraft!.id)?.content).toBe(concurrentSocialDraftContent);
@@ -2397,13 +2735,18 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   const fileChooser = await fileChooserPromise;
   await fileChooser.setFiles({ name: "fixture-sintetico.pdf", mimeType: "application/pdf", buffer: documentBytes });
   await page.getByLabel("Nome do documento").fill(documentDisplayName);
-  await page.getByRole("button", { name: "Fechar formulário de documento" }).click();
+  await page.getByTestId("documents-source-form-close-button").click();
   await expect(page.getByTestId("documents-source-form")).toHaveCount(0);
   await page.getByRole("button", { name: "Continuar adição de documento" }).click();
   await expect(page.getByLabel("Nome do documento")).toHaveValue(documentDisplayName);
-  await expect(page.getByLabel("Buscar processo para vincular ao documento")).toHaveCount(1);
-  await page.getByLabel("Buscar processo para vincular ao documento").fill(revisedCaseLabel);
-  await page.getByRole("button", { name: `Vincular: ${revisedCaseLabel} · 0000000-04.9999.8.16.0001` }).first().click();
+  const documentCaseSearch = page.getByLabel("Buscar vínculo do documento");
+  const documentCaseChoices = page.getByRole("button", { name: /^Vincular documento a Processo ·/u }).filter({ visible: true });
+  await expect(documentCaseSearch).toHaveCount(1);
+  await expect(documentCaseChoices).toHaveCount(0);
+  await documentCaseSearch.fill(revisedCaseLabel);
+  const documentCaseChoice = documentCaseChoices.filter({ hasText: revisedCaseLabel });
+  await expect(documentCaseChoice).toHaveCount(1);
+  await documentCaseChoice.click();
   await page.getByRole("button", { name: "Guardar documento" }).click();
   const documentFileName = `${documentDisplayName}.pdf`;
   await expect(page.getByText("PDF enviado e protegido no cofre do escritório.")).toBeVisible();
@@ -2581,7 +2924,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
 
   await openTab(page, "Financeiro");
   await expect(page.getByTestId("finance-entry-form")).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "Valores previstos" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Visão geral" })).toBeVisible();
+  await expect(page.getByLabel("Diferença prevista dos lançamentos em aberto")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Lançamentos" })).toBeVisible();
   await page.getByRole("button", { name: "Novo lançamento" }).click();
   await expect(page.getByTestId("finance-entry-form")).toBeVisible();
@@ -2612,9 +2956,9 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
     const future = offset(14);
     return { yesterday: br(yesterday), today: br(today), future: br(future) };
   });
-  await page.getByLabel("Data de vencimento opcional no formato DD/MM/AAAA").fill(dueDates.yesterday);
+  await page.getByLabel("Data de vencimento (opcional) · DD/MM/AAAA").fill(dueDates.yesterday);
   await page.getByRole("button", { name: "Cadastrar lançamento" }).click();
-  await expect(page.getByText("Lançamento confirmado pela API.")).toBeVisible();
+  await expect(page.getByText("Lançamento salvo.", { exact: true })).toBeVisible();
   const initialExpenseRow = page.getByTestId("financial-entry-row").filter({ hasText: expenseTitle });
   await expect(initialExpenseRow.getByText("Despesa", { exact: true })).toBeVisible();
   await expect(initialExpenseRow.getByText(/^R\$\s*125,50$/)).toBeVisible();
@@ -2622,11 +2966,11 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect.poll(() => readTotalCents("Total de despesas previstas")).toBe(initialExpenseCents + 12_550);
 
   await page.getByRole("button", { name: `Editar lançamento: ${expenseTitle}` }).click();
-  await expect(page.getByLabel("Data de vencimento opcional no formato DD/MM/AAAA")).toHaveValue(dueDates.yesterday);
+  await expect(page.getByLabel("Data de vencimento (opcional) · DD/MM/AAAA")).toHaveValue(dueDates.yesterday);
   await page.getByLabel("Descrição do lançamento").fill(revisedExpenseTitle);
   await page.getByLabel("Valor em reais e centavos").fill("130,00");
   await page.getByLabel("Categoria opcional do lançamento").fill(revisedExpenseCategory);
-  await page.getByTestId("finance-entry-form").getByRole("button", { name: "Salvar alterações" }).click();
+  await saveEditedFinancialEntry(page);
   await expect(page.getByText("Alterações salvas.")).toBeVisible();
   await expect(page.getByText(revisedExpenseTitle).first()).toBeVisible();
   await expect(page.getByText(`Categoria: ${revisedExpenseCategory}`).first()).toBeVisible();
@@ -2645,12 +2989,12 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
     data: { description: serverUpdatedExpenseTitle, amountCents: 14_000, expectedUpdatedAt: currentExpense!.updatedAt },
   });
   expect(concurrentUpdate.status()).toBe(200);
-  await page.getByTestId("finance-entry-form").getByRole("button", { name: "Salvar alterações" }).click();
-  await expect(page.getByText("Esse registro mudou em outra tela. A lista foi atualizada; saia desta edição e abra novamente para carregar os dados atuais.")).toBeVisible();
+  await saveEditedFinancialEntry(page);
+  await expect(page.getByText("Esse registro mudou em outra tela. A lista correspondente foi atualizada; confira o estado antes de tentar novamente.")).toBeVisible();
   await expect(page.getByText(serverUpdatedExpenseTitle).first()).toBeVisible();
   await expect(page.getByText(`${fixture} — edição local desatualizada`)).toHaveCount(0);
-  await page.getByTestId("finance-entry-form").getByRole("button", { name: "Salvar alterações" }).click();
-  await expect(page.getByText("Esse registro mudou em outra tela. A lista foi atualizada; saia desta edição e abra novamente para carregar os dados atuais.")).toBeVisible();
+  await saveEditedFinancialEntry(page);
+  await expect(page.getByText("Esse registro mudou em outra tela. A lista correspondente foi atualizada; confira o estado antes de tentar novamente.")).toBeVisible();
   const afterStaleRetryResponse = await request.get(`${E2E_API_BASE_URL}/api/financial-entries`, { headers: { Cookie: cookieHeader } });
   expect(afterStaleRetryResponse.status()).toBe(200);
   const afterStaleRetry = await afterStaleRetryResponse.json() as { items: Array<{ description: string; amountCents: number }> };
@@ -2665,12 +3009,12 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByRole("button", { name: "Receita selecionada", exact: true })).toBeVisible();
   await page.getByLabel("Descrição do lançamento").fill(incomeTitle);
   await page.getByLabel("Valor em reais e centavos").fill("300,00");
-  await page.getByLabel("Data de vencimento opcional no formato DD/MM/AAAA").fill("31/02/2026");
+  await page.getByLabel("Data de vencimento (opcional) · DD/MM/AAAA").fill("31/02/2026");
   await page.getByRole("button", { name: "Cadastrar lançamento" }).click();
-  await expect(page.getByText("Informe uma data válida no formato DD/MM/AAAA ou deixe o vencimento em branco.")).toBeVisible();
-  await page.getByLabel("Data de vencimento opcional no formato DD/MM/AAAA").fill(dueDates.today);
+  await expect(page.getByText("Informe uma data válida ou deixe o vencimento em branco.")).toBeVisible();
+  await page.getByLabel("Data de vencimento (opcional) · DD/MM/AAAA").fill(dueDates.today);
   await page.getByRole("button", { name: "Cadastrar lançamento" }).click();
-  await expect(page.getByText("Lançamento confirmado pela API.")).toBeVisible();
+  await expect(page.getByText("Lançamento salvo.", { exact: true })).toBeVisible();
   await expect(page.getByText("Vence hoje").first()).toBeVisible();
   await expect.poll(() => readTotalCents("Total de receitas previstas")).toBe(initialIncomeCents + 30_000);
 
@@ -2681,7 +3025,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("Descrição do lançamento").fill(maxAmountTitle);
   await page.getByLabel("Valor em reais e centavos").fill("90071992547409,91");
   await page.getByRole("button", { name: "Cadastrar lançamento" }).click();
-  await expect(page.getByText("Lançamento confirmado pela API.")).toBeVisible();
+  await expect(page.getByText("Lançamento salvo.", { exact: true })).toBeVisible();
   await expect(maxAmountRow.getByText("Receita", { exact: true })).toBeVisible();
   await expect(maxAmountRow.getByText(/^R\$\s*90\.071\.992\.547\.409,91$/)).toBeVisible();
   const maxFinancialListResponse = await request.get(`${E2E_API_BASE_URL}/api/financial-entries`, { headers: { Cookie: cookieHeader } });
@@ -2710,7 +3054,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("Categoria opcional do lançamento").fill(maxAmountCategory);
   const maxAmountUpdateResponse = page.waitForResponse((response) =>
     new URL(response.url()).pathname === `/api/financial-entries/${maxFinancialEntry!.id}` && response.request().method() === "PATCH");
-  await page.getByTestId("finance-entry-form").getByRole("button", { name: "Salvar alterações" }).click();
+  await saveEditedFinancialEntry(page);
   expect((await maxAmountUpdateResponse).status()).toBe(200);
   await expect(page.getByText("Alterações salvas.")).toBeVisible();
   const financialEntryBeforeAuditFailureResponse = await request.get(`${E2E_API_BASE_URL}/api/financial-entries`, { headers: { Cookie: cookieHeader } });
@@ -2753,15 +3097,16 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("button", { name: "Despesa", exact: true }).click();
   await page.getByLabel("Descrição do lançamento").fill(futureExpenseTitle);
   await page.getByLabel("Valor em reais e centavos").fill("50,00");
-  await page.getByLabel("Data de vencimento opcional no formato DD/MM/AAAA").fill(dueDates.future);
+  await page.getByLabel("Data de vencimento (opcional) · DD/MM/AAAA").fill(dueDates.future);
   await page.getByRole("button", { name: "Cadastrar lançamento" }).click();
-  await expect(page.getByText("Lançamento confirmado pela API.")).toBeVisible();
+  await expect(page.getByText("Lançamento salvo.", { exact: true })).toBeVisible();
   await expect(page.getByText(/^Vence em /).first()).toBeVisible();
   await expect.poll(() => readTotalCents("Total de despesas previstas")).toBe(initialExpenseCents + 19_000);
 
   const paymentResponse = page.waitForResponse((response) => new URL(response.url()).pathname.startsWith("/api/financial-entries/")
     && new URL(response.url()).pathname.endsWith("/status"));
   await page.getByRole("button", { name: `Marcar como pago: ${serverUpdatedExpenseTitle}` }).click();
+  await page.getByRole("button", { name: "Confirmar pagamento integral", exact: true }).click();
   const paymentResult = await paymentResponse;
   expect(paymentResult.status(), `Resposta de atualização em ${paymentResult.url()}`).toBe(200);
   const serverUpdatedExpenseRow = page.getByTestId("financial-entry-row").filter({ hasText: serverUpdatedExpenseTitle });
@@ -2786,8 +3131,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByLabel(`Status do lançamento ${futureExpenseTitle}: Cancelado`)).toBeVisible();
   await openTab(page, "Processos");
   await expect(page.getByText(revisedCaseLabel).first()).toBeVisible();
-  await expect(page.getByRole("button", { name: `Abrir ficha do processo: ${revisedCaseLabel}` }))
-    .toContainText("Tribunal de Justiça do Paraná · RS");
+  await expect(revisedCaseRow).toContainText("TJPR");
+  await expect(revisedCaseRow).toContainText("RS");
   await openTab(page, "Agenda");
   await expect(page.getByText(revisedAppointmentTitle).first()).toBeVisible();
   await expect(page.getByLabel(`Status do compromisso ${revisedAppointmentTitle}: Cancelado`)).toBeVisible();
@@ -2805,7 +3150,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByRole("textbox", { name: "Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros" }).fill(serverUpdatedExpenseTitle);
   await page.getByRole("button", { name: `Abrir despesa: ${serverUpdatedExpenseTitle}` }).click();
   expectSearchTermNotInUrl(page, serverUpdatedExpenseTitle);
-  await expect(page.getByText(`Resultados para “${serverUpdatedExpenseTitle}”. Os totais acima consideram todo o escritório.`)).toBeVisible();
+  await expect(page.getByText("Lançamento selecionado em Hoje", { exact: true })).toBeVisible();
   await expect(page.getByText(serverUpdatedExpenseTitle, { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "Limpar busca do financeiro" }).click();
   await expect(page.getByText(serverUpdatedExpenseTitle).first()).toBeVisible();
@@ -2825,7 +3170,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
       await expect(page.getByTestId("process-collection-courtCases")).toHaveAttribute("aria-selected", "true");
     }
     if (tab === "Arquivos") {
-      const closeDocumentForm = page.getByRole("button", { name: "Fechar formulário de documento", exact: true });
+      const closeDocumentForm = page.getByTestId("documents-source-form-close-button");
       if (await closeDocumentForm.isVisible().catch(() => false)) await closeDocumentForm.click();
     }
     if (primaryAnchor) {

@@ -1,9 +1,12 @@
+import { agendaFrom, foldedField, searchNeedle, workspaceSearch } from "./workspace-search";
 import { expo } from "@better-auth/expo";
 import { betterAuth } from "better-auth";
 import { twoFactor } from "better-auth/plugins";
 import { z } from "zod";
 import {
+  AgendaWindowRequestSchema, AgendaWindowSchema, OpaqueIdSchema,
   ClientCreateSchema,
+  ClientOverviewSchema, ClientOverviewGroupSchema,
   ClientSchema,
   ClientUpdateSchema,
   CloudDriveFilesResponseSchema,
@@ -23,6 +26,8 @@ import {
   CourtMovementSchema,
   CourtMovementsResponseSchema,
   DjenDiscoveryRequestSchema,
+  DjenRecipientLookupSchema,
+  DjenRecipientLookupResponseSchema,
   DjenDiscoveryResponseSchema,
   ProfessionalOabPreferenceSchema,
   AppointmentCreateSchema,
@@ -30,6 +35,11 @@ import {
   AppointmentUpdateSchema,
   CourtCaseCursorSchema,
   CourtCaseCreateSchema,
+  CourtCaseScopeSchema,
+  OfficeMemberSchema,
+  OfficeMembersResponseSchema,
+  CourtCaseAssignmentSchema,
+  CourtCaseAssignmentsUpdateSchema,
   CourtCaseDiscoveryDismissSchema,
   CourtCaseDiscoveryListResponseSchema,
   CourtCaseDiscoverySchema,
@@ -44,8 +54,16 @@ import {
   CourtCaseUpdateSchema,
   ExpectedUpdatedAtSchema,
   FinancialEntryCreateSchema,
+  FinancialEntryCursorSchema,
+  FinancialEntryListResponseSchema,
+  FinancialEntryPageSize,
   FinancialEntrySchema,
   FinancialEntryUpdateSchema,
+  FinancialSummarySchema,
+  HonorariumPlanCreateSchema,
+  HonorariumPlansResponseSchema,
+  HonorariumInstallmentUpdateSchema,
+  HonorariumPlanSchema,
   GuidedTourProgressSchema,
   GuidedTourProgressUpdateSchema,
   IntegrationSettingsSchema,
@@ -78,7 +96,7 @@ import {
   TaskRecordSchema,
   TaskUpdateSchema,
 } from "../../../packages/contracts/src/index";
-import { discoverDjenCases, djenCertificateUrl, DjenProviderError, fetchDjenPublications, type DjenEnvironment } from "./providers/djen";
+import { discoverDjenCases, djenCertificateUrl, DjenProviderError, fetchDjenPublications, fetchDjenRecipients, type DjenEnvironment } from "./providers/djen";
 import { handleDocuments, importPdfIntoVault } from "./documents";
 import { createOfficeDataExport } from "./data-export";
 import { apiRateLimitPolicies, consumeD1RateLimit } from "./rate-limit";
@@ -86,6 +104,7 @@ import { djenExternalProviderEnabled, djenGate } from "./providers/djen-gate";
 import { DataJudProviderError, dataJudTribunalCodes, fetchDataJudMovements } from "./providers/datajud";
 import { localPollingClock, pollingWindow, scheduleFromRow, weekdaysMask } from "./court-polling-schedule";
 import { courtJobSample, monitorCourtJob, recentCourtJobEvents } from "./court-job-events";
+import { projectMonthlyInstallments, saoPauloDateOnly } from "./honorarium-projection";
 
 type Bindings = Env & {
   AUTH_BASE_URL: string;
@@ -1547,7 +1566,7 @@ async function importCloudDriveFile(request: Request, env: Bindings, auth: Tenan
   }
   const parsed = CloudDriveImportSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request" }, 400);
-  const { fileId, caseId = null } = parsed.data;
+  const { fileId, caseId = null, matterId, clientId, displayName } = parsed.data;
   if (provider === "google_drive" && !/^[A-Za-z0-9_-]{1,512}$/.test(fileId)) return jsonResponse({ error: "invalid_file_id" }, 400);
   if (provider === "microsoft_graph" && !/^[A-Za-z0-9!._-]{1,512}$/.test(fileId)) return jsonResponse({ error: "invalid_file_id" }, 400);
 
@@ -1636,7 +1655,7 @@ async function importCloudDriveFile(request: Request, env: Bindings, auth: Tenan
     const bytes = await readProviderBytes(download, 10 * 1024 * 1024);
     if (bytes === "too_large") return jsonResponse({ error: "document_too_large" }, 413);
     if (bytes.byteLength < 5 || new TextDecoder().decode(bytes.subarray(0, 5)) !== "%PDF-") return jsonResponse({ error: "pdf_signature_invalid" }, 415);
-    return importPdfIntoVault(request, env, auth, { bytes, fileName: name, caseId });
+    return importPdfIntoVault(request, env, auth, { bytes, fileName: name, displayName, caseId, matterId, clientId });
   } catch (error) {
     return integrationRefreshError(error) ?? jsonResponse({ error: "drive_provider_unavailable" }, 502);
   }
@@ -1759,7 +1778,9 @@ async function courtCaseNotes(request: Request, env: Bindings, auth: TenantSessi
   }
 }
 
-async function readCourtPublications(env: Bindings, auth: CourtActor, caseId: string, cursorValue: string | null = null, orderByEvent = false, includeDetails = false): Promise<Response> {
+const pendingReviewPredicate = "p.source_environment='production' AND COALESCE(r.status,'pending')='pending'";
+
+async function readCourtPublications(env: Bindings, auth: CourtActor, caseId: string, cursorValue: string | null = null, orderByEvent = false, includeDetails = false, originTaskId: string | null = null, pendingOnly = false): Promise<Response> {
   const dateColumn = orderByEvent ? "COALESCE(p.available_on, '')" : "p.first_seen_at";
   const cursorDateKey = orderByEvent ? "availableOn" : "firstSeenAt";
   const cursorDateSchema = orderByEvent ? z.string().regex(/^(?:\d{4}-\d{2}-\d{2})?$/) : z.string().datetime({ offset: true });
@@ -1799,8 +1820,16 @@ async function readCourtPublications(env: Bindings, auth: CourtActor, caseId: st
         AND t.deadline_publication_hash = p.source_hash AND t.deleted_at IS NULL
       WHERE p.tenant_id = ?1 AND p.case_id = ?2
         AND (?3 IS NULL OR ${dateColumn} < ?3 OR (${dateColumn} = ?3 AND p.source_hash < ?4))
+        ${pendingOnly ? "AND " + pendingReviewPredicate : ""}
+        AND (?5 IS NULL OR EXISTS (
+          SELECT 1 FROM tasks origin WHERE origin.tenant_id=p.tenant_id AND origin.task_id=?5
+            AND origin.deleted_at IS NULL AND (
+              (origin.deadline_case_id=p.case_id AND origin.deadline_publication_hash=p.source_hash)
+              OR (origin.origin_case_id=p.case_id AND origin.origin_hash=p.source_hash)
+            )
+        ))
       ORDER BY ${dateColumn} DESC, p.source_hash DESC LIMIT 101`)
-      .bind(auth.tenant.id, caseId, cursor?.date ?? null, cursor?.hash ?? null).all<CourtPublicationRow>(),
+      .bind(auth.tenant.id, caseId, cursor?.date ?? null, cursor?.hash ?? null, originTaskId).all<CourtPublicationRow>(),
     env.DB.prepare("SELECT status, source_environment, checked_at, returned_count, warning_code FROM court_publication_syncs WHERE tenant_id = ?1 AND case_id = ?2")
       .bind(auth.tenant.id, caseId).first<CourtPublicationSyncRow>(),
   ]);
@@ -2250,6 +2279,33 @@ async function runScheduledCourtPolling(env: Bindings): Promise<void> {
   }
 }
 
+async function lookupDjenRecipients(request: Request, env: Bindings): Promise<Response> {
+  const environment = djenEnvironment(env);
+  if (!environment || !djenExternalProviderEnabled(env.DJEN_ENABLED, env.DJEN_SCHEMA_VERIFIED) || env.DJEN_TEST_FIXTURES === "true") {
+    return jsonResponse({ error: "djen_disabled" }, 503);
+  }
+  const parsed = DjenRecipientLookupSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "process_number_required" }, 422);
+  const throttled = (seconds: number) => jsonResponse(
+    { error: "djen_rate_limited", retryAfterSeconds: seconds }, 429, { "Retry-After": String(seconds) },
+  );
+  const blockedFor = await acquireCourtProviderSlot(env, new Date().toISOString());
+  if (blockedFor !== null) return throttled(blockedFor);
+  try {
+    const { caseNumber, page } = parsed.data;
+    const result = await fetchDjenRecipients(caseNumber, page, environment, courtQueryUserAgent(request));
+    if (result.remainingRequests === 0) await extendCourtProviderPause(env, 60);
+    return jsonResponse(DjenRecipientLookupResponseSchema.parse({ recipients: result.recipients, hasMore: result.hasMore }), 200);
+  } catch (error) {
+    if (error instanceof DjenProviderError && error.code === "rate_limited") {
+      const wait = Math.max(10, error.retryAfterSeconds ?? 60);
+      await extendCourtProviderPause(env, wait);
+      return throttled(wait);
+    }
+    return jsonResponse({ error: error instanceof DjenProviderError ? `djen_${error.code}` : "djen_source_unavailable" }, 502);
+  }
+}
+
 async function searchDjenCasesByOab(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
   const localFixture = env.DJEN_TEST_FIXTURES === "true";
   const gate = djenGate({
@@ -2420,11 +2476,21 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
   const parsed = CourtCaseDiscoveryResolveSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
   const input = parsed.data;
+  if (input.assignment && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
   const discovery = await env.DB.prepare(`SELECT * FROM court_case_discoveries
     WHERE tenant_id = ?1 AND discovery_id = ?2 AND status = 'pending'`)
     .bind(auth.tenant.id, discoveryId).first<Record<string, unknown>>();
   if (!discovery) return jsonResponse({ error: "not_found" }, 404);
   if (discovery.updated_at !== input.expectedUpdatedAt) return jsonResponse({ error: "conflict" }, 409);
+  if (input.assignment) {
+    const assignedIds = [...(input.assignment.leadUserId ? [input.assignment.leadUserId] : []), ...input.assignment.collaboratorUserIds];
+    if (assignedIds.length) {
+      const placeholders = assignedIds.map((_, index) => `?${index + 2}`).join(", ");
+      const members = await env.DB.prepare(`SELECT COUNT(*) AS count FROM tenant_memberships
+        WHERE tenant_id = ?1 AND user_id IN (${placeholders})`).bind(auth.tenant.id, ...assignedIds).first<{ count: number }>();
+      if (Number(members?.count ?? 0) !== assignedIds.length) return jsonResponse({ error: "invalid_assignment_member" }, 400);
+    }
+  }
 
   const existing = await env.DB.prepare(`SELECT c.case_id, c.status, c.updated_at, c.matter_id,
       COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
@@ -2481,8 +2547,10 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
   if (newClientId && input.newClientName) {
     statements.push(env.DB.prepare(`INSERT INTO clients (tenant_id, client_id, display_name, email, phone, status, created_at, updated_at, created_by_user_id, updated_by_user_id)
       SELECT ?1, ?2, ?3, NULL, NULL, 'active', ?4, ?4, ?5, ?5 WHERE EXISTS
-        (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)`)
-      .bind(auth.tenant.id, newClientId, input.newClientName, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+        (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)
+        ${existing ? "AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?8 AND updated_at = ?9 AND status = 'active' AND deleted_at IS NULL)" : ""}`)
+      .bind(auth.tenant.id, newClientId, input.newClientName, now, auth.user.id, discoveryId, input.expectedUpdatedAt,
+        ...(existing ? [existing.case_id, existing.updated_at] : [])));
     statements.push(env.DB.prepare(`INSERT INTO client_audit_events (tenant_id, event_id, client_id, actor_user_id, action, created_at, request_id, metadata)
       SELECT ?1, ?2, ?3, ?4, 'created', ?5, ?6, '{"source":"oab_triage"}' WHERE changes() = 1 AND EXISTS
         (SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?3 AND created_at = ?5)`)
@@ -2491,8 +2559,10 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
   if (newMatterId && input.newMatterTitle && selectedClientId) {
     statements.push(env.DB.prepare(`INSERT INTO matters (tenant_id, matter_id, title, description, status, created_at, updated_at, created_by_user_id, updated_by_user_id)
       SELECT ?1, ?2, ?3, NULL, 'active', ?4, ?4, ?5, ?5 WHERE EXISTS (
-        SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)`)
-      .bind(auth.tenant.id, newMatterId, input.newMatterTitle, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+        SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)
+        ${existing ? "AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?8 AND updated_at = ?9 AND status = 'active' AND deleted_at IS NULL)" : ""}`)
+      .bind(auth.tenant.id, newMatterId, input.newMatterTitle, now, auth.user.id, discoveryId, input.expectedUpdatedAt,
+        ...(existing ? [existing.case_id, existing.updated_at] : [])));
     statements.push(env.DB.prepare(`INSERT INTO matter_clients (tenant_id, matter_id, client_id, created_at)
       SELECT ?1, ?2, ?3, ?4 WHERE changes() = 1 AND EXISTS (SELECT 1 FROM clients WHERE tenant_id = ?1 AND client_id = ?3 AND status = 'active')`)
       .bind(auth.tenant.id, newMatterId, selectedClientId, now));
@@ -2504,7 +2574,7 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
 
   let caseUpdateIndex = -1;
   if (existing) {
-    const needsCaseUpdate = matterToLink !== existingMatterId || effectiveClientId !== existing.linked_client_id;
+    const needsCaseUpdate = matterToLink !== existingMatterId || effectiveClientId !== existing.linked_client_id || Boolean(input.assignment);
     if (needsCaseUpdate) {
       caseUpdateIndex = statements.length;
       statements.push(env.DB.prepare(`UPDATE court_cases SET matter_id = ?1, updated_at = ?2, updated_by_user_id = ?3
@@ -2525,8 +2595,39 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
     statements.push(env.DB.prepare(`INSERT INTO court_case_clients (tenant_id, case_id, client_id, created_at, created_by_user_id)
       SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND status = 'active' AND deleted_at IS NULL)
         AND EXISTS (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)
+        AND (?8 IS NULL OR EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?8 AND updated_by_user_id = ?5))
       ON CONFLICT (tenant_id, case_id) DO UPDATE SET client_id = excluded.client_id, created_at = excluded.created_at, created_by_user_id = excluded.created_by_user_id`)
-      .bind(auth.tenant.id, caseId, effectiveClientId, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+      .bind(auth.tenant.id, caseId, effectiveClientId, now, auth.user.id, discoveryId, input.expectedUpdatedAt, caseUpdateIndex >= 0 ? now : null));
+  }
+
+  if (input.assignment) {
+    if (existing) statements.push(env.DB.prepare(`DELETE FROM court_case_assignments WHERE tenant_id = ?1 AND case_id = ?2
+      AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?3 AND updated_by_user_id = ?4)
+      AND EXISTS (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?5 AND status = 'pending' AND updated_at = ?6)`)
+      .bind(auth.tenant.id, caseId, now, auth.user.id, discoveryId, input.expectedUpdatedAt));
+    if (input.assignment.leadUserId) statements.push(env.DB.prepare(`INSERT INTO court_case_assignments
+        (tenant_id, case_id, user_id, role, assigned_by_user_id, created_at, updated_at)
+        SELECT ?1, ?2, ?3, 'lead', ?4, ?5, ?5 WHERE EXISTS
+          (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?5 AND updated_by_user_id = ?4)
+          AND EXISTS (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)
+          AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)`)
+      .bind(auth.tenant.id, caseId, input.assignment.leadUserId, auth.user.id, now, discoveryId, input.expectedUpdatedAt));
+    for (const userId of input.assignment.collaboratorUserIds) statements.push(env.DB.prepare(`INSERT INTO court_case_assignments
+        (tenant_id, case_id, user_id, role, assigned_by_user_id, created_at, updated_at)
+        SELECT ?1, ?2, ?3, 'collaborator', ?4, ?5, ?5 WHERE EXISTS
+          (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?5 AND updated_by_user_id = ?4)
+          AND EXISTS (SELECT 1 FROM court_case_discoveries WHERE tenant_id = ?1 AND discovery_id = ?6 AND status = 'pending' AND updated_at = ?7)
+          AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)`)
+      .bind(auth.tenant.id, caseId, userId, auth.user.id, now, discoveryId, input.expectedUpdatedAt));
+    statements.push(env.DB.prepare(`INSERT INTO court_case_assignment_audit_events
+        (tenant_id, event_id, case_id, actor_user_id, action, created_at, request_id, metadata)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS
+          (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?3 AND updated_at = ?6 AND updated_by_user_id = ?4)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), caseId, auth.user.id, existing ? "replaced" : "created", now,
+        request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({
+          leadCount: Number(Boolean(input.assignment.leadUserId)), collaboratorCount: input.assignment.collaboratorUserIds.length,
+          leadUserId: input.assignment.leadUserId, collaboratorUserIds: input.assignment.collaboratorUserIds,
+        })));
   }
 
   if (caseUpdateIndex >= 0) {
@@ -2537,11 +2638,16 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
       .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, caseId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ source: "oab_triage", clientLinked: Boolean(effectiveClientId), matterLinked: Boolean(matterToLink) })));
   }
 
+  const candidateCaseVersionGuard = caseUpdateIndex >= 0
+    ? "AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?4 AND case_id = ?1 AND status = 'active' AND deleted_at IS NULL AND updated_at = ?7 AND updated_by_user_id = ?3)"
+    : "AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?4 AND case_id = ?1 AND status = 'active' AND deleted_at IS NULL)";
   const candidateUpdateIndex = statements.length;
   statements.push(env.DB.prepare(`UPDATE court_case_discoveries SET status = 'linked', linked_case_id = ?1, updated_at = ?2, updated_by_user_id = ?3
     WHERE tenant_id = ?4 AND discovery_id = ?5 AND status = 'pending' AND updated_at = ?6
-      AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?4 AND case_id = ?1 AND status = 'active' AND deleted_at IS NULL)`)
-    .bind(caseId, now, auth.user.id, auth.tenant.id, discoveryId, input.expectedUpdatedAt));
+      ${candidateCaseVersionGuard}`)
+    .bind(...(caseUpdateIndex >= 0
+      ? [caseId, now, auth.user.id, auth.tenant.id, discoveryId, input.expectedUpdatedAt, now]
+      : [caseId, now, auth.user.id, auth.tenant.id, discoveryId, input.expectedUpdatedAt])));
   try {
     const results = await env.DB.batch(statements);
     if ((results[candidateUpdateIndex]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "conflict" }, 409);
@@ -2557,7 +2663,7 @@ async function resolveCourtCaseDiscovery(request: Request, env: Bindings, auth: 
       LEFT JOIN court_cases c ON c.tenant_id = d.tenant_id AND c.deleted_at IS NULL
         AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(c.case_number, ''), '.', ''), '-', ''), '/', ''), ' ', '') = d.case_number
       WHERE d.tenant_id = ?1 AND d.discovery_id = ?2`).bind(auth.tenant.id, discoveryId).first<Record<string, unknown>>(),
-    courtCaseRow(env, auth.tenant.id, caseId),
+    courtCaseRow(env, auth.tenant.id, caseId, auth.user.id),
   ]);
   if (!discoveryRow || !caseRow) return jsonResponse({ error: "write_failed" }, 500);
   const resolvedClientId = effectiveClientId ?? (caseRow.linked_client_id as string | null) ?? null;
@@ -2746,6 +2852,71 @@ async function syncCourtPublications(request: Request | null, env: Bindings, aut
   return readCourtPublications(env, auth, caseId, null, query.get("order") === "event", query.get("details") === "1");
 }
 
+async function clientOverview(env: Bindings, auth: TenantSession, clientId: string, request: Request) {
+  const params = new URL(request.url).searchParams;
+  const section = params.get("section");
+  const offset = Number(params.get("offset") ?? "0");
+  if ([...params.keys()].some(key => key !== "section" && key !== "offset")
+    || params.getAll("section").length > 1 || params.getAll("offset").length > 1
+    || (!section && params.has("offset")) || (section !== null && !["matters", "cases", "tasks", "appointments"].includes(section))
+    || !Number.isSafeInteger(offset) || offset < 0) return jsonResponse({ error: "invalid_query" }, 400);
+  const tenant = auth.tenant.id;
+  const query = (sql: string) => env.DB.prepare(sql).bind(tenant, clientId, offset);
+  const now = new Date().toISOString();
+  const clientQuery = env.DB.prepare("SELECT * FROM clients WHERE tenant_id=?1 AND client_id=?2").bind(tenant, clientId);
+  const queries = {
+    matters: query(`SELECT m.matter_id AS id, m.title, m.status,
+      count(*) OVER () AS total, sum(m.status='active') OVER () AS active
+      FROM matter_clients mc JOIN matters m ON m.tenant_id=mc.tenant_id AND m.matter_id=mc.matter_id
+      WHERE mc.tenant_id=?1 AND mc.client_id=?2 AND m.deleted_at IS NULL
+      ORDER BY m.status, m.updated_at DESC, m.matter_id LIMIT 20 OFFSET ?3`),
+    cases: query(`SELECT c.case_id AS id, COALESCE(NULLIF(c.label,''),c.case_number,c.court_name) AS title,
+      CASE WHEN c.case_number IS NOT NULL AND c.label IS NOT NULL THEN c.case_number || ' · ' || c.court_name ELSE c.court_name END AS detail,
+      c.status, count(*) OVER () AS total, sum(c.status='active') OVER () AS active
+      FROM court_cases c
+      LEFT JOIN court_case_clients cc ON cc.tenant_id=c.tenant_id AND cc.case_id=c.case_id
+      LEFT JOIN matter_clients mc ON mc.tenant_id=c.tenant_id AND mc.matter_id=c.matter_id
+      WHERE c.tenant_id=?1 AND COALESCE(cc.client_id,mc.client_id)=?2 AND c.deleted_at IS NULL
+      ORDER BY c.status, c.updated_at DESC, c.case_id LIMIT 20 OFFSET ?3`),
+    tasks: query(`SELECT t.task_id AS id, t.title, t.scheduled_on AS date,
+      COALESCE(c.label, c.case_number, m.title) AS detail,
+      count(*) OVER () AS total, count(*) OVER () AS active
+      ${agendaFrom("task")}
+      WHERE t.tenant_id=?1 AND cl.client_id=?2 AND t.deleted_at IS NULL
+        AND t.status IN ('todo','in_progress')
+      ORDER BY t.scheduled_on IS NULL, t.scheduled_on, t.task_time, t.task_id LIMIT 20 OFFSET ?3`),
+    appointments: env.DB.prepare(`SELECT t.appointment_id AS id, t.title, t.starts_at AS date,
+      t.location AS detail, count(*) OVER () AS total, count(*) OVER () AS active
+      ${agendaFrom("appointment")}
+      WHERE t.tenant_id=?1 AND cl.client_id=?2 AND t.deleted_at IS NULL
+        AND t.status='scheduled' AND t.ends_at>?3
+      ORDER BY t.starts_at, t.appointment_id LIMIT 20 OFFSET ?4`).bind(tenant, clientId, now, offset),
+  };
+  const group = (result: D1Result<Record<string, unknown>> | undefined) => ({
+    items: (result?.results ?? []).map(item => ({
+      id: item.id, title: item.title, detail: item.detail ?? null, date: item.date ?? null,
+      archived: item.status === "archived",
+    })),
+    total: result?.results[0]?.total ?? 0, active: result?.results[0]?.active ?? 0,
+  });
+  if (section) {
+    const [client, page] = await env.DB.batch<Record<string, unknown>>([
+      clientQuery, queries[section as keyof typeof queries],
+    ]);
+    if (!client?.results.length) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ item: ClientOverviewGroupSchema.parse(group(page)) }, 200);
+  }
+  const [client, matters, cases, tasks, appointments] = await env.DB.batch<Record<string, unknown>>([
+    clientQuery, queries.matters, queries.cases, queries.tasks, queries.appointments,
+  ]);
+  const row = client?.results[0];
+  if (!row) return jsonResponse({ error: "not_found" }, 404);
+  return jsonResponse({ item: ClientOverviewSchema.parse({
+    client: clientFromRow(row), matters: group(matters), cases: group(cases),
+    tasks: group(tasks), appointments: group(appointments),
+  }) }, 200);
+}
+
 async function clients(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
   if (request.method === "GET") {
     const rows = await env.DB.prepare("SELECT * FROM clients WHERE tenant_id = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 100")
@@ -2898,7 +3069,7 @@ const statusTransitions = {
   court_case: { active: ["archived"], archived: ["active"] },
   task: { todo: ["done", "in_progress"], in_progress: ["todo"], done: ["todo"], cancelled: ["todo", "in_progress"] },
   appointment: { cancelled: ["scheduled"] },
-  financial_entry: { paid: ["planned"], cancelled: ["planned"] },
+  financial_entry: { planned: ["paid"], paid: ["planned"], cancelled: ["planned"] },
 } as const;
 
 function validTimezone(value: string | null | undefined): boolean {
@@ -2906,18 +3077,220 @@ function validTimezone(value: string | null | undefined): boolean {
   try { new Intl.DateTimeFormat("en-US", { timeZone: value }); return true; } catch { return false; }
 }
 
+function encodeFinancialEntryCursor(cursor: z.infer<typeof FinancialEntryCursorSchema>): string {
+  return btoa(JSON.stringify(cursor)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodeFinancialEntryCursor(value: string): z.infer<typeof FinancialEntryCursorSchema> | null {
+  if (value.length > 512 || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  try {
+    const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+    const parsed = FinancialEntryCursorSchema.safeParse(JSON.parse(atob(padded)));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function listFinancialEntries(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, OPTIONS" });
+  const params = new URL(request.url).searchParams;
+  if ([...params.keys()].some((key) => !["clientId", "caseId", "entryId", "cursor"].includes(key))
+    || ["clientId", "caseId", "entryId", "cursor"].some((key) => params.getAll(key).length > 1)) {
+    return jsonResponse({ error: "invalid_query" }, 400);
+  }
+  const clientId = params.get("clientId");
+  const caseId = params.get("caseId");
+  const entryId = params.get("entryId");
+  if (entryId !== null && (!OpaqueIdSchema.safeParse(entryId).success || params.has("cursor"))) return jsonResponse({ error: "invalid_query" }, 400);
+  const cursorValue = params.get("cursor");
+  if ((clientId !== null && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(clientId))
+    || (caseId !== null && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId))
+    || (params.has("cursor") && !cursorValue)) {
+    return jsonResponse({ error: "invalid_query" }, 400);
+  }
+  const cursor = cursorValue ? decodeFinancialEntryCursor(cursorValue) : null;
+  if (cursorValue && (!cursor || cursor.tenantId !== auth.tenant.id || cursor.role !== auth.tenant.role
+    || cursor.clientId !== clientId || cursor.caseId !== caseId)) {
+    return jsonResponse({ error: "invalid_cursor" }, 400);
+  }
+  const rows = await env.DB.prepare(`SELECT f.*, cl.display_name AS client_name,
+      COALESCE(c.case_number, c.label, c.court_name) AS case_label
+    FROM (SELECT * FROM financial_entries
+      WHERE tenant_id = ?1 AND deleted_at IS NULL AND (?2 = 'owner' OR owner_only = 0)
+        AND (?3 IS NULL OR client_id = ?3) AND (?4 IS NULL OR case_id = ?4)
+        AND (?8 IS NULL OR entry_id=?8)
+        AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND entry_id < ?6))
+      ORDER BY created_at DESC, entry_id DESC LIMIT ?7) f
+    LEFT JOIN clients cl ON cl.tenant_id=f.tenant_id AND cl.client_id=f.client_id
+    LEFT JOIN court_cases c ON c.tenant_id=f.tenant_id AND c.case_id=f.case_id AND c.deleted_at IS NULL
+    ORDER BY f.created_at DESC, f.entry_id DESC`)
+    .bind(auth.tenant.id, auth.tenant.role, clientId, caseId, cursor?.createdAt ?? null, cursor?.entryId ?? null, FinancialEntryPageSize + 1, entryId)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > FinancialEntryPageSize;
+  const page = rows.results.slice(0, FinancialEntryPageSize);
+  const last = page.at(-1);
+  const nextCursor = hasMore && last ? encodeFinancialEntryCursor(FinancialEntryCursorSchema.parse({
+    version: 1,
+    createdAt: last.created_at,
+    entryId: last.entry_id,
+    tenantId: auth.tenant.id,
+    role: auth.tenant.role,
+    clientId,
+    caseId,
+  })) : null;
+  return jsonResponse(FinancialEntryListResponseSchema.parse({
+    items: page.map((row) => mapRow("financial_entry", row)), nextCursor,
+  }), 200);
+}
+
+// Resolve labels even when the related record is outside the current mobile page.
+const agendaColumns = `t.*, c.case_number, c.label AS case_label, c.court_name, c.status AS case_status,
+  m.title AS matter_title, m.status AS matter_status, cl.display_name, cl.status AS client_status`;
+const appointmentSelect = `SELECT ${agendaColumns} ${agendaFrom("appointment")}
+  WHERE t.tenant_id=?1 AND t.deleted_at IS NULL`;
+const taskSelect = `SELECT ${agendaColumns},
+  p.source_hash, p.source_environment, p.tribunal_code, p.communication_type, p.available_on,
+  p.last_seen_at, p.mentioned_deadline_start_on, p.mentioned_deadline_early_read, p.deadline_source_inactive
+  ${agendaFrom("task")}
+  LEFT JOIN court_publications p ON p.tenant_id=t.tenant_id AND p.case_id=t.origin_case_id AND p.source_hash=t.origin_hash
+  WHERE t.tenant_id=?1 AND t.deleted_at IS NULL`;
+
+function agendaContext(row: Record<string, unknown>) {
+  const archived = (status: unknown) => status === "archived" ? " (arquivado)" : "";
+  const contextLabel = [
+    row.court_name && `${row.court_name} · ${row.case_number || row.case_label || "Processo"}${archived(row.case_status)}`,
+    row.matter_title && `Assunto${row.matter_status === "archived" ? " arquivado" : ""}: ${row.matter_title}`,
+    row.display_name ? `${row.display_name}${archived(row.client_status)}` : row.case_id ? "Sem cliente vinculado" : null,
+  ].filter(Boolean).join(" · ");
+  return { caseId: row.case_id ?? null, clientId: row.client_id ?? null, ...(contextLabel ? { contextLabel } : {}) };
+}
+
+function taskContext(row: Record<string, unknown>) {
+  return {
+    ...agendaContext(row), taskTime: row.task_time ?? null,
+    ...(row.source_hash ? { origin: {
+      caseId: row.origin_case_id, sourceHash: row.source_hash, environment: row.source_environment,
+      tribunalCode: row.tribunal_code, communicationType: row.communication_type, availableOn: row.available_on,
+      certificateUrl: djenCertificateUrl(String(row.source_hash), row.source_environment as DjenEnvironment),
+      lastSeenAt: row.last_seen_at, deadlineSourceInactive: row.deadline_source_inactive === 1,
+      deadlineMention: row.mentioned_deadline_start_on ? {
+        startOn: row.mentioned_deadline_start_on, earlyReadingQualification: row.mentioned_deadline_early_read === 1,
+      } : null,
+    } } : {}),
+  };
+}
+
+async function agendaWindow(request: Request, env: Bindings, auth: TenantSession) {
+  const input = AgendaWindowRequestSchema.safeParse(await readJson(request));
+  if (!input.success) return jsonResponse({ error: "invalid_query" }, 400);
+  const { mode, from, until, startsAt, endsAt, after, exceptId } = input.data;
+  const tenant = auth.tenant.id;
+  const today = mode === "today";
+  const conflicts = mode === "conflicts";
+  const open = "t.status IN ('todo','in_progress')";
+  if (mode === "tasks" || mode === "appointments") {
+    const task = mode === "tasks";
+    const id = task ? "task_id" : "appointment_id";
+    const order = task
+      ? "CASE t.status WHEN 'in_progress' THEN 0 WHEN 'todo' THEN 1 WHEN 'done' THEN 2 ELSE 3 END || COALESCE(t.scheduled_on,'9999-12-31') || COALESCE(t.task_time,'99:99')"
+      : "julianday(t.starts_at)";
+    const source = task ? taskSelect : appointmentSelect;
+    const table = task ? "tasks" : "appointments";
+    const cursor = (task ? after?.task : after?.appointment) ?? null;
+    // Only the anchor row needs a second lookup. Avoid materializing the whole joined
+    // result twice and building a long concatenation for every item in D1.
+    const fields = [
+      "t.title", ...(task ? [] : ["t.location"]), "cl.display_name", "m.title",
+      "c.court_name", "c.label", "c.case_number", "replace(replace(c.case_number,'.',''),'-','')",
+    ];
+    const predicates = input.data.openOnly ? [open] : [];
+    const args = [tenant];
+    if (input.data.itemId) {
+      args.push(input.data.itemId);
+      predicates.push(`t.${id}=?2`);
+    }
+    if (input.data.term) {
+      const needle = searchNeedle(input.data.term);
+      if (!needle) return jsonResponse({ error: "invalid_query" }, 400);
+      args.push(needle);
+      predicates.push("(" + fields.map(field => `instr(${foldedField(field, needle)}, ?2)>0`).join(" OR ") + ")");
+    }
+    if (cursor) {
+      args.push(cursor);
+      predicates.push(`(${order},t.${id}) > (SELECT ${order},t.${id} FROM ${table} t
+        WHERE t.tenant_id=?1 AND t.${id}=?${args.length} AND t.deleted_at IS NULL)`);
+    }
+    const where = predicates.filter(Boolean).map(clause => " AND " + clause).join("");
+    const { results } = await env.DB.prepare(`${source}${where}
+      ORDER BY ${order}, t.${id} LIMIT 31`).bind(...args).all<Record<string, unknown>>();
+    const page = results.slice(0, 30);
+    const last = results.length > 30 ? page[29]![id] : null;
+    return jsonResponse({ item: AgendaWindowSchema.parse({
+      tasks: task ? page.map(row => mapRow("task", row)) : [],
+      appointments: task ? [] : page.map(row => mapRow("appointment", row)),
+      next: last ? { task: task ? last : null, appointment: task ? null : last } : null,
+      summary: null, checkedAt: new Date().toISOString(),
+    }) }, 200);
+  }
+  const overlap = "t.status='scheduled' AND julianday(t.starts_at)<julianday(?3) AND julianday(t.ends_at)>julianday(?2)";
+  const tasks = today
+    ? env.DB.prepare(`${taskSelect} AND ${open}
+        ORDER BY t.scheduled_on IS NULL, t.scheduled_on, t.deadline_publication_hash IS NULL, COALESCE(t.task_time,'99'), t.task_id LIMIT 5`).bind(tenant)
+    : env.DB.prepare(`${taskSelect} AND t.status!='cancelled' AND t.scheduled_on>=?2 AND t.scheduled_on<?3
+        AND t.task_id>?4 ORDER BY t.task_id LIMIT ?5`).bind(tenant, from, until, after?.task ?? "", after && !after.task ? 0 : 101);
+  const appointments = env.DB.prepare(`${appointmentSelect} AND ${overlap}
+    AND t.appointment_id>?4 AND (?5 IS NULL OR t.appointment_id<>?5)
+    ORDER BY ${today || conflicts ? "julianday(t.starts_at)," : ""} t.appointment_id LIMIT ?6`)
+    .bind(tenant, startsAt, endsAt, after?.appointment ?? "", exceptId ?? null, today ? 5 : conflicts ? 1 : after && !after.appointment ? 0 : 101);
+  const queries = [appointments];
+  if (!conflicts) queries.push(tasks);
+  if (today) queries.push(env.DB.prepare(`SELECT
+    (SELECT COUNT(*) FROM tasks t WHERE t.tenant_id=?1 AND t.deleted_at IS NULL AND ${open}) AS openTasks,
+    (SELECT COUNT(*) FROM appointments t WHERE t.tenant_id=?1 AND t.deleted_at IS NULL AND ${overlap}) AS appointments,
+    COALESCE(SUM(amount_cents),0) AS income, COUNT(CASE WHEN due_on<?4 THEN 1 END) AS overdue
+    FROM financial_entries WHERE tenant_id=?1 AND deleted_at IS NULL AND kind='income' AND status='planned'
+      AND (?5='owner' OR owner_only=0)`).bind(tenant, startsAt, endsAt, saoPauloDateOnly(), auth.tenant.role));
+  if (today) queries.push(env.DB.prepare(`SELECT p.case_id AS caseId,
+      COALESCE(NULLIF(c.label,''), c.case_number, c.court_name) AS title,
+      COUNT(*) AS count, MAX(p.last_seen_at) AS lastSeenAt
+    FROM court_publications p
+    JOIN court_cases c ON c.tenant_id=p.tenant_id AND c.case_id=p.case_id
+    LEFT JOIN court_publication_reviews r ON r.tenant_id=p.tenant_id AND r.case_id=p.case_id AND r.source_hash=p.source_hash
+    WHERE p.tenant_id=?1 AND c.deleted_at IS NULL AND c.status='active' AND ${pendingReviewPredicate}
+    GROUP BY p.case_id ORDER BY MIN(p.first_seen_at), p.case_id LIMIT 3`).bind(tenant));
+  const results = await env.DB.batch<Record<string, unknown>>(queries);
+  const meetings = after && !after.appointment ? [] : results[0]!.results;
+  const jobs = after && !after.task ? [] : results[1]?.results ?? [];
+  const summary = results[2]?.results[0];
+  if (summary && !Number.isSafeInteger(summary.income)) summary.income = null;
+  const next = {
+    appointment: meetings.length > 100 ? meetings[99]!.appointment_id : null,
+    task: jobs.length > 100 ? jobs[99]!.task_id : null,
+  };
+  return jsonResponse({ item: AgendaWindowSchema.parse({
+    ...(today ? { pendingReviews: results[3]!.results } : {}),
+    appointments: meetings.slice(0, 100).map(row => mapRow("appointment", row)),
+    tasks: jobs.slice(0, 100).map(row => mapRow("task", row)),
+    next: next.appointment || next.task ? next : null,
+    summary: summary ?? null, checkedAt: new Date().toISOString(),
+  }) }, 200);
+}
+
 async function listItems(request: Request, env: Bindings, auth: TenantSession, entity: DomainEntity): Promise<Response> {
   if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, POST, OPTIONS" });
   if (entity === "court_case") return listCourtCases(request, env, auth);
+  if (entity === "financial_entry") return listFinancialEntries(request, env, auth);
   const { table } = entityTable[entity];
   const sql = entity === "matter"
     ? `SELECT m.*, c.client_id AS linked_client_id, c.display_name AS linked_client_display_name, c.status AS linked_client_status
        FROM matters m LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
        LEFT JOIN clients c ON c.tenant_id = mc.tenant_id AND c.client_id = mc.client_id
        WHERE m.tenant_id = ?1 AND m.deleted_at IS NULL ORDER BY m.created_at DESC, m.rowid DESC LIMIT 100`
+    : entity === "task" || entity === "appointment" ? `${entity === "task" ? taskSelect : appointmentSelect} ORDER BY t.created_at DESC, t.rowid DESC LIMIT 100`
     : `SELECT * FROM ${table} WHERE tenant_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 100`;
-  const rows = await env.DB.prepare(sql)
-    .bind(auth.tenant.id).all<Record<string, unknown>>();
+  const rows = await env.DB.prepare(sql).bind(auth.tenant.id).all<Record<string, unknown>>();
   const items = rows.results.map((row) => mapRow(entity, row));
   return jsonResponse({ items }, 200);
 }
@@ -2940,54 +3313,180 @@ function decodeCourtCaseCursor(value: string): z.infer<typeof CourtCaseCursorSch
 
 async function listCourtCases(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
   const params = new URL(request.url).searchParams;
+  const scopeValues = params.getAll("scope");
   const cursorValues = params.getAll("cursor");
-  if (cursorValues.length > 1 || [...params.keys()].some((key) => key !== "cursor")) {
+  if (scopeValues.length > 1 || cursorValues.length > 1 || [...params.keys()].some((key) => key !== "cursor" && key !== "scope")) {
     return jsonResponse({ error: "invalid_query" }, 400);
   }
+  const scopeResult = CourtCaseScopeSchema.safeParse(scopeValues[0] ?? "all");
+  if (!scopeResult.success) return jsonResponse({ error: "invalid_query" }, 400);
+  const scope = scopeResult.data;
   const rawCursor = cursorValues[0];
   const cursor = rawCursor === undefined ? null : decodeCourtCaseCursor(rawCursor);
   if (rawCursor !== undefined && !cursor) return jsonResponse({ error: "invalid_cursor" }, 400);
+  if (cursor && (cursor.scope ?? "all") !== scope) return jsonResponse({ error: "cursor_scope_mismatch" }, 400);
 
   const limit = CourtCasePageSize + 1;
+  const bindValues: Array<string | number> = [auth.tenant.id, auth.user.id];
+  const scopeClause = scope === "all" ? "" : (() => {
+    const relation = scope === "mine" ? " AND assignment.role = 'lead'" : "";
+    return ` AND EXISTS (SELECT 1 FROM court_case_assignments assignment
+      WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id
+        AND assignment.user_id = ?2${relation})`;
+  })();
+  const cursorClause = cursor ? (() => {
+    bindValues.push(cursor.createdAt, cursor.caseId);
+    const createdParameter = bindValues.length - 1;
+    const caseParameter = bindValues.length;
+    return ` AND (c.created_at < ?${createdParameter} OR (c.created_at = ?${createdParameter} AND c.case_id < ?${caseParameter}))`;
+  })() : "";
+  bindValues.push(limit);
+  const limitParameter = bindValues.length;
   const select = `SELECT c.*,
-      COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+      COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id,
+      (SELECT assignment.role FROM court_case_assignments assignment
+        WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id AND assignment.user_id = ?2 LIMIT 1) AS my_assignment_role,
+      (SELECT assignee.name FROM court_case_assignments assignment JOIN user assignee ON assignee.id = assignment.user_id
+        WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id AND assignment.role = 'lead' LIMIT 1) AS lead_display_name,
+      (SELECT COUNT(*) FROM court_case_assignments assignment
+        WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id AND assignment.role = 'collaborator') AS collaborator_count
     FROM court_cases c
     LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
     LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id`;
-  const statement = cursor
-    ? env.DB.prepare(`${select}
-        WHERE c.tenant_id = ?1 AND c.deleted_at IS NULL
-          AND (c.created_at < ?2 OR (c.created_at = ?2 AND c.case_id < ?3))
-        ORDER BY c.created_at DESC, c.case_id DESC LIMIT ?4`)
-      .bind(auth.tenant.id, cursor.createdAt, cursor.caseId, limit)
-    : env.DB.prepare(`${select}
-        WHERE c.tenant_id = ?1 AND c.deleted_at IS NULL
-        ORDER BY c.created_at DESC, c.case_id DESC LIMIT ?2`)
-      .bind(auth.tenant.id, limit);
+  const statement = env.DB.prepare(`${select}
+      WHERE c.tenant_id = ?1 AND c.deleted_at IS NULL${scopeClause}${cursorClause}
+      ORDER BY c.created_at DESC, c.case_id DESC LIMIT ?${limitParameter}`)
+    .bind(...bindValues);
   const rows = (await statement.all<Record<string, unknown>>()).results;
   const hasMore = rows.length > CourtCasePageSize;
   const page = rows.slice(0, CourtCasePageSize);
   const lastRow = page.at(-1);
   const nextCursor = hasMore && lastRow
-    ? encodeCourtCaseCursor(CourtCaseCursorSchema.parse({ version: 1, createdAt: lastRow.created_at, caseId: lastRow.case_id }))
+    ? encodeCourtCaseCursor(CourtCaseCursorSchema.parse({ version: 1, createdAt: lastRow.created_at, caseId: lastRow.case_id, scope }))
     : null;
   const response = CourtCaseListResponseSchema.parse({ items: page.map((row) => mapRow("court_case", row)), nextCursor });
   return jsonResponse(response, 200);
 }
 
 async function getCourtCase(env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
-  const row = await courtCaseRow(env, auth.tenant.id, caseId);
+  const row = await courtCaseRow(env, auth.tenant.id, caseId, auth.user.id);
   if (!row) return jsonResponse({ error: "not_found" }, 404);
   return jsonResponse(CourtCaseSchema.parse(mapRow("court_case", row)), 200);
 }
 
-async function courtCaseRow(env: Bindings, tenantId: string, caseId: string): Promise<Record<string, unknown> | null> {
-  return env.DB.prepare(`SELECT c.*, COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+async function listOfficeMembers(env: Bindings, auth: TenantSession): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const rows = await env.DB.prepare(`SELECT membership.user_id, account.name, membership.role
+    FROM tenant_memberships membership JOIN user account ON account.id = membership.user_id
+    WHERE membership.tenant_id = ?1 ORDER BY CASE membership.role WHEN 'owner' THEN 0 ELSE 1 END, account.name COLLATE NOCASE, membership.user_id
+    LIMIT 200`).bind(auth.tenant.id).all<Record<string, unknown>>();
+  return jsonResponse(OfficeMembersResponseSchema.parse({ items: rows.results.map((row) => OfficeMemberSchema.parse({
+    userId: row.user_id, displayName: row.name, membershipRole: row.role,
+  })) }), 200);
+}
+
+async function readCourtCaseAssignments(env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+  const caseRow = await env.DB.prepare(`SELECT case_id, updated_at FROM court_cases
+    WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL LIMIT 1`)
+    .bind(auth.tenant.id, caseId).first<{ case_id: string; updated_at: string }>();
+  if (!caseRow) return jsonResponse({ error: "not_found" }, 404);
+  const rows = await env.DB.prepare(`SELECT assignment.user_id, assignment.role, account.name
+    FROM court_case_assignments assignment JOIN user account ON account.id = assignment.user_id
+    WHERE assignment.tenant_id = ?1 AND assignment.case_id = ?2
+    ORDER BY CASE assignment.role WHEN 'lead' THEN 0 ELSE 1 END, account.name COLLATE NOCASE, assignment.user_id`)
+    .bind(auth.tenant.id, caseId).all<Record<string, unknown>>();
+  const lead = rows.results.find((row) => row.role === "lead");
+  const collaborators = rows.results.filter((row) => row.role === "collaborator").map((row) => ({ userId: row.user_id, displayName: row.name }));
+  return jsonResponse(CourtCaseAssignmentSchema.parse({
+    caseId, leadUserId: lead?.user_id ?? null, leadDisplayName: lead?.name ?? null, collaborators, updatedAt: caseRow.updated_at,
+  }), 200);
+}
+
+async function saveCourtCaseAssignments(request: Request, env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const parsed = CourtCaseAssignmentsUpdateSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  const input = parsed.data;
+  const targetIds = [...(input.leadUserId ? [input.leadUserId] : []), ...input.collaboratorUserIds];
+  if (targetIds.length) {
+    const placeholders = targetIds.map((_, index) => `?${index + 2}`).join(", ");
+    const members = await env.DB.prepare(`SELECT COUNT(*) AS count FROM tenant_memberships
+      WHERE tenant_id = ?1 AND user_id IN (${placeholders})`).bind(auth.tenant.id, ...targetIds).first<{ count: number }>();
+    if (Number(members?.count ?? 0) !== targetIds.length) return jsonResponse({ error: "invalid_assignment_member" }, 400);
+  }
+  const now = new Date(Math.max(Date.now(), Date.parse(input.expectedUpdatedAt) + 1)).toISOString();
+  const requestId = request.headers.get("CF-Ray") ?? crypto.randomUUID();
+  const statements: D1PreparedStatement[] = [
+    env.DB.prepare(`UPDATE court_cases SET updated_at = ?1, updated_by_user_id = ?2
+      WHERE tenant_id = ?3 AND case_id = ?4 AND updated_at = ?5 AND deleted_at IS NULL`)
+      .bind(now, auth.user.id, auth.tenant.id, caseId, input.expectedUpdatedAt),
+    env.DB.prepare(`DELETE FROM court_case_assignments WHERE tenant_id = ?1 AND case_id = ?2
+      AND EXISTS (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?3 AND updated_by_user_id = ?4)`)
+      .bind(auth.tenant.id, caseId, now, auth.user.id),
+  ];
+  if (input.leadUserId) statements.push(env.DB.prepare(`INSERT INTO court_case_assignments
+      (tenant_id, case_id, user_id, role, assigned_by_user_id, created_at, updated_at)
+      SELECT ?1, ?2, ?3, 'lead', ?4, ?5, ?5 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?5 AND updated_by_user_id = ?4)
+        AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)`)
+    .bind(auth.tenant.id, caseId, input.leadUserId, auth.user.id, now));
+  for (const userId of input.collaboratorUserIds) statements.push(env.DB.prepare(`INSERT INTO court_case_assignments
+      (tenant_id, case_id, user_id, role, assigned_by_user_id, created_at, updated_at)
+      SELECT ?1, ?2, ?3, 'collaborator', ?4, ?5, ?5 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND updated_at = ?5 AND updated_by_user_id = ?4)
+        AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)`)
+    .bind(auth.tenant.id, caseId, userId, auth.user.id, now));
+  statements.push(env.DB.prepare(`INSERT INTO court_case_assignment_audit_events
+      (tenant_id, event_id, case_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, ?4, 'replaced', ?5, ?6, ?7 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?3 AND updated_at = ?5 AND updated_by_user_id = ?4)`)
+    .bind(auth.tenant.id, crypto.randomUUID(), caseId, auth.user.id, now, requestId,
+      JSON.stringify({ leadCount: Number(Boolean(input.leadUserId)), collaboratorCount: input.collaboratorUserIds.length,
+        leadUserId: input.leadUserId, collaboratorUserIds: input.collaboratorUserIds })));
+  try {
+    const results = await env.DB.batch(statements);
+    if ((results[0]?.meta.changes ?? 0) !== 1) {
+      const exists = await env.DB.prepare("SELECT updated_at FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL")
+        .bind(auth.tenant.id, caseId).first();
+      return exists ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
+    }
+    if ((results.at(-1)?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
+    return await readCourtCaseAssignmentsResponse(env, auth, caseId);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("FOREIGN KEY")) return jsonResponse({ error: "invalid_assignment_member" }, 400);
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+}
+
+async function readCourtCaseAssignmentsResponse(env: Bindings, auth: TenantSession, caseId: string): Promise<Response> {
+  const caseRow = await env.DB.prepare("SELECT updated_at FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND deleted_at IS NULL")
+    .bind(auth.tenant.id, caseId).first<{ updated_at: string }>();
+  if (!caseRow) return jsonResponse({ error: "not_found" }, 404);
+  const rows = await env.DB.prepare(`SELECT assignment.user_id, assignment.role, account.name
+    FROM court_case_assignments assignment JOIN user account ON account.id = assignment.user_id
+    WHERE assignment.tenant_id = ?1 AND assignment.case_id = ?2
+    ORDER BY CASE assignment.role WHEN 'lead' THEN 0 ELSE 1 END, account.name COLLATE NOCASE, assignment.user_id`)
+    .bind(auth.tenant.id, caseId).all<Record<string, unknown>>();
+  const lead = rows.results.find((row) => row.role === "lead");
+  const collaborators = rows.results.filter((row) => row.role === "collaborator").map((row) => ({ userId: row.user_id, displayName: row.name }));
+  return jsonResponse(CourtCaseAssignmentSchema.parse({
+    caseId, leadUserId: lead?.user_id ?? null, leadDisplayName: lead?.name ?? null, collaborators, updatedAt: caseRow.updated_at,
+  }), 200);
+}
+
+async function courtCaseRow(env: Bindings, tenantId: string, caseId: string, userId: string | null = null): Promise<Record<string, unknown> | null> {
+  return env.DB.prepare(`SELECT c.*, COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id,
+      (SELECT assignment.role FROM court_case_assignments assignment
+        WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id AND assignment.user_id = ?3 LIMIT 1) AS my_assignment_role,
+      (SELECT assignee.name FROM court_case_assignments assignment JOIN user assignee ON assignee.id = assignment.user_id
+        WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id AND assignment.role = 'lead' LIMIT 1) AS lead_display_name,
+      (SELECT COUNT(*) FROM court_case_assignments assignment
+        WHERE assignment.tenant_id = c.tenant_id AND assignment.case_id = c.case_id AND assignment.role = 'collaborator') AS collaborator_count
     FROM court_cases c
     LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
     LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id
     WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND c.deleted_at IS NULL LIMIT 1`)
-    .bind(tenantId, caseId).first<Record<string, unknown>>();
+    .bind(tenantId, caseId, userId ?? "").first<Record<string, unknown>>();
 }
 
 function mapRow(entity: DomainEntity, row: Record<string, unknown>): unknown {
@@ -2996,23 +3495,27 @@ function mapRow(entity: DomainEntity, row: Record<string, unknown>): unknown {
     case "matter": return MatterSchema.parse({ ...base, id: row.matter_id, title: row.title, description: row.description,
       client: row.linked_client_id ? MatterClientSchema.parse({ id: row.linked_client_id, displayName: row.linked_client_display_name, status: row.linked_client_status }) : null,
       status: row.status });
-    case "court_case": return CourtCaseSchema.parse({ ...base, id: row.case_id, matterId: row.matter_id, clientId: row.linked_client_id ?? null, courtName: row.court_name, jurisdiction: row.jurisdiction, caseNumber: row.case_number, label: row.label, status: row.status });
-    case "task": return TaskRecordSchema.parse({ ...base, id: row.task_id, matterId: row.matter_id, title: row.title, notes: row.notes, status: row.status, scheduledOn: row.scheduled_on,
+    case "court_case": return CourtCaseSchema.parse({ ...base, id: row.case_id, matterId: row.matter_id, clientId: row.linked_client_id ?? null, courtName: row.court_name, jurisdiction: row.jurisdiction, caseNumber: row.case_number, label: row.label, status: row.status,
+      myAssignmentRole: row.my_assignment_role ?? null, leadDisplayName: row.lead_display_name ?? null, collaboratorCount: Number(row.collaborator_count ?? 0) });
+    case "task": return TaskRecordSchema.parse({ ...base, ...taskContext(row), id: row.task_id, matterId: row.matter_id, title: row.title, notes: row.notes, status: row.status, scheduledOn: row.scheduled_on,
       ...(row.deadline_publication_hash ? { deadlineSource: {
         caseId: row.deadline_case_id, publicationHash: row.deadline_publication_hash,
         baseOn: row.deadline_base_on, confirmedAt: row.deadline_confirmed_at,
         confirmedByUserId: row.deadline_confirmed_by_user_id,
       } } : {}),
     });
-    case "appointment": return AppointmentSchema.parse({ ...base, id: row.appointment_id, matterId: row.matter_id, caseId: row.case_id, title: row.title, startsAt: row.starts_at, endsAt: row.ends_at, timezone: row.timezone, location: row.location, notes: row.notes, status: row.status });
-    case "financial_entry": return FinancialEntrySchema.parse({ ...base, id: row.entry_id, matterId: row.matter_id, caseId: row.case_id, kind: row.kind, description: row.description, amountCents: row.amount_cents, currency: row.currency, status: row.status, dueOn: row.due_on, occurredAt: row.occurred_at, timezone: row.timezone, category: row.category });
+    case "appointment": return AppointmentSchema.parse({ ...base, ...agendaContext(row), id: row.appointment_id, matterId: row.matter_id, title: row.title, startsAt: row.starts_at, endsAt: row.ends_at, timezone: row.timezone, location: row.location, notes: row.notes, status: row.status });
+    case "financial_entry": return FinancialEntrySchema.parse({ ...base, id: row.entry_id, matterId: row.matter_id, caseId: row.case_id, clientId: row.client_id ?? null, planId: row.plan_id ?? null,
+      ...(row.case_label ? { caseLabel: row.case_label } : {}), ...(row.client_name ? { clientName: row.client_name } : {}),
+      installmentNo: row.installment_no ?? null, installmentCount: row.installment_count ?? null, ownerOnly: Number(row.owner_only ?? 0) === 1,
+      kind: row.kind, description: row.description, amountCents: row.amount_cents, currency: row.currency, status: row.status, dueOn: row.due_on, occurredAt: row.occurred_at, timezone: row.timezone, category: row.category });
   }
 }
 
 async function insertWithAudit(
   env: Bindings, auth: TenantSession, entity: DomainEntity, itemId: string,
   insert: D1PreparedStatement, requestId: string,
-): Promise<boolean> {
+) {
   const { table, idColumn } = entityTable[entity];
   const now = new Date().toISOString();
   const audit = env.DB.prepare(
@@ -3020,14 +3523,256 @@ async function insertWithAudit(
      SELECT ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, '{}' WHERE EXISTS
        (SELECT 1 FROM ${table} WHERE tenant_id = ?1 AND ${idColumn} = ?5)`,
   ).bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entity, itemId, now, requestId);
-  const results = await env.DB.batch([insert, audit]);
-  return (results[0]?.meta.changes ?? 0) === 1 && (results[1]?.meta.changes ?? 0) === 1;
+  const lookup = env.DB.prepare(entity === "task" ? `${taskSelect} AND t.task_id=?2`
+    : entity === "appointment" ? `${appointmentSelect} AND t.appointment_id=?2`
+    : `SELECT * FROM ${table} WHERE tenant_id = ?1 AND ${idColumn} = ?2 AND deleted_at IS NULL`)
+    .bind(auth.tenant.id, itemId);
+  const [written, audited, saved] = await env.DB.batch<Record<string, unknown>>([insert, audit, lookup]);
+  return { inserted: written?.meta.changes === 1, row: audited?.meta.changes === 1 ? saved?.results[0] : undefined };
+}
+
+type HonorariumFilter = { clientId?: string; caseId?: string; planId?: string };
+
+async function loadHonorariumPlanItems(env: Bindings, tenantId: string, filter: HonorariumFilter = {}) {
+  const conditions = ["plan.tenant_id = ?1"];
+  const values: string[] = [tenantId];
+  if (filter.clientId) {
+    values.push(filter.clientId);
+    conditions.push(`plan.client_id = ?${values.length}`);
+  }
+  if (filter.caseId) {
+    values.push(filter.caseId);
+    conditions.push(`plan.case_id = ?${values.length}`);
+  }
+  if (filter.planId) {
+    values.push(filter.planId);
+    conditions.push(`plan.plan_id = ?${values.length}`);
+  }
+  const headers = await env.DB.prepare(`SELECT plan.*, client.display_name AS client_name,
+      COALESCE(NULLIF(case_record.label, ''), case_record.case_number, case_record.court_name) AS case_label
+    FROM honorarium_plans plan
+    JOIN clients client ON client.tenant_id = plan.tenant_id AND client.client_id = plan.client_id
+    LEFT JOIN court_cases case_record ON case_record.tenant_id = plan.tenant_id AND case_record.case_id = plan.case_id
+    WHERE ${conditions.join(" AND ")} ORDER BY plan.created_at DESC, plan.plan_id DESC LIMIT 100`)
+    .bind(...values).all<Record<string, unknown>>();
+  const planRows = headers.results;
+  if (!planRows.length) return [];
+  const planIds = planRows.map((row) => String(row.plan_id));
+  const planPlaceholders = planIds.map((_, index) => `?${index + 2}`).join(", ");
+  const entryRows = await env.DB.prepare(`SELECT entry_id, plan_id, installment_no, installment_count, amount_cents,
+      due_on, status, occurred_at, updated_at
+    FROM financial_entries WHERE tenant_id = ?1 AND plan_id IN (${planPlaceholders}) AND deleted_at IS NULL
+    ORDER BY plan_id, installment_no`)
+    .bind(tenantId, ...planIds).all<Record<string, unknown>>();
+  const entriesByPlan = new Map<string, Record<string, unknown>[]>();
+  for (const row of entryRows.results) {
+    const key = String(row.plan_id);
+    const items = entriesByPlan.get(key) ?? [];
+    items.push(row);
+    entriesByPlan.set(key, items);
+  }
+  const today = saoPauloDateOnly();
+  return planRows.map((row) => {
+    const entries = entriesByPlan.get(String(row.plan_id)) ?? [];
+    let receivedCents = 0;
+    let receivableCents = 0;
+    let paidCount = 0;
+    let openCount = 0;
+    let overdueCount = 0;
+    let cancelledCount = 0;
+    const futureDueDates: string[] = [];
+    const installments = entries.map((entry) => {
+      const status = entry.status as "planned" | "paid" | "cancelled";
+      const amountCents = Number(entry.amount_cents);
+      if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new Error("invalid_stored_installment");
+      if (status === "paid") { paidCount += 1; receivedCents += amountCents; }
+      else if (status === "cancelled") cancelledCount += 1;
+      else {
+        openCount += 1;
+        receivableCents += amountCents;
+        if (typeof entry.due_on === "string" && entry.due_on < today) overdueCount += 1;
+        else if (typeof entry.due_on === "string") futureDueDates.push(entry.due_on);
+      }
+      return {
+        id: entry.entry_id,
+        installmentNo: Number(entry.installment_no),
+        installmentCount: Number(entry.installment_count),
+        amountCents,
+        dueOn: entry.due_on,
+        status,
+        occurredAt: entry.occurred_at,
+        updatedAt: entry.updated_at,
+      };
+    });
+    if (![receivedCents, receivableCents].every(Number.isSafeInteger)) throw new Error("financial_total_out_of_range");
+    futureDueDates.sort();
+    return HonorariumPlanSchema.parse({
+      id: row.plan_id,
+      clientId: row.client_id,
+      clientName: row.client_name,
+      caseId: row.case_id,
+      caseLabel: row.case_label ?? null,
+      description: row.description,
+      totalCents: row.total_cents,
+      installmentCount: row.installment_count,
+      paidCount,
+      openCount,
+      overdueCount,
+      cancelledCount,
+      receivedCents,
+      receivableCents,
+      nextDueOn: futureDueDates[0] ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      installments,
+    });
+  });
+}
+
+async function honorariumPlans(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const url = new URL(request.url);
+  const params = url.searchParams;
+  if ([...params.keys()].some((key) => key !== "clientId" && key !== "caseId")
+    || params.getAll("clientId").length > 1 || params.getAll("caseId").length > 1) {
+    return jsonResponse({ error: "invalid_query" }, 400);
+  }
+  const clientId = params.get("clientId") ?? undefined;
+  const caseId = params.get("caseId") ?? undefined;
+  if ((clientId && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(clientId)) || (caseId && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId))) {
+    return jsonResponse({ error: "invalid_query" }, 400);
+  }
+  if (request.method === "GET") {
+    const items = await loadHonorariumPlanItems(env, auth.tenant.id, { clientId, caseId });
+    return jsonResponse(HonorariumPlansResponseSchema.parse({ items }), 200);
+  }
+  if (request.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, POST, OPTIONS" });
+  const parsed = HonorariumPlanCreateSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  const input = parsed.data;
+  const replay = await env.DB.prepare(`SELECT plan_id, client_id, case_id, description, total_cents, installment_count, first_due_on
+    FROM honorarium_plans WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`)
+    .bind(auth.tenant.id, input.idempotencyKey).first<Record<string, unknown>>();
+  if (replay) {
+    const matches = replay.client_id === input.clientId && replay.case_id === input.caseId
+      && replay.description === input.description && Number(replay.total_cents) === input.totalCents
+      && Number(replay.installment_count) === input.installmentCount && replay.first_due_on === input.firstDueOn;
+    if (!matches) return jsonResponse({ error: "idempotency_conflict" }, 409);
+    const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId: String(replay.plan_id) });
+    return items[0] ? jsonResponse({ item: items[0] }, 200) : jsonResponse({ error: "not_found" }, 404);
+  }
+  const client = await env.DB.prepare("SELECT client_id FROM clients WHERE tenant_id = ?1 AND client_id = ?2 AND status = 'active'")
+    .bind(auth.tenant.id, input.clientId).first();
+  if (!client) return jsonResponse({ error: "not_found" }, 404);
+  let caseMatterId: string | null = null;
+  if (input.caseId) {
+    const linked = await env.DB.prepare(`SELECT c.status, c.matter_id,
+        COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+      FROM court_cases c
+      LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
+      LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id
+      WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND c.deleted_at IS NULL`)
+      .bind(auth.tenant.id, input.caseId).first<{ status: string; matter_id: string | null; linked_client_id: string | null }>();
+    if (!linked || linked.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+    if (!linked.linked_client_id) return jsonResponse({ error: "court_case_client_required" }, 409);
+    if (linked.linked_client_id !== input.clientId) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+    caseMatterId = linked.matter_id;
+  }
+  let projection: ReturnType<typeof projectMonthlyInstallments>;
+  try { projection = projectMonthlyInstallments(input.totalCents, input.installmentCount, input.firstDueOn); }
+  catch { return jsonResponse({ error: "invalid_installment_projection" }, 400); }
+  const planId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [env.DB.prepare(`INSERT INTO honorarium_plans
+      (tenant_id, plan_id, client_id, case_id, description, total_cents, installment_count, first_due_on, idempotency_key, created_at, updated_at, created_by_user_id)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)`)
+    .bind(auth.tenant.id, planId, input.clientId, input.caseId, input.description, input.totalCents, input.installmentCount,
+      input.firstDueOn, input.idempotencyKey, now, auth.user.id)];
+  for (const installment of projection) {
+    const entryId = crypto.randomUUID();
+    const suffix = ` · Parcela ${installment.installmentNo}/${installment.installmentCount}`;
+    const description = `${input.description.slice(0, Math.max(1, 160 - suffix.length))}${suffix}`;
+    statements.push(env.DB.prepare(`INSERT INTO financial_entries
+        (tenant_id, entry_id, matter_id, case_id, client_id, owner_only, plan_id, installment_no, installment_count,
+         kind, description, amount_cents, currency, status, due_on, occurred_at, timezone, category, created_at, updated_at, created_by_user_id, updated_by_user_id)
+        VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, 'income', ?9, ?10, 'BRL', 'planned', ?11, NULL, NULL, 'Honorários', ?12, ?12, ?13, ?13)`)
+      .bind(auth.tenant.id, entryId, caseMatterId, input.caseId, input.clientId, planId, installment.installmentNo,
+        installment.installmentCount, description, installment.amountCents, installment.dueOn, now, auth.user.id));
+  }
+  statements.push(env.DB.prepare(`INSERT INTO honorarium_plan_audit_events
+      (tenant_id, event_id, plan_id, entry_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, NULL, ?4, 'created', ?5, ?6, ?7 WHERE EXISTS
+        (SELECT 1 FROM honorarium_plans WHERE tenant_id = ?1 AND plan_id = ?3 AND created_at = ?5)`)
+    .bind(auth.tenant.id, crypto.randomUUID(), planId, auth.user.id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(),
+      JSON.stringify({ installmentCount: input.installmentCount })));
+  try {
+    const results = await env.DB.batch(statements);
+    if (results.some((result) => (result.meta.changes ?? 0) !== 1)) return jsonResponse({ error: "write_failed" }, 500);
+  } catch (error) {
+    if (error instanceof Error && /UNIQUE|idempotency/i.test(error.message)) {
+      const existing = await env.DB.prepare(`SELECT plan_id, client_id, case_id, description, total_cents, installment_count, first_due_on
+        FROM honorarium_plans WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`)
+        .bind(auth.tenant.id, input.idempotencyKey).first<Record<string, unknown>>();
+      if (existing) {
+        const sameRequest = existing.client_id === input.clientId && existing.case_id === input.caseId
+          && existing.description === input.description && Number(existing.total_cents) === input.totalCents
+          && Number(existing.installment_count) === input.installmentCount && existing.first_due_on === input.firstDueOn;
+        if (!sameRequest) return jsonResponse({ error: "idempotency_conflict" }, 409);
+        const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId: String(existing.plan_id) });
+        if (items[0]) return jsonResponse({ item: items[0] }, 200);
+      }
+    }
+    if (error instanceof Error && error.message.includes("FOREIGN KEY")) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+  const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId });
+  return items[0] ? jsonResponse({ item: items[0] }, 201) : jsonResponse({ error: "write_failed" }, 500);
+}
+
+async function updateHonorariumInstallment(request: Request, env: Bindings, auth: TenantSession, planId: string, entryId: string): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const parsed = HonorariumInstallmentUpdateSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  const current = await env.DB.prepare(`SELECT entry_id, updated_at, status FROM financial_entries
+    WHERE tenant_id = ?1 AND plan_id = ?2 AND entry_id = ?3 AND deleted_at IS NULL LIMIT 1`)
+    .bind(auth.tenant.id, planId, entryId).first<{ entry_id: string; updated_at: string; status: string }>();
+  if (!current) return jsonResponse({ error: "not_found" }, 404);
+  if (current.status !== "planned") return jsonResponse({ error: "installment_not_open" }, 409);
+  const now = new Date(Math.max(Date.now(), Date.parse(parsed.data.expectedUpdatedAt) + 1)).toISOString();
+  const requestId = request.headers.get("CF-Ray") ?? crypto.randomUUID();
+  const results = await env.DB.batch([
+    env.DB.prepare(`UPDATE financial_entries SET due_on = ?1, updated_at = ?2, updated_by_user_id = ?3
+      WHERE tenant_id = ?4 AND plan_id = ?5 AND entry_id = ?6 AND updated_at = ?7 AND status = 'planned' AND deleted_at IS NULL`)
+      .bind(parsed.data.dueOn, now, auth.user.id, auth.tenant.id, planId, entryId, parsed.data.expectedUpdatedAt),
+    env.DB.prepare(`UPDATE honorarium_plans SET updated_at = ?1 WHERE tenant_id = ?2 AND plan_id = ?3 AND EXISTS
+      (SELECT 1 FROM financial_entries WHERE tenant_id = ?2 AND plan_id = ?3 AND entry_id = ?4 AND updated_at = ?1)`)
+      .bind(now, auth.tenant.id, planId, entryId),
+    env.DB.prepare(`INSERT INTO honorarium_plan_audit_events
+      (tenant_id, event_id, plan_id, entry_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, ?4, ?5, 'installment_updated', ?6, ?7, ?8 WHERE EXISTS
+        (SELECT 1 FROM financial_entries WHERE tenant_id = ?1 AND plan_id = ?3 AND entry_id = ?4 AND updated_at = ?6)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), planId, entryId, auth.user.id, now, requestId, JSON.stringify({ fields: ["dueOn"] })),
+  ]);
+  if ((results[0]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "conflict" }, 409);
+  if ((results[2]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
+  const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId });
+  return items[0] ? jsonResponse({ item: items[0] }, 200) : jsonResponse({ error: "write_failed" }, 500);
 }
 
 async function createCourtCaseItem(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
   const parsed = CourtCaseCreateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
   const item = parsed.data;
+  if (item.assignment && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  if (item.assignment) {
+    const assignedIds = [...(item.assignment.leadUserId ? [item.assignment.leadUserId] : []), ...item.assignment.collaboratorUserIds];
+    if (assignedIds.length) {
+      const placeholders = assignedIds.map((_, index) => `?${index + 2}`).join(", ");
+      const members = await env.DB.prepare(`SELECT COUNT(*) AS count FROM tenant_memberships
+        WHERE tenant_id = ?1 AND user_id IN (${placeholders})`).bind(auth.tenant.id, ...assignedIds).first<{ count: number }>();
+      if (Number(members?.count ?? 0) !== assignedIds.length) return jsonResponse({ error: "invalid_assignment_member" }, 400);
+    }
+  }
   if (item.matterId) {
     const matter = await env.DB.prepare(`SELECT mc.client_id FROM matters m
       LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
@@ -3052,6 +3797,25 @@ async function createCourtCaseItem(request: Request, env: Bindings, auth: Tenant
     .bind(auth.tenant.id, id, item.matterId ?? null, item.courtName, item.jurisdiction ?? null, item.caseNumber ?? null, item.label ?? null, now, auth.user.id)];
   if (item.clientId) statements.push(env.DB.prepare(`INSERT INTO court_case_clients (tenant_id, case_id, client_id, created_at, created_by_user_id)
     VALUES (?1, ?2, ?3, ?4, ?5)`).bind(auth.tenant.id, id, item.clientId, now, auth.user.id));
+  if (item.assignment?.leadUserId) statements.push(env.DB.prepare(`INSERT INTO court_case_assignments
+      (tenant_id, case_id, user_id, role, assigned_by_user_id, created_at, updated_at)
+      SELECT ?1, ?2, ?3, 'lead', ?4, ?5, ?5 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND created_at = ?5)
+        AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)`)
+    .bind(auth.tenant.id, id, item.assignment.leadUserId, auth.user.id, now));
+  for (const userId of item.assignment?.collaboratorUserIds ?? []) statements.push(env.DB.prepare(`INSERT INTO court_case_assignments
+      (tenant_id, case_id, user_id, role, assigned_by_user_id, created_at, updated_at)
+      SELECT ?1, ?2, ?3, 'collaborator', ?4, ?5, ?5 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND created_at = ?5)
+        AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)`)
+    .bind(auth.tenant.id, id, userId, auth.user.id, now));
+  if (item.assignment) statements.push(env.DB.prepare(`INSERT INTO court_case_assignment_audit_events
+      (tenant_id, event_id, case_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, ?4, 'created', ?5, ?6, ?7 WHERE EXISTS
+        (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?3 AND created_at = ?5)`)
+    .bind(auth.tenant.id, crypto.randomUUID(), id, auth.user.id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(),
+      JSON.stringify({ leadCount: Number(Boolean(item.assignment.leadUserId)), collaboratorCount: item.assignment.collaboratorUserIds.length,
+        leadUserId: item.assignment.leadUserId, collaboratorUserIds: item.assignment.collaboratorUserIds })));
   statements.push(env.DB.prepare(`INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
     SELECT ?1, ?2, ?3, 'court_case', ?4, 'created', ?5, ?6, ?7 WHERE EXISTS
       (SELECT 1 FROM court_cases WHERE tenant_id = ?1 AND case_id = ?4 AND created_at = ?5)`)
@@ -3059,7 +3823,7 @@ async function createCourtCaseItem(request: Request, env: Bindings, auth: Tenant
   try {
     const results = await env.DB.batch(statements);
     if ((results[0]?.meta.changes ?? 0) !== 1 || (results.at(-1)?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
-    const row = await courtCaseRow(env, auth.tenant.id, id);
+    const row = await courtCaseRow(env, auth.tenant.id, id, auth.user.id);
     return row ? jsonResponse({ item: mapRow("court_case", row) }, 201) : jsonResponse({ error: "write_failed" }, 500);
   } catch (error) {
     if (error instanceof Error && error.message.includes("court_case_client_mismatch")) return jsonResponse({ error: "court_case_client_mismatch" }, 409);
@@ -3083,52 +3847,78 @@ async function createItem(request: Request, env: Bindings, auth: TenantSession, 
   switch (entity) {
     case "task": {
       const item = value as z.infer<typeof TaskCreateSchema>;
-      if (item.matterId) {
-        const activeMatter = await env.DB.prepare("SELECT matter_id FROM matters WHERE tenant_id = ?1 AND matter_id = ?2 AND status = 'active' AND deleted_at IS NULL")
-          .bind(auth.tenant.id, item.matterId).first();
-        if (!activeMatter) return jsonResponse({ error: "not_found" }, 404);
-      }
-      const taskSql = item.matterId
-        ? `INSERT INTO tasks (tenant_id, task_id, matter_id, title, notes, status, scheduled_on, created_at, updated_at, created_by_user_id, updated_by_user_id)
-           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9 WHERE EXISTS
-             (SELECT 1 FROM matters WHERE tenant_id = ?1 AND matter_id = ?3 AND status = 'active' AND deleted_at IS NULL)`
-        : `INSERT INTO tasks (tenant_id, task_id, matter_id, title, notes, status, scheduled_on, created_at, updated_at, created_by_user_id, updated_by_user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9)`;
-      insert = env.DB.prepare(taskSql)
-        .bind(...common, item.matterId ?? null, item.title, item.notes ?? null, item.status ?? "todo", item.scheduledOn ?? null, now, auth.user.id);
+      insert = env.DB.prepare(`INSERT INTO tasks (tenant_id, task_id, matter_id, title, notes, status, scheduled_on,
+          created_at, updated_at, created_by_user_id, updated_by_user_id, case_id, client_id, origin_hash, origin_case_id, task_time)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9, ?10, ?11, ?12, ?14, ?13
+        WHERE (?3 IS NULL OR EXISTS (SELECT 1 FROM matters WHERE tenant_id=?1 AND matter_id=?3 AND status='active' AND deleted_at IS NULL))
+          AND (?10 IS NULL OR EXISTS (SELECT 1 FROM court_cases WHERE tenant_id=?1 AND case_id=?10 AND status='active' AND deleted_at IS NULL))
+          AND (?11 IS NULL OR EXISTS (SELECT 1 FROM clients WHERE tenant_id=?1 AND client_id=?11 AND status='active'))
+          AND (?12 IS NULL OR EXISTS (SELECT 1 FROM court_publications p JOIN court_cases c ON c.tenant_id=p.tenant_id AND c.case_id=p.case_id
+            WHERE p.tenant_id=?1 AND p.case_id=?14 AND p.source_hash=?12 AND p.deadline_source_inactive=0 AND c.status='active' AND c.deleted_at IS NULL))`)
+        .bind(...common, item.matterId ?? null, item.title, item.notes ?? null, item.status ?? "todo", item.scheduledOn ?? null,
+          now, auth.user.id, item.caseId ?? null, item.clientId ?? null, item.origin?.sourceHash ?? null, item.taskTime ?? null, item.origin?.caseId ?? null);
       break;
     }
     case "appointment": {
       const item = value as z.infer<typeof AppointmentCreateSchema>;
       if (!validTimezone(item.timezone)) return jsonResponse({ error: "invalid_request", details: [{ path: "timezone", code: "invalid_timezone" }] }, 400);
-      insert = env.DB.prepare(`INSERT INTO appointments (tenant_id, appointment_id, matter_id, case_id, title, starts_at, ends_at, timezone, location, notes, status, created_at, updated_at, created_by_user_id, updated_by_user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'scheduled', ?11, ?11, ?12, ?12)`)
-        .bind(...common, item.matterId ?? null, item.caseId ?? null, item.title, item.startsAt, item.endsAt, item.timezone, item.location ?? null, item.notes ?? null, now, auth.user.id);
+      insert = env.DB.prepare(`INSERT INTO appointments (tenant_id, appointment_id, matter_id, case_id, title, starts_at, ends_at, timezone, location, notes, status, created_at, updated_at, created_by_user_id, updated_by_user_id, client_id)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'scheduled', ?11, ?11, ?12, ?12, ?13
+        WHERE (?3 IS NULL OR EXISTS (SELECT 1 FROM matters WHERE tenant_id=?1 AND matter_id=?3 AND status='active' AND deleted_at IS NULL))
+          AND (?4 IS NULL OR EXISTS (SELECT 1 FROM court_cases WHERE tenant_id=?1 AND case_id=?4 AND status='active' AND deleted_at IS NULL))
+          AND (?13 IS NULL OR EXISTS (SELECT 1 FROM clients WHERE tenant_id=?1 AND client_id=?13 AND status='active'))`)
+        .bind(...common, item.matterId ?? null, item.caseId ?? null, item.title, item.startsAt, item.endsAt, item.timezone,
+          item.location ?? null, item.notes ?? null, now, auth.user.id, item.clientId ?? null);
       break;
     }
     case "financial_entry": {
       const item = value as z.infer<typeof FinancialEntryCreateSchema>;
       if (!validTimezone(item.timezone)) return jsonResponse({ error: "invalid_request", details: [{ path: "timezone", code: "invalid_timezone" }] }, 400);
       if (item.occurredAt && !item.timezone) return jsonResponse({ error: "invalid_request", details: [{ path: "timezone", code: "required_with_occurredAt" }] }, 400);
-      insert = env.DB.prepare(`INSERT INTO financial_entries (tenant_id, entry_id, matter_id, case_id, kind, description, amount_cents, currency, status, due_on, occurred_at, timezone, category, created_at, updated_at, created_by_user_id, updated_by_user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'BRL', 'planned', ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?13)`)
-        .bind(...common, item.matterId ?? null, item.caseId ?? null, item.kind, item.description, item.amountCents, item.dueOn ?? null, item.occurredAt ?? null, item.timezone ?? null, item.category ?? null, now, auth.user.id);
+      const isLinked = Boolean(item.clientId || item.caseId || item.matterId);
+      if (isLinked && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+      let clientId = item.clientId ?? null;
+      let matterId = item.matterId ?? null;
+      if (item.caseId) {
+        const linked = await env.DB.prepare(`SELECT c.status, c.matter_id,
+            COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+          FROM court_cases c
+          LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
+          LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id
+          WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND c.deleted_at IS NULL`)
+          .bind(auth.tenant.id, item.caseId).first<{ status: string; matter_id: string | null; linked_client_id: string | null }>();
+        if (!linked || linked.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+        if (matterId && matterId !== linked.matter_id) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+        matterId = linked.matter_id;
+        if (clientId && linked.linked_client_id && clientId !== linked.linked_client_id) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+        clientId ??= linked.linked_client_id;
+      }
+      if (matterId) {
+        const linkedMatter = await env.DB.prepare(`SELECT m.status, mc.client_id FROM matters m
+          LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
+          WHERE m.tenant_id = ?1 AND m.matter_id = ?2 AND m.deleted_at IS NULL`)
+          .bind(auth.tenant.id, matterId).first<{ status: string; client_id: string | null }>();
+        if (!linkedMatter || linkedMatter.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+        if (clientId && linkedMatter.client_id && clientId !== linkedMatter.client_id) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+        clientId ??= linkedMatter.client_id;
+      }
+      if (clientId) {
+        const activeClient = await env.DB.prepare("SELECT status FROM clients WHERE tenant_id = ?1 AND client_id = ?2")
+          .bind(auth.tenant.id, clientId).first<{ status: string }>();
+        if (!activeClient || activeClient.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+      }
+      insert = env.DB.prepare(`INSERT INTO financial_entries (tenant_id, entry_id, matter_id, case_id, client_id, owner_only,
+          kind, description, amount_cents, currency, status, due_on, occurred_at, timezone, category, created_at, updated_at, created_by_user_id, updated_by_user_id)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'BRL', 'planned', ?10, ?11, ?12, ?13, ?14, ?14, ?15, ?15)`)
+        .bind(...common, matterId, item.caseId ?? null, clientId, Number(isLinked), item.kind, item.description, item.amountCents,
+          item.dueOn ?? null, item.occurredAt ?? null, item.timezone ?? null, item.category ?? null, now, auth.user.id);
       break;
     }
   }
   try {
     const requestId = request.headers.get("CF-Ray") ?? crypto.randomUUID();
-    if (!(await insertWithAudit(env, auth, entity, id, insert, requestId))) {
-      if (entity === "task") {
-        const item = value as z.infer<typeof TaskCreateSchema>;
-        if (item.matterId) {
-          const activeMatter = await env.DB.prepare("SELECT matter_id FROM matters WHERE tenant_id = ?1 AND matter_id = ?2 AND status = 'active' AND deleted_at IS NULL")
-            .bind(auth.tenant.id, item.matterId).first();
-          if (!activeMatter) return jsonResponse({ error: "not_found" }, 404);
-        }
-      }
-      return jsonResponse({ error: "write_failed" }, 500);
-    }
-    const table = entityTable[entity].table;
-    const row = await env.DB.prepare(`SELECT * FROM ${table} WHERE tenant_id = ?1 AND ${entityTable[entity].idColumn} = ?2 AND deleted_at IS NULL`)
-      .bind(auth.tenant.id, id).first<Record<string, unknown>>();
+    const { inserted, row } = await insertWithAudit(env, auth, entity, id, insert, requestId);
+    if (!inserted && (entity === "task" || entity === "appointment")) return jsonResponse({ error: "not_found" }, 404);
     if (!row) return jsonResponse({ error: "write_failed" }, 500);
     return jsonResponse({ item: mapRow(entity, row) }, 201);
   } catch (error) {
@@ -3174,10 +3964,22 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
   if (!(config.statusValues as readonly string[]).includes(statusValue)) return jsonResponse({ error: "invalid_request", details: [{ path: "status", code: "invalid_value" }] }, 400);
   const fromStatuses = statusTransitions[entity][statusValue as keyof typeof statusTransitions[typeof entity]] as readonly string[] | undefined;
   if (!fromStatuses?.length) return jsonResponse({ error: "invalid_request", details: [{ path: "status", code: "unsupported_transition" }] }, 400);
+  let planId: string | null = null;
+  if (entity === "financial_entry") {
+    const entry = await env.DB.prepare(`SELECT owner_only, plan_id FROM financial_entries
+      WHERE tenant_id = ?1 AND entry_id = ?2 AND deleted_at IS NULL LIMIT 1`)
+      .bind(auth.tenant.id, itemId).first<{ owner_only: number; plan_id: string | null }>();
+    if (!entry) return jsonResponse({ error: "not_found" }, 404);
+    if (Number(entry.owner_only) === 1 && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+    planId = entry.plan_id;
+  }
   const now = new Date(Math.max(Date.now(), Date.parse(expectedUpdatedAt) + 1)).toISOString();
   const deletedAt = null;
   const fromStatusPlaceholders = fromStatuses.map((_, index) => `?${8 + index}`);
-  const update = env.DB.prepare(`UPDATE ${config.table} SET status = ?1, updated_at = ?2, updated_by_user_id = ?3, deleted_at = ?4
+  const paymentFields = entity === "financial_entry"
+    ? ", occurred_at = CASE WHEN ?1 = 'paid' THEN ?2 ELSE NULL END, timezone = CASE WHEN ?1 = 'paid' THEN 'America/Sao_Paulo' ELSE NULL END"
+    : "";
+  const update = env.DB.prepare(`UPDATE ${config.table} SET status = ?1, updated_at = ?2, updated_by_user_id = ?3, deleted_at = ?4${paymentFields}
     WHERE tenant_id = ?5 AND ${config.idColumn} = ?6 AND updated_at = ?7 AND deleted_at IS NULL AND status IN (${fromStatusPlaceholders.join(", ")})`)
     .bind(statusValue, now, auth.user.id, deletedAt, auth.tenant.id, itemId, expectedUpdatedAt, ...fromStatuses);
   const audit = env.DB.prepare(
@@ -3185,8 +3987,15 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
      SELECT ?1, ?2, ?3, ?4, ?5, 'status_changed', ?6, ?7, ?9 WHERE changes() = 1 AND EXISTS
        (SELECT 1 FROM ${config.table} WHERE tenant_id = ?1 AND ${config.idColumn} = ?5 AND status = ?8 AND updated_at = ?6 AND updated_by_user_id = ?3)`,
   ).bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entity, itemId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), statusValue, JSON.stringify({ status: statusValue }));
+  const statements: D1PreparedStatement[] = [update, audit];
+  if (planId) statements.push(env.DB.prepare(`INSERT INTO honorarium_plan_audit_events
+      (tenant_id, event_id, plan_id, entry_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, ?4, ?5, 'status_changed', ?6, ?7, ?8 WHERE EXISTS
+        (SELECT 1 FROM financial_entries WHERE tenant_id = ?1 AND entry_id = ?4 AND plan_id = ?3 AND status = ?9 AND updated_at = ?6)`)
+    .bind(auth.tenant.id, crypto.randomUUID(), planId, itemId, auth.user.id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(),
+      JSON.stringify({ status: statusValue }), statusValue));
   try {
-    const results = await env.DB.batch([update, audit]);
+    const results = await env.DB.batch(statements);
     const updateChanges = results[0]?.meta.changes ?? 0;
     const auditChanges = results[1]?.meta.changes ?? 0;
     if (updateChanges !== 1) {
@@ -3194,7 +4003,7 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
         .bind(auth.tenant.id, itemId).first<{ status: string }>();
       return current ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
     }
-    if (auditChanges !== 1) return jsonResponse({ error: "write_failed" }, 500);
+    if (auditChanges !== 1 || (planId && (results[2]?.meta.changes ?? 0) !== 1)) return jsonResponse({ error: "write_failed" }, 500);
     return jsonResponse({ status: statusValue, updatedAt: now }, 200);
   } catch {
     return jsonResponse({ error: "write_failed" }, 500);
@@ -3205,12 +4014,61 @@ async function updateFinancialEntry(request: Request, env: Bindings, auth: Tenan
   const parsed = FinancialEntryUpdateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
 
+  const currentEntry = await env.DB.prepare(`SELECT owner_only, plan_id, matter_id, case_id, client_id FROM financial_entries
+    WHERE tenant_id = ?1 AND entry_id = ?2 AND deleted_at IS NULL LIMIT 1`)
+    .bind(auth.tenant.id, itemId).first<{ owner_only: number; plan_id: string | null; matter_id: string | null; case_id: string | null; client_id: string | null }>();
+  if (!currentEntry) return jsonResponse({ error: "not_found" }, 404);
+  if (Number(currentEntry.owner_only) === 1 && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  if (currentEntry.plan_id) return jsonResponse({ error: "use_installment_update" }, 409);
+
+  const linksChanged = parsed.data.clientId !== undefined || parsed.data.caseId !== undefined || parsed.data.matterId !== undefined;
+  const relatedLinkChanged = (parsed.data.caseId !== undefined && parsed.data.caseId !== currentEntry.case_id)
+    || (parsed.data.matterId !== undefined && parsed.data.matterId !== currentEntry.matter_id);
+  let clientId = parsed.data.clientId !== undefined ? parsed.data.clientId : relatedLinkChanged ? null : currentEntry.client_id;
+  const caseId = parsed.data.caseId !== undefined ? parsed.data.caseId : currentEntry.case_id;
+  let matterId = parsed.data.matterId !== undefined ? parsed.data.matterId : relatedLinkChanged ? null : currentEntry.matter_id;
+  if (linksChanged && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  if (linksChanged && caseId) {
+    const selectedCase = await env.DB.prepare(`SELECT c.status, c.matter_id,
+        COALESCE(direct_client.client_id, matter_client.client_id) AS linked_client_id
+      FROM court_cases c
+      LEFT JOIN court_case_clients direct_client ON direct_client.tenant_id = c.tenant_id AND direct_client.case_id = c.case_id
+      LEFT JOIN matter_clients matter_client ON matter_client.tenant_id = c.tenant_id AND matter_client.matter_id = c.matter_id
+      WHERE c.tenant_id = ?1 AND c.case_id = ?2 AND c.deleted_at IS NULL`)
+      .bind(auth.tenant.id, caseId).first<{ status: string; matter_id: string | null; linked_client_id: string | null }>();
+    if (!selectedCase || selectedCase.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+    if (matterId && matterId !== selectedCase.matter_id) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+    matterId = selectedCase.matter_id;
+    if (clientId && selectedCase.linked_client_id && clientId !== selectedCase.linked_client_id) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+    clientId ??= selectedCase.linked_client_id;
+  }
+  if (linksChanged && matterId) {
+    const selectedMatter = await env.DB.prepare(`SELECT m.status, mc.client_id FROM matters m
+      LEFT JOIN matter_clients mc ON mc.tenant_id = m.tenant_id AND mc.matter_id = m.matter_id
+      WHERE m.tenant_id = ?1 AND m.matter_id = ?2 AND m.deleted_at IS NULL`)
+      .bind(auth.tenant.id, matterId).first<{ status: string; client_id: string | null }>();
+    if (!selectedMatter || selectedMatter.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+    if (clientId && selectedMatter.client_id && clientId !== selectedMatter.client_id) return jsonResponse({ error: "financial_link_mismatch" }, 409);
+    clientId ??= selectedMatter.client_id;
+  }
+  if (linksChanged && clientId) {
+    const selectedClient = await env.DB.prepare("SELECT status FROM clients WHERE tenant_id = ?1 AND client_id = ?2")
+      .bind(auth.tenant.id, clientId).first<{ status: string }>();
+    if (!selectedClient || selectedClient.status !== "active") return jsonResponse({ error: "not_found" }, 404);
+  }
+
   const columns = ["kind", "description", "amountCents", "dueOn", "category"] as const;
   const columnNames = { kind: "kind", description: "description", amountCents: "amount_cents", dueOn: "due_on", category: "category" } as const;
   const updates: Array<{ column: string; value: string | number | null }> = [];
   for (const key of columns) {
     const value = parsed.data[key];
     if (value !== undefined) updates.push({ column: columnNames[key], value });
+  }
+  if (linksChanged) {
+    if (parsed.data.matterId !== undefined || parsed.data.caseId !== undefined) updates.push({ column: "matter_id", value: matterId });
+    if (parsed.data.caseId !== undefined) updates.push({ column: "case_id", value: caseId });
+    if (parsed.data.clientId !== undefined || parsed.data.caseId !== undefined || parsed.data.matterId !== undefined) updates.push({ column: "client_id", value: clientId });
+    updates.push({ column: "owner_only", value: Number(Number(currentEntry.owner_only) === 1 || Boolean(clientId || caseId || matterId)) });
   }
 
   const now = new Date(Math.max(Date.now(), Date.parse(parsed.data.expectedUpdatedAt) + 1)).toISOString();
@@ -3245,6 +4103,52 @@ async function updateFinancialEntry(request: Request, env: Bindings, auth: Tenan
     return jsonResponse({ item: mapRow("financial_entry", row) }, 200);
   } catch {
     return jsonResponse({ error: "write_failed" }, 500);
+  }
+}
+
+async function financialSummary(request: Request, env: Bindings, auth: TenantSession): Promise<Response> {
+  if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "GET, OPTIONS" });
+  const params = new URL(request.url).searchParams;
+  if ([...params.keys()].some((key) => key !== "clientId" && key !== "caseId")
+    || params.getAll("clientId").length > 1 || params.getAll("caseId").length > 1) {
+    return jsonResponse({ error: "invalid_query" }, 400);
+  }
+  const clientId = params.get("clientId") ?? null;
+  const caseId = params.get("caseId") ?? null;
+  if ((clientId && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(clientId))
+    || (caseId && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId))) {
+    return jsonResponse({ error: "invalid_query" }, 400);
+  }
+  const today = saoPauloDateOnly();
+  try {
+    const totals = await env.DB.prepare(`SELECT
+        COALESCE(SUM(CASE WHEN kind = 'income' AND status = 'planned' THEN amount_cents ELSE 0 END), 0) AS planned_income_cents,
+        COALESCE(SUM(CASE WHEN kind = 'expense' AND status = 'planned' THEN amount_cents ELSE 0 END), 0) AS planned_expense_cents,
+        COALESCE(SUM(CASE WHEN kind = 'income' AND status = 'paid' THEN amount_cents ELSE 0 END), 0) AS received_income_cents,
+        COALESCE(SUM(CASE WHEN kind = 'expense' AND status = 'paid' THEN amount_cents ELSE 0 END), 0) AS paid_expense_cents,
+        COUNT(CASE WHEN status = 'planned' AND due_on < ?5 THEN 1 END) AS overdue_count,
+        MIN(CASE WHEN kind = 'income' AND status = 'planned' AND due_on >= ?5 THEN due_on END) AS next_income_due_on
+      FROM financial_entries
+      WHERE tenant_id = ?1 AND deleted_at IS NULL AND (?2 = 'owner' OR owner_only = 0)
+        AND (?3 IS NULL OR client_id = ?3) AND (?4 IS NULL OR case_id = ?4)`)
+      .bind(auth.tenant.id, auth.tenant.role, clientId, caseId, today)
+      .first<Record<string, unknown>>();
+    const amount = (value: unknown) => value === null || value === undefined ? 0 : Number(value);
+    const plannedIncomeCents = amount(totals?.planned_income_cents);
+    const plannedExpenseCents = amount(totals?.planned_expense_cents);
+    const receivedIncomeCents = amount(totals?.received_income_cents);
+    const paidExpenseCents = amount(totals?.paid_expense_cents);
+    const overdueCount = amount(totals?.overdue_count);
+    if (![plannedIncomeCents, plannedExpenseCents, receivedIncomeCents, paidExpenseCents, overdueCount].every(Number.isSafeInteger)
+      || [plannedIncomeCents, plannedExpenseCents, receivedIncomeCents, paidExpenseCents, overdueCount].some((value) => value < 0)) {
+      return jsonResponse({ error: "financial_total_out_of_range" }, 500);
+    }
+    return jsonResponse(FinancialSummarySchema.parse({
+      clientId, caseId, plannedIncomeCents, plannedExpenseCents, receivedIncomeCents, paidExpenseCents, overdueCount,
+      nextIncomeDueOn: totals?.next_income_due_on ?? null,
+    }), 200);
+  } catch {
+    return jsonResponse({ error: "financial_summary_unavailable" }, 500);
   }
 }
 
@@ -3395,19 +4299,15 @@ async function updateMatter(request: Request, env: Bindings, auth: TenantSession
 async function updateTask(request: Request, env: Bindings, auth: TenantSession, itemId: string): Promise<Response> {
   const parsed = TaskUpdateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
-  if (parsed.data.matterId) {
-    const targetMatter = await env.DB.prepare("SELECT status FROM matters WHERE tenant_id = ?1 AND matter_id = ?2 AND deleted_at IS NULL")
-      .bind(auth.tenant.id, parsed.data.matterId).first<{ status: string }>();
-    if (!targetMatter) return jsonResponse({ error: "not_found" }, 404);
-    if (targetMatter.status !== "active") {
-      const currentTask = await env.DB.prepare("SELECT matter_id FROM tasks WHERE tenant_id = ?1 AND task_id = ?2 AND deleted_at IS NULL")
-        .bind(auth.tenant.id, itemId).first<{ matter_id: string | null }>();
-      if (currentTask?.matter_id !== parsed.data.matterId) return jsonResponse({ error: "invalid_request", details: [{ path: "matterId", code: "matter_not_active" }] }, 400);
-    }
-  }
   const updates: Array<{ column: string; value: string | null }> = [];
   if (parsed.data.title !== undefined) updates.push({ column: "title", value: parsed.data.title });
-  if (parsed.data.matterId !== undefined) updates.push({ column: "matter_id", value: parsed.data.matterId });
+  const { caseId, clientId, matterId, notes, taskTime } = parsed.data;
+  if (caseId !== undefined || clientId !== undefined || matterId !== undefined) {
+    updates.push({ column: "matter_id", value: matterId ?? null }, { column: "case_id", value: caseId ?? null },
+      { column: "client_id", value: clientId ?? null });
+  }
+  if (notes !== undefined) updates.push({ column: "notes", value: notes });
+  if (taskTime !== undefined || parsed.data.scheduledOn === null) updates.push({ column: "task_time", value: taskTime ?? null });
   if (parsed.data.scheduledOn !== undefined) updates.push({ column: "scheduled_on", value: parsed.data.scheduledOn });
   const now = new Date(Math.max(Date.now(), Date.parse(parsed.data.expectedUpdatedAt) + 1)).toISOString();
   const setValues = updates.map((update, index) => `${update.column} = ?${index + 1}`);
@@ -3423,8 +4323,12 @@ async function updateTask(request: Request, env: Bindings, auth: TenantSession, 
        AND status IN ('todo', 'in_progress') AND deleted_at IS NULL AND deadline_publication_hash IS NULL
        AND (?${targetMatterIndex} IS NULL OR EXISTS (
          SELECT 1 FROM matters WHERE tenant_id = ?${tenantIndex} AND matter_id = ?${targetMatterIndex} AND status = 'active' AND deleted_at IS NULL
-       ) OR matter_id = ?${targetMatterIndex})`,
-  ).bind(...updates.map((item) => item.value), now, auth.user.id, auth.tenant.id, itemId, parsed.data.expectedUpdatedAt, parsed.data.matterId ?? null);
+       ) OR matter_id = ?${targetMatterIndex})
+       AND (?${targetMatterIndex + 1} IS NULL OR case_id = ?${targetMatterIndex + 1} OR EXISTS (
+         SELECT 1 FROM court_cases WHERE tenant_id=?${tenantIndex} AND case_id=?${targetMatterIndex + 1} AND status='active' AND deleted_at IS NULL))
+       AND (?${targetMatterIndex + 2} IS NULL OR client_id = ?${targetMatterIndex + 2} OR EXISTS (
+         SELECT 1 FROM clients WHERE tenant_id=?${tenantIndex} AND client_id=?${targetMatterIndex + 2} AND status='active'))`,
+  ).bind(...updates.map((item) => item.value), now, auth.user.id, auth.tenant.id, itemId, parsed.data.expectedUpdatedAt, matterId ?? null, caseId ?? null, clientId ?? null);
   const fields = JSON.stringify({ fields: updates.map((item) => item.column) });
   const audit = env.DB.prepare(
     `INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
@@ -3433,15 +4337,20 @@ async function updateTask(request: Request, env: Bindings, auth: TenantSession, 
   ).bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, itemId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), fields);
 
   try {
-    const results = await env.DB.batch([update, audit]);
+    const lookup = env.DB.prepare(`${taskSelect} AND t.task_id=?2`).bind(auth.tenant.id, itemId);
+    const results = await env.DB.batch<Record<string, unknown>>([update, audit, lookup]);
+    const row = results[2]?.results[0];
     if ((results[0]?.meta.changes ?? 0) !== 1) {
-      const current = await env.DB.prepare("SELECT status FROM tasks WHERE tenant_id = ?1 AND task_id = ?2 AND deleted_at IS NULL")
-        .bind(auth.tenant.id, itemId).first<{ status: string }>();
-      return current ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
+      if (!row) return jsonResponse({ error: "not_found" }, 404);
+      if (matterId && matterId !== row.matter_id) {
+        const target = await env.DB.prepare("SELECT status FROM matters WHERE tenant_id=?1 AND matter_id=?2 AND deleted_at IS NULL")
+          .bind(auth.tenant.id, matterId).first<{ status: string }>();
+        if (!target) return jsonResponse({ error: "not_found" }, 404);
+        if (target.status !== "active") return jsonResponse({ error: "invalid_request", details: [{ path: "matterId", code: "matter_not_active" }] }, 400);
+      }
+      return jsonResponse({ error: "conflict" }, 409);
     }
     if ((results[1]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
-    const row = await env.DB.prepare("SELECT * FROM tasks WHERE tenant_id = ?1 AND task_id = ?2 AND deleted_at IS NULL")
-      .bind(auth.tenant.id, itemId).first<Record<string, unknown>>();
     if (!row) return jsonResponse({ error: "write_failed" }, 500);
     return jsonResponse({ item: mapRow("task", row) }, 200);
   } catch (error) {
@@ -3460,10 +4369,10 @@ async function updateAppointment(request: Request, env: Bindings, auth: TenantSe
   const timezone = String(current.timezone);
   if (!validTimezone(timezone)) return jsonResponse({ error: "write_failed" }, 500);
   const merged = AppointmentCreateSchema.safeParse({
-    matterId: current.matter_id, caseId: current.case_id, title: parsed.data.title ?? current.title,
+    title: parsed.data.title ?? current.title,
     startsAt: parsed.data.startsAt ?? current.starts_at, endsAt: parsed.data.endsAt ?? current.ends_at,
     timezone, location: parsed.data.location === undefined ? current.location : parsed.data.location,
-    notes: current.notes,
+    notes: parsed.data.notes === undefined ? current.notes : parsed.data.notes,
   });
   if (!merged.success) return jsonResponse({ error: "invalid_request", details: merged.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
 
@@ -3472,11 +4381,18 @@ async function updateAppointment(request: Request, env: Bindings, auth: TenantSe
     { key: "startsAt", column: "starts_at" },
     { key: "endsAt", column: "ends_at" },
     { key: "location", column: "location" },
+    { key: "notes", column: "notes" },
   ] as const;
   const updates: Array<{ column: string; value: string | null }> = [];
   for (const spec of specs) {
     const value = parsed.data[spec.key];
     if (value !== undefined) updates.push({ column: spec.column, value });
+  }
+  // A supplied context replaces the previous one. Omission preserves legacy links.
+  const { caseId, matterId, clientId } = parsed.data;
+  if (caseId !== undefined || matterId !== undefined || clientId !== undefined) {
+    updates.push({ column: "case_id", value: caseId ?? null }, { column: "matter_id", value: matterId ?? null },
+      { column: "client_id", value: clientId ?? null });
   }
   const now = new Date(Math.max(Date.now(), Date.parse(parsed.data.expectedUpdatedAt) + 1)).toISOString();
   const setValues = updates.map((update, index) => `${update.column} = ?${index + 1}`);
@@ -3487,8 +4403,15 @@ async function updateAppointment(request: Request, env: Bindings, auth: TenantSe
   const expectedIndex = updates.length + 5;
   const update = env.DB.prepare(
     `UPDATE appointments SET ${setValues.join(", ")}, updated_at = ?${updatedAtIndex}, updated_by_user_id = ?${updatedByIndex}
-     WHERE tenant_id = ?${tenantIndex} AND appointment_id = ?${itemIndex} AND updated_at = ?${expectedIndex} AND status = 'scheduled' AND deleted_at IS NULL`,
-  ).bind(...updates.map((item) => item.value), now, auth.user.id, auth.tenant.id, itemId, parsed.data.expectedUpdatedAt);
+     WHERE tenant_id = ?${tenantIndex} AND appointment_id = ?${itemIndex} AND updated_at = ?${expectedIndex} AND status = 'scheduled' AND deleted_at IS NULL
+       AND (?${expectedIndex + 1} IS NULL OR matter_id = ?${expectedIndex + 1} OR EXISTS (
+         SELECT 1 FROM matters WHERE tenant_id=?${tenantIndex} AND matter_id=?${expectedIndex + 1} AND status='active' AND deleted_at IS NULL))
+       AND (?${expectedIndex + 2} IS NULL OR case_id = ?${expectedIndex + 2} OR EXISTS (
+         SELECT 1 FROM court_cases WHERE tenant_id=?${tenantIndex} AND case_id=?${expectedIndex + 2} AND status='active' AND deleted_at IS NULL))
+       AND (?${expectedIndex + 3} IS NULL OR client_id = ?${expectedIndex + 3} OR EXISTS (
+         SELECT 1 FROM clients WHERE tenant_id=?${tenantIndex} AND client_id=?${expectedIndex + 3} AND status='active'))`,
+  ).bind(...updates.map((item) => item.value), now, auth.user.id, auth.tenant.id, itemId, parsed.data.expectedUpdatedAt,
+    matterId ?? null, caseId ?? null, clientId ?? null);
   const audit = env.DB.prepare(
     `INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
      SELECT ?1, ?2, ?3, 'appointment', ?4, 'updated', ?5, ?6, ?7 WHERE changes() = 1 AND EXISTS
@@ -3496,15 +4419,17 @@ async function updateAppointment(request: Request, env: Bindings, auth: TenantSe
   ).bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, itemId, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(), JSON.stringify({ fields: updates.map((item) => item.column) }));
 
   try {
-    const results = await env.DB.batch([update, audit]);
+    const lookup = env.DB.prepare(`${appointmentSelect} AND t.appointment_id=?2`).bind(auth.tenant.id, itemId);
+    const results = await env.DB.batch<Record<string, unknown>>([update, audit, lookup]);
     if ((results[0]?.meta.changes ?? 0) !== 1) {
-      const stillExists = await env.DB.prepare("SELECT appointment_id FROM appointments WHERE tenant_id = ?1 AND appointment_id = ?2 AND deleted_at IS NULL")
-        .bind(auth.tenant.id, itemId).first();
-      return stillExists ? jsonResponse({ error: "conflict" }, 409) : jsonResponse({ error: "not_found" }, 404);
+      const existing = results[2]?.results[0];
+      if (!existing || existing.updated_at === parsed.data.expectedUpdatedAt && existing.status === "scheduled") {
+        return jsonResponse({ error: "not_found" }, 404);
+      }
+      return jsonResponse({ error: "conflict" }, 409);
     }
     if ((results[1]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
-    const row = await env.DB.prepare("SELECT * FROM appointments WHERE tenant_id = ?1 AND appointment_id = ?2 AND deleted_at IS NULL")
-      .bind(auth.tenant.id, itemId).first<Record<string, unknown>>();
+    const row = results[2]?.results[0];
     if (!row) return jsonResponse({ error: "write_failed" }, 500);
     return jsonResponse({ item: mapRow("appointment", row) }, 200);
   } catch (error) {
@@ -3642,7 +4567,7 @@ function mutationRateLimitScopes(pathname: string, method: string): Array<{ scop
     || /^\/api\/integrations\/(google-drive|microsoft-graph)\/import$/.test(pathname))) {
     scopes.push({ scope: "document-import", policy: apiRateLimitPolicies.documentImports });
   }
-  if (method === "POST" && (pathname === "/api/court-cases/discover-djen"
+  if (method === "POST" && (pathname === "/api/court-cases/discover-djen" || pathname === "/api/court-cases/djen-recipients"
     || /^\/api\/court-cases\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/publications\/sync$/.test(pathname)
     || /^\/api\/court-cases\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/movements$/.test(pathname))) {
     scopes.push({ scope: "court-sync", policy: apiRateLimitPolicies.courtSync });
@@ -3905,6 +4830,44 @@ export default {
           ? { professionalOab: await readProfessionalOab(env, auth) } : {};
         return jsonResponse(SessionResponseSchema.parse({ user: auth.user, tenant: auth.tenant, ...profile }), 200, cors);
       }
+      if (pathname === "/api/office-members") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "GET, OPTIONS" });
+        return secureApiResponse(await listOfficeMembers(env, auth), cors);
+      }
+      const caseAssignmentSegments = pathname.split("/").filter(Boolean);
+      if (caseAssignmentSegments[0] === "api" && caseAssignmentSegments[1] === "court-cases" && caseAssignmentSegments[3] === "assignments") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        const caseId = caseAssignmentSegments[2] ?? "";
+        if (caseAssignmentSegments.length !== 4 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if (request.method === "GET") return secureApiResponse(await readCourtCaseAssignments(env, auth, caseId), cors);
+        if (request.method === "PUT") return secureApiResponse(await saveCourtCaseAssignments(request, env, auth, caseId), cors);
+        return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "GET, PUT, OPTIONS" });
+      }
+      if (pathname === "/api/honorarium-plans") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        return secureApiResponse(await honorariumPlans(request, env, auth), cors);
+      }
+      if (pathname === "/api/financial-summary") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        return secureApiResponse(await financialSummary(request, env, auth), cors);
+      }
+      const honorariumSegments = pathname.split("/").filter(Boolean);
+      if (honorariumSegments[0] === "api" && honorariumSegments[1] === "honorarium-plans" && honorariumSegments[3] === "installments") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        const planId = honorariumSegments[2] ?? "";
+        const entryId = honorariumSegments[4] ?? "";
+        if (honorariumSegments.length !== 5 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(planId) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(entryId)) {
+          return jsonResponse({ error: "not_found" }, 404, cors);
+        }
+        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "PATCH, OPTIONS" });
+        return secureApiResponse(await updateHonorariumInstallment(request, env, auth, planId, entryId), cors);
+      }
       if (pathname === "/api/profile/professional-oab") {
         if (request.method !== "PUT") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "PUT, OPTIONS" });
         const auth = await tenantSession(request, env);
@@ -4006,12 +4969,13 @@ export default {
         }
         return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "POST, OPTIONS" });
       }
-      if (pathname === "/api/court-cases/discover-djen") {
+      if (pathname === "/api/court-cases/discover-djen" || pathname === "/api/court-cases/djen-recipients") {
         const auth = await tenantSession(request, env);
         if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
         if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
         if (request.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "POST, OPTIONS" });
-        return secureApiResponse(await searchDjenCasesByOab(request, env, auth), cors);
+        return secureApiResponse(pathname.endsWith("/djen-recipients")
+          ? await lookupDjenRecipients(request, env) : await searchDjenCasesByOab(request, env, auth), cors);
       }
       const movementSegments = pathname.split("/").filter(Boolean);
       if (movementSegments[0] === "api" && movementSegments[1] === "court-cases" && movementSegments[3] === "movements") {
@@ -4041,11 +5005,13 @@ export default {
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(caseId)) return jsonResponse({ error: "not_found" }, 404, cors);
         if (publicationSegments.length === 4 && request.method === "GET") {
           const query = new URL(request.url).searchParams;
-          if ([...query.keys()].some((key) => key !== "cursor" && key !== "order" && key !== "details")
+          if ([...query.keys()].some((key) => key !== "cursor" && key !== "order" && key !== "details" && key !== "task" && key !== "pending")
+            || (query.has("pending") && (query.getAll("pending").length !== 1 || query.get("pending") !== "1" || query.has("task")))
+            || query.getAll("task").length > 1 || (query.has("task") && (query.has("cursor") || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(query.get("task")!)))
             || query.getAll("cursor").length > 1 || query.getAll("order").length > 1
             || query.getAll("details").length > 1 || (query.has("details") && query.get("details") !== "1")
             || (query.has("order") && query.get("order") !== "event")) return jsonResponse({ error: "invalid_request" }, 400, cors);
-          return secureApiResponse(await readCourtPublications(env, auth, caseId, query.get("cursor"), query.get("order") === "event", query.get("details") === "1"), cors);
+          return secureApiResponse(await readCourtPublications(env, auth, caseId, query.get("cursor"), query.get("order") === "event", query.get("details") === "1", query.get("task"), query.get("pending") === "1"), cors);
         }
         if (publicationSegments.length === 5 && publicationSegments[4] === "sync" && request.method === "POST") {
           if (auth.tenant.role !== "owner") return jsonResponse({ error: "forbidden" }, 403, cors);
@@ -4084,6 +5050,31 @@ export default {
         if (socialDraftSegments.length !== 3 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(draftId)) return jsonResponse({ error: "not_found" }, 404, cors);
         return secureApiResponse(await socialContentDrafts(request, env, auth, draftId), cors);
       }
+      if (pathname === "/api/workspace-search" && request.method === "POST") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        const item = await workspaceSearch(env.DB, auth.tenant.id, auth.user.id, auth.tenant.role, await readJson(request));
+        return secureApiResponse(item ? jsonResponse({ item }, 200) : jsonResponse({ error: "invalid_query" }, 400), cors);
+      }
+      if (pathname === "/api/agenda-window" && request.method === "POST") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        return secureApiResponse(await agendaWindow(request, env, auth), cors);
+      }
+      const record = /^\/api\/workspace-record\/(client|matter)\/([A-Za-z0-9_-]{1,128})$/.exec(pathname);
+      if (record && request.method === "GET") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        const client = record[1] === "client";
+        const row = await env.DB.prepare(client ? "SELECT * FROM clients WHERE tenant_id=?1 AND client_id=?2" :
+          `SELECT m.*, cl.client_id AS linked_client_id, cl.display_name AS linked_client_display_name, cl.status AS linked_client_status
+           FROM matters m LEFT JOIN matter_clients mc ON mc.tenant_id=m.tenant_id AND mc.matter_id=m.matter_id
+           LEFT JOIN clients cl ON cl.tenant_id=m.tenant_id AND cl.client_id=mc.client_id
+           WHERE m.tenant_id=?1 AND m.matter_id=?2 AND m.deleted_at IS NULL`)
+          .bind(auth.tenant.id, record[2]!).first<Record<string, unknown>>();
+        return secureApiResponse(row ? jsonResponse({ item: client ? clientFromRow(row) : mapRow("matter", row) }, 200)
+          : jsonResponse({ error: "not_found" }, 404), cors);
+      }
       if (pathname === "/api/clients") {
         const auth = await tenantSession(request, env);
         if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
@@ -4095,6 +5086,9 @@ export default {
         if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
         const clientId = clientSegments[2]!;
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(clientId)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if (clientSegments.length === 4 && clientSegments[3] === "overview" && request.method === "GET") {
+          return secureApiResponse(await clientOverview(env, auth, clientId, request), cors);
+        }
         if (clientSegments.length === 3 && request.method === "PATCH") return secureApiResponse(await updateClient(request, env, auth, clientId), cors);
         if (clientSegments.length === 4 && clientSegments[3] === "status" && request.method === "POST") return secureApiResponse(await changeClientStatus(request, env, auth, clientId), cors);
         return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "PATCH, POST, OPTIONS" }), cors);

@@ -37,7 +37,7 @@ export default function LoginScreen() {
     } catch {
       setMessage(twoFactorRequired
         ? "Não foi possível confirmar o código. Verifique a conexão e tente novamente."
-        : "Não foi possível conectar à API. Verifique a conexão e tente novamente.");
+        : "Não foi possível acessar o escritório. Verifique a conexão e tente novamente.");
     } finally {
       setBusy(false);
     }
@@ -48,7 +48,7 @@ export default function LoginScreen() {
 
   return (
     <AuthFrame title={twoFactorRequired ? "Confirmar acesso" : "Entrar"} subtitle={twoFactorRequired ? "Use o app autenticador ou um código de recuperação salvo anteriormente." : "Use o e-mail e a senha da sua conta do escritório."}>
-      {!apiConfigured && <StatusMessage>A API não está configurada. Entre em contato com quem administra o app.</StatusMessage>}
+      {!apiConfigured && <StatusMessage>A conexão com o escritório está indisponível. Fale com quem administra o app.</StatusMessage>}
       {connectionIssue ? <StatusMessage>Não foi possível verificar sua sessão. Confira a conexão e tente entrar novamente.</StatusMessage> : null}
       {serviceMaintenance ? <StatusMessage>O sistema está em manutenção. Tente novamente depois que a tela inicial indicar que voltou.</StatusMessage> : null}
       {params.passwordReset === "success" ? <StatusMessage>Sua senha foi alterada e as sessões anteriores foram encerradas. Entre com a senha nova.</StatusMessage> : null}

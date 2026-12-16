@@ -1,5 +1,13 @@
 # Repository Guidelines
 
+## Economia de contexto e validação em segundo plano
+
+- Salvo instrução explícita do usuário, esta regra vale para qualquer modelo principal, inclusive Astra e Sol. O principal decide, implementa, revisa os achados e integra as correções.
+- Quando houver validação, delegue em segundo plano a **Luna com esforço xhigh** a execução de testes, lint, typecheck, build, export, E2E, capturas e comparação visual. Confirme a disponibilidade do modelo antes de delegar. Reutilize uma Luna por padrão. Use outra apenas para trabalho independente. A Luna encarregada executa diretamente, sem redelegar.
+- Envie um resumo curto com escopo, caminhos, restrições, comandos e critérios de aceite. Evite copiar o histórico. Use dados fictícios e serviços locais isolados. Guarde artefatos e logs fora do Git em `.local/`. Retorne comandos, resultados, falhas acionáveis e caminhos das evidências.
+- Continue o trabalho independente enquanto a validação roda. Evite repetir comandos ou ler logs inteiros. Após uma correção, peça à mesma Luna para repetir apenas o que foi afetado. Preserve as verificações obrigatórias e informe o que ficou sem validar.
+- Se Luna xhigh ou a delegação estiver indisponível, avise e prossiga com o trabalho independente. Peça autorização antes de transferir a execução para outro modelo ou consumir o principal com essas rotinas.
+
 ## Project Mission & AI/Human Handoff
 
 This repository is evolving from a public law-office website into a private, mobile-first legal productivity app. After an interruption, read `docs/ai/CURRENT_STATE.md` first; before product or architecture changes, read `docs/PLANO_EXECUCAO_MARCIA.md` and the relevant document linked there. The master plan is canonical for decisions, research and open work; the AI checkpoint is a short navigation aid. Update both when a milestone changes.
@@ -40,8 +48,16 @@ Vitest runs in jsdom with Testing Library matchers configured by `src/test/setup
 
 Recent history uses short imperative summaries, sometimes with Conventional Commit prefixes such as `fix:` and `ci:`. Prefer `type: concise description` (for example, `fix: preserve route on page refresh`) and keep each commit focused. Pull requests should explain the user-visible change, list verification commands, link relevant issues, and include before/after screenshots for visual work. For code changes, run the appropriate checks before requesting review and report exact commands/results; never claim a test ran if it did not. The planned CI/E2E gates are in `docs/plano/04_SEGURANCA_CI_TESTES_OPERACAO.md`.
 
+## Versionamento e publicação
+
+- Não publique alterações diretamente de uma árvore de trabalho sem commit. Antes de cada publicação, confira branch e `git status`, conclua a revisão e as validações previstas, crie um commit descritivo e envie-o (`push`) para a branch remota correspondente.
+- Publique a partir do commit enviado e confirme o SHA remoto e o resultado da CI. Se a publicação falhar, registre o estado e a causa antes de tentar novamente.
+- Para alterações locais ainda em andamento, não faça `push` nem publicação sem pedido explícito; mantenha-as identificáveis por commits pequenos e coerentes.
+
 ## Design System & UX (app `apps/mobile`)
 
+- Em fluxos de negócio, procure inconsistências também nas telas equivalentes. Tarefas e compromissos compartilham a busca de vínculo. Mostre sugestões após digitação e exija seleção explícita. Prefira busca por texto para listas extensas e controles compactos para poucas escolhas fixas.
+- Mantenha credenciais, agendamentos automáticos e diagnósticos em Configurações. Nas telas de trabalho, exponha só a ação necessária, seu resultado e como resolver falhas. Consulte as integrações sob demanda.
 - Use the [Clearpath review](docs/plano/12_REESTRUTURACAO_VISUAL_LOVABLE.md) and its screen captures for the app's composition, spacing, controls, navigation and motion. Use the public institutional site for the office's official logo, wine/gold/cream palette and editorial identity. Preserve existing app flows and backend behavior when porting a reference interaction.
 - Every UI change must record the Clearpath/Lovable screen and comparable desktop/mobile evidence. Apply the institutional identity through app tokens and assets. Follow the execution and acceptance checklist in plan 12.
 - Tokens live only in `apps/mobile/src/theme.ts` (`colors`, `styles`); screens must not hardcode colors, radii or shadows — add a token instead. Why: one source keeps the marsala/gold identity consistent with the public site.

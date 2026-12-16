@@ -64,7 +64,7 @@ function RouteProtection({ children }: React.PropsWithChildren) {
   const firstSegment = segments[0] as string | undefined;
   const routeRoot = pathname.split("/").filter(Boolean)[0] ?? "";
   const authenticationRoute = pathname === "/login" || pathname === "/setup" || pathname === "/forgot-password" || pathname === "/reset-password";
-  const privatePathRoots = ["agenda", "arquivos", "conteudo", "financeiro", "pesquisa", "processo", "processos", "revisao", "seguranca"];
+  const privatePathRoots = ["agenda", "arquivos", "clientes", "configuracoes", "conteudo", "financeiro", "pesquisa", "processo", "processos", "revisao", "seguranca"];
   // URL paths are authoritative during auth-route transitions. Expo Router can
   // retain the old tab segments for a render after logout; use segments only
   // to identify the private tab index, whose URL is also `/`.

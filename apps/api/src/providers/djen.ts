@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import { DjenPublicationDetailsSchema, isValidCnjCaseNumber } from "../../../../packages/contracts/src/index";
+import { DjenPublicationDetailsSchema, DjenRecipientSchema, isValidCnjCaseNumber } from "../../../../packages/contracts/src/index";
 
 export type DjenPublication = {
   sourceHash: string;
@@ -30,6 +30,7 @@ const hosts: Record<DjenEnvironment, string> = {
 const publicationHashPattern = /^[A-Za-z0-9_-]{12,128}$/;
 const maximumResponseBytes = 1_048_576;
 const maximumPageItems = 100;
+const discoveryPageSize = 5;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -259,13 +260,55 @@ export async function fetchDjenPublications(
   return { items: result.items.map((item) => parsePublication(item, digits)), remainingRequests: result.remainingRequests };
 }
 
+type Recipient = z.infer<typeof DjenRecipientSchema>;
+
+function publicRecipients(item: Record<string, unknown>): Recipient[] {
+  if (item.ativo !== true || item.sigiloso === true || item.segredoJustica === true || item.segredo_justica === true) return [];
+  if (!Array.isArray(item.destinatarios)) return [];
+  const entries = item.destinatarios.map(asRecord);
+  const restricted = /\bsigilo\b|\bsigilos[oa]s?\b|segredo de justi[cç]a/i;
+  if (entries.some((entry) => typeof entry?.nome === "string" && restricted.test(entry.nome))) return [];
+  return entries.flatMap((entry) => {
+    if (typeof entry?.nome !== "string") return [];
+    const name = entry.nome.trim().replace(/\s+/g, " ");
+    if (!name || name.length > 160 || /^v[ií]timas?(?: \d+)?$/i.test(name) || /\d{3}\.?\d{3}\.?\d{3}-?\d{2}/.test(name)) return [];
+    const pole = typeof entry.polo === "string" && /^[A-Z]{1,3}$/.test(entry.polo) ? entry.polo : null;
+    return [{ name, pole }];
+  });
+}
+
+function distinctRecipients(recipients: Recipient[]): Recipient[] {
+  return [...new Map(recipients.map((r) => [JSON.stringify([r.name.toLocaleLowerCase("pt-BR"), r.pole]), r])).values()].slice(0, 250);
+}
+
+export async function fetchDjenRecipients(
+  processNumber: string, page: number, environment: DjenEnvironment, userAgent: string, fetcher: typeof fetch = fetch,
+) {
+  const digits = normalizedProcessNumber(processNumber);
+  const pageSize = discoveryPageSize;
+  const url = new URL(hosts[environment]);
+  url.search = new URLSearchParams({ numeroProcesso: digits, pagina: String(page), itensPorPagina: String(pageSize) }).toString();
+  const result = await fetchDjenPage(url, fetcher, userAgent);
+  if (result.status !== "success" || result.items.length > pageSize) throw new DjenProviderError("invalid_response");
+  const recipients = result.items.flatMap((value) => {
+    const item = asRecord(value);
+    return item && typeof item.numero_processo === "string" && normalizedProcessNumber(item.numero_processo) === digits
+      ? publicRecipients(item) : [];
+  });
+  return {
+    recipients: distinctRecipients(recipients),
+    hasMore: result.items.length === pageSize && (typeof result.count !== "number" || result.count > page * pageSize),
+    remainingRequests: result.remainingRequests,
+  };
+}
+
 export async function discoverDjenCases(
   query: { oabNumber: string; oabState: string; startDate: string; endDate: string; page: number },
   environment: DjenEnvironment,
   fetcher: typeof fetch = fetch,
   userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 ) {
-  const pageSize = 5;
+  const pageSize = discoveryPageSize;
   const number = query.oabNumber.replace(/^0+/, "");
   const url = new URL(hosts[environment]);
   url.search = new URLSearchParams({
@@ -280,7 +323,7 @@ export async function discoverDjenCases(
   const result = await fetchDjenPage(url, fetcher, userAgent);
   if (result.status !== "success" || result.items.length > pageSize) throw new DjenProviderError("invalid_response");
   const sourceCount = typeof result.count === "number" && Number.isSafeInteger(result.count) && result.count >= 0 ? result.count : null;
-  const cases = new Map<string, { caseNumber: string; tribunalCode: string; availableOn: string }>();
+  const cases = new Map<string, NonNullable<ReturnType<typeof projectDjenDiscoveryItem>>>();
   let omittedCount = 0;
   for (const value of result.items) {
     const item = asRecord(value);
@@ -290,7 +333,8 @@ export async function discoverDjenCases(
       continue;
     }
     const previous = cases.get(candidate.caseNumber);
-    if (!previous || candidate.availableOn > previous.availableOn) cases.set(candidate.caseNumber, candidate);
+    const latest = !previous || candidate.availableOn > previous.availableOn ? candidate : previous;
+    cases.set(candidate.caseNumber, { ...latest, recipients: distinctRecipients([...(previous?.recipients ?? []), ...candidate.recipients]) });
   }
   return {
     sourceCount,
@@ -324,7 +368,7 @@ function projectDjenDiscoveryItem(
   const tribunalCode = nonEmptyString(item, "siglaTribunal", 12);
   if (!caseNumber || !availableOn || availableOn < query.startDate || availableOn > query.endDate
     || !tribunalCode || !/^[A-Z0-9]{2,12}$/.test(tribunalCode)) return null;
-  return { caseNumber, tribunalCode, availableOn };
+  return { caseNumber, tribunalCode, availableOn, recipients: publicRecipients(item) };
 }
 
 export function djenCertificateUrl(sourceHash: string, environment: DjenEnvironment): string {

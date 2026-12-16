@@ -12,13 +12,22 @@ import { GuidedTourOverlay } from "@/GuidedTourOverlay";
 const destinations = [
   { name: "index", label: "Hoje", icon: "sunny-outline" },
   { name: "processos", label: "Processos", icon: "folder-open-outline" },
+  { name: "clientes", label: "Clientes", icon: "people-outline" },
   { name: "agenda", label: "Agenda", icon: "calendar-outline" },
   { name: "financeiro", label: "Financeiro", icon: "wallet-outline" },
   { name: "arquivos", label: "Arquivos", icon: "document-text-outline" },
   { name: "pesquisa", label: "Pesquisa", icon: "search-outline" },
   { name: "conteudo", label: "Conteúdo", icon: "megaphone-outline" },
   { name: "seguranca", label: "Conta", icon: "shield-checkmark-outline" },
+  { name: "configuracoes", label: "Configurações", icon: "settings-outline" },
 ] as const;
+const mainMobileRoutes = ["index", "processos", "agenda", "financeiro"] as const;
+const mobileRoutes = mainMobileRoutes.map(name => destinations.find(destination => destination.name === name)!);
+const moreRoutes = destinations.filter(destination => !mobileRoutes.some(route => route.name === destination.name));
+const officeRoutes = destinations.filter(destination => destination.name !== "seguranca" && destination.name !== "configuracoes");
+const accountDestination = destinations.find(destination => destination.name === "seguranca")!;
+const settingsDestination = destinations.find(destination => destination.name === "configuracoes")!;
+
 type BottomTabBarProps = Parameters<NonNullable<ComponentProps<typeof Tabs>["tabBar"]>>[0];
 
 export default function TabLayout() {
@@ -50,7 +59,7 @@ function WorkspaceTabBar({ state, emitter, navigateToTab, sidebar, reduceMotion 
   const [moreOpen, setMoreOpen] = useState(false);
   const moreTrigger = useRef<ViewInstance>(null);
   const selectedName = state.routes[state.index]?.name;
-  const moreDestinations = destinations.slice(4, session ? 8 : 7);
+  const moreDestinations = moreRoutes.filter((destination) => session || destination.name !== "seguranca");
   const isMoreActive = moreDestinations.some((destination) => destination.name === selectedName);
   const restoreMoreFocus = () => {
     const target = findNodeHandle(moreTrigger.current);
@@ -85,16 +94,16 @@ function WorkspaceTabBar({ state, emitter, navigateToTab, sidebar, reduceMotion 
         </View>
       </View>
       <ScrollView contentContainerStyle={navigation.links} accessibilityRole="tablist" aria-label="Áreas do escritório">
-        {destinations.slice(0, 7).map((destination) => <RailLink key={destination.name} destination={destination} selected={selectedName === destination.name} onPress={() => goTo(destination.name)} />)}
+        {officeRoutes.map((destination) => <RailLink key={destination.name} destination={destination} selected={selectedName === destination.name} onPress={() => goTo(destination.name)} />)}
       </ScrollView>
       {session ? <View style={navigation.account}>
-        <RailLink destination={destinations[7]} selected={selectedName === "seguranca"} onPress={() => goTo("seguranca")} />
+        <RailLink destination={accountDestination} selected={selectedName === "seguranca"} onPress={() => goTo("seguranca")} />
+        <RailLink destination={settingsDestination} selected={selectedName === "configuracoes"} onPress={() => goTo("configuracoes")} />
         <Text numberOfLines={1} style={navigation.profile}>{session.user.name}</Text>
       </View> : <Text style={navigation.profile}>{demoMode ? "Demonstração local" : "Escritório"}</Text>}
     </View>
   );
 
-  const mobileRoutes = destinations.slice(0, 4);
   return (
     <>
       <SafeAreaView edges={["bottom"]} style={navigation.bottom}>

@@ -109,8 +109,8 @@ export function CourtJobsSettings({ onBack }: { onBack: () => void }) {
     } finally { setSaving(false); }
   }
 
-  return <Screen eyebrow="Operação" title="Central de automações" subtitle="Configure horários e acompanhe as requisições do escritório." tourScreenId="cases"
-    headerAction={<ActionButton label="Voltar para processos" icon="arrow-back-outline" compact secondary
+  return <Screen eyebrow="Operação" title="Central de automações" subtitle="Configure horários e acompanhe as requisições do escritório."
+    headerAction={<ActionButton label="Voltar para configurações" icon="arrow-back-outline" compact secondary
       onPress={() => { if (dirty) setDiscard(true); else onBack(); }} disabled={saving} />}>
     {discard ? <Card>
       <Text style={styles.strong}>Descartar as alterações da agenda?</Text>

@@ -1,10 +1,64 @@
 # Reestruturação visual do app do escritório
 
+> **Próximas evidências · 13/12/2026.** O [plano 15](./15_ROTINA_JURIDICA_E_GESTAO_FINANCEIRA.md) aplica as referências desta revisão à rotina jurídica e ao controle de caixa. Para cada P00 a P12 registrar aqui a tela Clearpath, desktop e celular antes e depois, estados especiais, manifesto local, chamadas por rota antes e depois, regressão e desvio justificado. Preservar os fluxos atuais. Remoções precisam de registro na seção própria. A rodada local usa `.local/visual-review/plano-15/`. Conferir o estado da validação na seção de retomada do plano 15.
+
+**Rodada local de 13/12/2026.** Hoje D04/M02 e Processos D05–D08/M03–M04 em `P00/playwright/final-*`. A busca abre o ID escolhido mesmo na quinta página. Agenda D10–D11/M05 em `P02/final/round-3` a `round-6`. O rodapé fixo do formulário reúne aviso e confirmação de conflito no celular. Em Financeiro e Arquivos a seleção em Hoje abre um único registro e oferece saída explícita para a lista. Nas fichas a lista de documentos fica recolhida e só consulta ao expandir. Evidências desktop e celular em `.local/visual-review/plano-15/P06/round-3/`. Nos quatro cenários a ficha de cliente fez uma leitura por ação em `/api/documents`. O grupo direto usa `clientId`, o indireto usa `relatedClientId` e a abertura usa `itemId`. Nenhuma leitura externa. O Financeiro deixa de baixar todas as páginas de processos ao entrar. A primeira consulta remota de vínculo fica para a digitação, se a base em memória for parcial. Referências e estado de validação no plano 15. O navegador móvel não substitui a rodada Android.
+
+## Vínculos e busca em 13 de dezembro de 2026
+
+**Rotina do escritório.** Comparar Hoje, Agenda D10–D11/M05, Processos D05–D08/M03–M04, Financeiro e Arquivos. Manter os controles compartilhados e a identidade institucional. Abertura pelo resumo, seleção por texto, retorno e dados além da página inicial são desvios funcionais intencionais a avaliar em desktop e celular. Evidências e limites de cobertura no [plano 15](./15_ROTINA_JURIDICA_E_GESTAO_FINANCEIRA.md#como-retomar).
+
+No plano 15, o cartão de Hoje D04/M02 mostra até três processos com publicações pendentes e a última observação dos dados. Agenda D10–D11/M05 oferece **Ver publicação de origem** na lista e no dia. Nos dois atalhos, comparar a linha do tempo na ficha D08/M04 e a volta ao histórico completo. Cenário sintético em `e2e/plano15-review.spec.ts`. Os filtros usam os registros do escritório e só mudam a leitura inicial da ficha. A regressão passou nas duas larguras. Comparar as capturas `hoje-djen.png` e `agenda-origem.png` indicadas em `.local/visual-review/p07-p11/report.md`.
+
+Na ficha de processo, o guia inicial voltava a Hoje ao montar outra pilha de navegação. O tour agora só navega ao receber um comando. Comparar `.local/visual-review/plano-15/P02/final/round-3/captures/` com `round-4/captures/`, usando as imagens `processo-*-drawer-antes-titulo.png`, `processo-*-compromisso-salvo.png` e `processo-*-retorno-ficha.png`. A repetição confirmou o vínculo com o mesmo processo e o retorno à ficha no Chromium desktop e móvel.
+
+Revisão local com dados fictícios. Para retomar, abrir [Agenda](http://localhost:8081/agenda) na sessão local do escritório, criar um compromisso e digitar “Ana” no vínculo. Conferir a escolha no calendário e editar o mesmo item. Repetir em tarefa e comparar com o seletor de processo em Arquivos.
+
+| Referência Clearpath | Comportamento a conferir |
+| --- | --- |
+| Hoje D04 e M02 | Buscar cliente, assunto ou CNJ. Ao abrir o resultado, respeitar o filtro ativo ou arquivado do registro, a aba de tarefa ou compromisso e o filtro geral para lançamentos. O termo fica na sessão, fora da URL. |
+| Agenda D10–D11 e M05 | Painel lateral no desktop e inferior no celular. Busca vazia sem sugestões. Digitação revela até quatro resultados e permite ver mais. Seleção explícita, troca e remoção. Mostrar o vínculo na lista e no dia. O compromisso também aceita observações e acesso à ficha do processo. Os horários de ambos aceitam quatro dígitos com separador automático. |
+| Processos D05–D07 e M03 | Busca por nome, cliente relacionado e CNJ com ou sem máscara. Seletores de relacionamento com mais de quatro alternativas oferecem filtro por digitação. Reduzir listas de colaboradores e de UFs antes da digitação. Preservar ações de cadastro rápido, destinatários, paginação e confirmação. |
+| Financeiro D12–D13 e M06 | Buscar lançamento por cliente ou processo e identificar o vínculo na linha. Remover o processo incompatível ao substituir ou limpar o cliente e avisar. Exigir cliente pagador nos honorários. |
+| Arquivos D14 e M07 | Buscar PDF por arquivo, processo ou tribunal. Vínculo opcional com processo por digitação. Consultar integrações só ao abrir a importação da nuvem com a conta responsável. Distinguir importação desativada de falha temporária. |
+| Pesquisa D15 e M08, Conteúdo D16 e M09 | Com mais de quatro itens, filtrar consultas salvas por termo ou tribunal e rascunhos por tema, texto ou plataforma. Preservar o registro em edição. |
+| Ficha D08 e M04, Conta D17–D19 e M10 | Configurações abaixo de Conta na lateral, dentro de Mais áreas no celular. Conexões, credenciais e horários de consulta ficam ali. A consulta oficial e o trabalho da advogada continuam nas telas de negócio. |
+
+### Limites e retomada
+
+As buscas filtram os registros carregados. Em vínculos com processos há uma ação para carregar outra página quando a API fornece cursor. A listagem de compromissos continua limitada a 100 registros recentes e não oferece filtro remoto por cliente ou assunto. A origem DJEN da tarefa continua separada do vínculo. Nada nesta revisão confirma prazos.
+
+A migração aditiva `0046_appointment_context.sql` foi aplicada no D1 isolado em `.local/dev-preview-20261212/d1`. Manter a ordem de migrações e atualizar o Worker e o cliente em conjunto ao publicar. A abertura do seletor não consulta o tribunal nem salva dados. Não houve mudança no site institucional, deploy ou acesso a um tribunal.
+
+### Validação desta revisão
+
+A Luna conferiu na API local a criação por cliente e por assunto, a leitura com nomes, a troca de vínculo e a edição sem perder campos. Um PATCH com vínculos simultâneos recebeu 400 e manteve o registro anterior. Dois compromissos fictícios ficaram disponíveis para demonstração.
+
+Verificações delegadas a Luna xhigh nesta rodada local
+
+- Passaram `pnpm --filter @marcia/contracts typecheck`, `pnpm --filter @marcia/api typecheck`, `pnpm --filter @marcia/mobile typecheck`, `pnpm --filter @marcia/mobile lint`, `pnpm run typecheck:e2e` e `git diff --check`. O Wrangler avisou que não podia gravar o arquivo de log no ambiente restrito.
+- `pnpm lint` concluiu com 22 avisos e nenhum erro. `pnpm --filter @marcia/mobile exec expo export --platform web --output-dir ../../.local/visual-review/agenda-context-20261213/export` gerou 27 rotas.
+- Os cenários de regressão incluem seleção por texto no compromisso e ausência de consulta a integrações ao abrir Arquivos. A suíte E2E completa não foi executada. Android nativo, iOS e aceite da Márcia continuam fora desta rodada.
+
+Evidências do Chrome local com dados fictícios, comparáveis à Agenda D10–D11 e M05
+
+| Etapa | Desktop 1440 × 900 | Celular 390 × 844 |
+| --- | --- | --- |
+| Agenda | [Calendário](../../.local/visual-review/agenda-context-20261213/agenda-desktop-1440x900.png) | [Calendário](../../.local/visual-review/agenda-context-20261213/agenda-mobile-390x844.png) |
+| Compromisso | [Busca](../../.local/visual-review/agenda-context-20261213/agenda-compromisso-seletor-desktop-1440x900.png) · [Seleção](../../.local/visual-review/agenda-context-20261213/agenda-compromisso-vinculo-selecionado-desktop-1440x900.png) | [Busca](../../.local/visual-review/agenda-context-20261213/agenda-compromisso-seletor-mobile-390x844.png) · [Seleção](../../.local/visual-review/agenda-context-20261213/agenda-compromisso-vinculo-selecionado-mobile-390x844.png) |
+| Tarefa | [Busca](../../.local/visual-review/agenda-context-20261213/agenda-tarefa-seletor-desktop-1440x900.png) · [Seleção](../../.local/visual-review/agenda-context-20261213/agenda-tarefa-vinculo-selecionado-desktop-1440x900.png) | Captura pendente |
+
+A captura móvel usa a janela do navegador. As demais superfícies da tabela inicial ainda precisam de comparação visual nos dois tamanhos. As imagens ficam no diretório local ignorado pelo Git.
+
+## Referências gerais e histórico
+
 A refatoração integral por tela e o aceite atualizado seguem o [plano 13](13_REFATORACAO_CLEARPATH_TELA_A_TELA.md).
 
 **Instrução obrigatória de execução.** Toda tela nova ou alterada deve seguir o Clearpath criado no Lovable para composição e interação, e preservar a identidade do site institucional da Márcia. O [roteiro de correção e divisão do trabalho](#roteiro-de-correção-e-divisão-do-trabalho) organiza o trabalho em duas frentes. A revisão integrada foi autorizada nesta rodada; síntese do agente principal vem após o fechamento das frentes.
 
 **Atualização em 25/11/2026.** Frente A concluiu a revisão integrada solicitada: Hoje demo/conectado com fixture equivalente em 360/390/1440, acesso M01 com casca MB compartilhada, Pesquisa compacta, `FormDrawer` com footer responsivo, menu Mais de 28 px e skeletons estáticos para Hoje/Arquivos/Pesquisa. O Playwright A passou 6/6 execuções desktop/móveis; lint/typecheck, brand parity, contraste e typecheck E2E passaram. O [manifesto A](../../.local/visual-review/execucao-lovable/frente-a/manifesto.md) contém capturas, resultados e limites. B concluiu o roteiro integrado no export final em desktop/mobile, 4/4; tribunal/UF, calendário, ficha preenchida, prazo, drawers e skeletons estão evidenciados no [manifesto B](../../.local/visual-review/execucao-lovable/frente-b/manifesto.md). A lacuna de `/login` foi fechada com estado MB compartilhado, pulso respeitando movimento reduzido e texto progressivo. #418 não reproduziu; a ocorrência original ainda não tem trace reproduzível, portanto a causa segue aberta. Pendências de dados variados, zoom, avaliação assistiva, Android/iOS e aceite da Márcia continuam abertas. A referência para o app é o Clearpath do Lovable; para a marca, o site institucional.
+
+**Navegação de Configurações (12/12/2026).** Integrações e Central de automações ficam na nova tela **Configurações**, abaixo de **Conta** na lateral desktop e dentro de **Mais áreas** no celular; ambas foram retiradas dos atalhos da lista de Processos. Também foram removidos de Hoje o contador de assuntos ativos e o rodapé genérico sobre a API. A E2E de workspace em D1 descartável passou pelo setup/login, mas parou no tour da etapa Processos porque o destaque esperado não apareceu; não validou ainda a nova tela nem gerou capturas comparativas. Typecheck/lint mobile, typecheck E2E e `git diff --check` passaram. Retomar com E2E focada e evidência renderizada desktop/celular após resolver o bloqueio do tour.
 
 ## Referências da revisão
 

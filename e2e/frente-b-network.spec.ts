@@ -23,6 +23,14 @@ const workspaceListPaths = new Set([
   "/api/legal-researches",
   "/api/social-drafts",
 ]);
+const deferredWorkspaceListPaths = new Set(["/api/legal-researches", "/api/social-drafts"]);
+const initialWorkspaceListPaths = new Set([...workspaceListPaths].filter((path) => !deferredWorkspaceListPaths.has(path)));
+
+test.beforeEach(() => {
+  // Each journey uses the disposable D1 independently; reset local counters so
+  // repeated desktop/mobile setup does not inherit another test's rate limit.
+  executeSyntheticD1Sql("DELETE FROM rateLimit; DELETE FROM api_rate_limits;");
+});
 
 function safePath(pathname: string) {
   return pathname
@@ -211,6 +219,11 @@ async function openWorkspaceArea(page: Page, label: string) {
   await dismissScreenGuide(page, false);
 }
 
+async function fillRelationSearchIfVisible(page: Page, pickerTestId: string, query: string) {
+  const search = page.getByTestId(`${pickerTestId}-search`);
+  if (await search.isVisible().catch(() => false)) await search.fill(query);
+}
+
 async function dismissScreenGuide(page: Page, waitForReady = false) {
   const fullTour = page.getByTestId("guided-tour-card");
   const screenGuide = page.getByTestId("guided-screen-card");
@@ -310,7 +323,7 @@ test("Frente B: mede GETs após cadastro e edição de processo", async ({ page,
     new URL(response.url()).pathname === "/api/court-cases" && response.request().method() === "POST");
   await page.getByRole("button", { name: "Cadastrar processo" }).click();
   expect((await createResponse).status()).toBe(201);
-  await expect(page.getByText("Processo cadastrado pela API. Nenhum tribunal foi consultado.")).toBeVisible();
+  await expect(page.getByText("Processo cadastrado.", { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: caseLabel })).toBeVisible();
   await page.waitForTimeout(500);
   const createRequests = requests.splice(0);
@@ -378,13 +391,15 @@ test("Frente B: mede GETs após cadastro e edição de processo", async ({ page,
   await saveEvidence(page, testInfo, phase + "-processos-dados-preservados-em-atualizacao");
   const refreshFailureEvidence = summarize(requests.splice(0));
   expect(refreshFailureEvidence.requests.find((item) => item.path === "/api/tasks")?.status).toBe(503);
-  for (const path of workspaceListPaths) expect(refreshFailureEvidence.counts[`GET ${path}`] ?? 0, `failed refresh ${path} GET count`).toBe(1);
+  for (const path of initialWorkspaceListPaths) expect(refreshFailureEvidence.counts[`GET ${path}`] ?? 0, `failed refresh ${path} GET count`).toBe(1);
+  for (const path of deferredWorkspaceListPaths) expect(refreshFailureEvidence.counts[`GET ${path}`] ?? 0, `failed refresh ${path} should stay deferred`).toBe(0);
 
   await page.getByRole("button", { name: "Tentar novamente" }).first().click();
   await expect(page.getByRole("heading", { name: "Não foi possível carregar" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: revisedCaseLabel })).toBeVisible();
   const errorRecoveryEvidence = summarize(requests.splice(0));
-  for (const path of workspaceListPaths) expect(errorRecoveryEvidence.counts[`GET ${path}`] ?? 0, `retry ${path} GET count`).toBe(1);
+  for (const path of initialWorkspaceListPaths) expect(errorRecoveryEvidence.counts[`GET ${path}`] ?? 0, `retry ${path} GET count`).toBe(1);
+  for (const path of deferredWorkspaceListPaths) expect(errorRecoveryEvidence.counts[`GET ${path}`] ?? 0, `retry ${path} should stay deferred`).toBe(0);
   await saveEvidence(page, testInfo, phase + "-processos-erro-recuperavel");
   await page.unroute(failTasksRoute);
 
@@ -463,9 +478,10 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await expect(page.getByText("Ainda não há lançamentos.", { exact: true })).toHaveCount(0);
   await saveEvidence(page, testInfo, "current-visual-financeiro-primeira-carga-lenta");
   await expect(page.getByTestId("finance-entries-skeleton")).toHaveCount(0, { timeout: 15_000 });
-  await expect(page.getByText("Ainda não há lançamentos.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Ainda não há lançamentos.", { exact: true })).toBeVisible({ timeout: 10_000 });
   await dismissScreenGuide(page, true);
-  for (const path of workspaceListPaths) expect(slowWorkspaceCounts[path] ?? 0, `initial ${path} GET count`).toBe(1);
+  for (const path of initialWorkspaceListPaths) expect(slowWorkspaceCounts[path] ?? 0, `initial ${path} GET count`).toBe(1);
+  for (const path of deferredWorkspaceListPaths) expect(slowWorkspaceCounts[path] ?? 0, `initial ${path} should stay deferred`).toBe(0);
   await page.unroute(slowWorkspaceRoute);
   await finishNetworkScenario(page, testInfo, requests, scenarios, "primeira-carga-lenta-skeletons-sem-gets-adicionais");
   await dismissScreenGuide(page);
@@ -474,7 +490,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await page.getByTestId("agenda-view-tasks").click();
   await expect(page.getByText("Ainda não há tarefas cadastradas.", { exact: true })).toBeVisible();
   await openWorkspaceArea(page, "Financeiro");
-  await expect(page.getByText("Ainda não há lançamentos.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Ainda não há lançamentos.", { exact: true })).toBeVisible({ timeout: 10_000 });
   expect(requests.filter((item) => item.method === "GET" && item.kind === "workspace-list")).toHaveLength(0);
   await finishNetworkScenario(page, testInfo, requests, scenarios, "estados-vazios-apos-primeira-carga-sem-leituras");
   await openWorkspaceArea(page, "Processos");
@@ -510,11 +526,12 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   const matterCreate = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/matters" && response.request().method() === "POST");
   await page.getByRole("button", { name: "Cadastrar assunto" }).click();
   expect((await matterCreate).status()).toBe(201);
-  await expect(page.getByText("Assunto cadastrado pela API.")).toBeVisible();
+  await expect(page.getByText("Assunto cadastrado.", { exact: true })).toBeVisible();
   await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-assunto-cadastrar");
   await page.getByRole("button", { name: `Editar assunto: ${matterName}` }).click();
   await page.getByTestId("matter-name-input").fill(`${matterName} revisado`);
   await page.getByTestId("matter-client-picker-trigger").click();
+  await fillRelationSearchIfVisible(page, "matter-client-picker", `${clientName} revisado`);
   await page.getByRole("option", { name: `${clientName} revisado` }).click();
   const matterUpdate = page.waitForResponse((response) => /^\/api\/matters\/[^/]+$/u.test(new URL(response.url()).pathname) && response.request().method() === "PATCH");
   await page.getByRole("button", { name: "Salvar alterações do assunto" }).click();
@@ -708,6 +725,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await expect(keyboardCourtPicker).toHaveAccessibleName("Tribunal: TJPR");
   await page.getByLabel("Identificação curta, opcional").fill(mappedCaseLabel);
   await page.getByTestId("court-case-matter-picker-trigger").click();
+  await fillRelationSearchIfVisible(page, "court-case-matter-picker", `${matterName} revisado`);
   await page.getByRole("option", { name: `${matterName} revisado` }).click();
   await saveEvidence(page, testInfo, "current-visual-court-picker-selection-confirmed");
   const mappedCaseCreate = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases" && response.request().method() === "POST");
@@ -821,7 +839,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   const taskCreate = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/tasks" && response.request().method() === "POST");
   await page.getByRole("button", { name: "Cadastrar tarefa" }).click();
   expect((await taskCreate).status()).toBe(201);
-  await expect(page.getByText("Tarefa cadastrada na API.")).toBeVisible();
+  await expect(page.getByText("Tarefa cadastrada.", { exact: true })).toBeVisible();
   await finishNetworkScenario(page, testInfo, requests, scenarios, "agenda-tarefa-cadastrar");
   await page.getByRole("button", { name: `Editar tarefa: ${taskName}` }).click();
   await page.getByTestId("agenda-task-title-input").fill(`${taskName} revisada`);
@@ -873,7 +891,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   const financeCreate = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/financial-entries" && response.request().method() === "POST");
   await page.getByRole("button", { name: "Cadastrar lançamento" }).click();
   expect((await financeCreate).status()).toBe(201);
-  await expect(page.getByText("Lançamento confirmado pela API.")).toBeVisible();
+  await expect(page.getByText("Lançamento salvo.", { exact: true })).toBeVisible();
   await finishNetworkScenario(page, testInfo, requests, scenarios, "financeiro-lancamento-cadastrar");
   await expect(page.getByTestId("financial-entry-row").filter({ hasText: financeName })).toContainText(/R\$\s*1\.250,00/u);
   await saveResponsiveEvidence(page, "financeiro-lancamentos");
@@ -886,6 +904,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await finishNetworkScenario(page, testInfo, requests, scenarios, "financeiro-lancamento-editar");
   const financeStatus = page.waitForResponse((response) => /^\/api\/financial-entries\/[^/]+\/status$/u.test(new URL(response.url()).pathname) && response.request().method() === "POST");
   await page.getByRole("button", { name: `Marcar como recebido: ${financeName} revisado` }).click();
+  await page.getByRole("button", { name: "Confirmar recebimento integral", exact: true }).click();
   expect((await financeStatus).status()).toBe(200);
   await expect(page.getByLabel(`Status do lançamento ${financeName} revisado: Recebido`)).toBeVisible();
   await finishNetworkScenario(page, testInfo, requests, scenarios, "financeiro-lancamento-status-receber");
@@ -903,7 +922,10 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await expect(page.getByText("Nenhum documento nesta lista")).toBeVisible();
   await finishNetworkScenario(page, testInfo, requests, scenarios, "arquivos-atualizacao-manual");
 
+  const legalResearchesFirstLoad = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/legal-researches" && response.request().method() === "GET");
   await openWorkspaceArea(page, "Pesquisa");
+  expect((await legalResearchesFirstLoad).status()).toBe(200);
   await expect(page.getByRole("heading", { name: "Pesquisa jurídica" })).toBeVisible();
   await page.getByLabel("Questão jurídica para pesquisar").fill(researchName);
   await page.getByRole("button", { name: "Salvar busca no escritório" }).click();
@@ -933,7 +955,10 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await expect(page.getByText(`${researchName} revisada`, { exact: true })).toBeVisible();
   await finishNetworkScenario(page, testInfo, requests, scenarios, "pesquisa-retorno-buscas-recentes");
 
+  const socialDraftsFirstLoad = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/social-drafts" && response.request().method() === "GET");
   await openWorkspaceArea(page, "Conteúdo");
+  expect((await socialDraftsFirstLoad).status()).toBe(200);
   await expect(page.getByRole("heading", { name: "Conteúdo para compartilhar" })).toBeVisible();
   await page.getByLabel("Tema informativo").fill(draftTopic);
   await page.getByLabel("Texto do rascunho").fill("Texto educativo sintético. Confira a fonte oficial antes de compartilhar.");
@@ -1058,6 +1083,9 @@ test("OAB do perfil preenche a busca e permite uma inscrição temporária", asy
   await page.goto("/processos");
   await dismissScreenGuide(page);
   await page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }).click();
+  await expect(page.getByText("Minha OAB · PR 84621 · Últimos 30 dias")).toBeVisible();
+  await expect(page.getByTestId("djen-oab-number")).toHaveCount(0);
+  await page.getByRole("button", { name: "Alterar filtros", exact: true }).click();
   const searchNumber = page.getByTestId("djen-oab-number");
   const searchState = page.getByTestId("djen-oab-state");
   await expect(searchNumber).toHaveValue("84621");
@@ -1119,10 +1147,11 @@ test("Triagem OAB retoma pendências e vincula um cliente sem criar assunto", as
   const linkedRow = page.getByTestId(`oab-discovery-item-${link.discoveryId}`);
   await expect(linkedRow).toBeVisible();
   await linkedRow.getByTestId(`oab-discovery-open-${link.discoveryId}`).click();
-  await linkedRow.getByRole("button", { name: "Criar cliente rápido" }).click();
+  const editor = page.getByTestId("oab-discovery-organize-dialog");
+  await editor.getByRole("button", { name: "Criar cliente rápido" }).click();
   const clientName = `Cliente fictício ${testInfo.project.name}`;
-  await linkedRow.getByLabel("Nome do novo cliente").fill(clientName);
-  await linkedRow.getByTestId(`oab-discovery-resolve-${link.discoveryId}`).click();
+  await editor.getByLabel("Nome do novo cliente").fill(clientName);
+  await editor.getByTestId(`oab-discovery-resolve-${link.discoveryId}`).click();
   await expect(linkedRow).toHaveCount(0);
   await page.getByTestId(`oab-discovery-dismiss-${discard.discoveryId}`).click();
   await expect(page.getByTestId(`oab-discovery-item-${discard.discoveryId}`)).toHaveCount(0);

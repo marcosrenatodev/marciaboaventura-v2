@@ -123,23 +123,23 @@ export function IntegrationsSettings({ onBack, onCourtJobs }: { onBack: () => vo
     } finally { setSaving(false); }
   }
 
-  if (demoMode) return <Screen title="Integrações" subtitle="Conecte serviços somente em uma sessão real do escritório." tourScreenId="cases">
+  if (demoMode) return <Screen title="Integrações" subtitle="Conecte serviços somente em uma sessão real do escritório.">
     <Card><Heading>Demonstração sem conexões</Heading><Text style={styles.text}>Este modo usa exemplos fictícios e não armazena chaves, tokens ou credenciais.</Text></Card>
-    <ActionButton label="Voltar para assuntos e processos" secondary onPress={onBack} />
+    <ActionButton label="Voltar para configurações" secondary onPress={onBack} />
   </Screen>;
 
-  if (api.sessionInfo?.tenant.role !== "owner") return <Screen title="Integrações" subtitle="Configuração reservada à pessoa responsável pelo escritório." tourScreenId="cases">
+  if (api.sessionInfo?.tenant.role !== "owner") return <Screen title="Integrações" subtitle="Configuração reservada à pessoa responsável pelo escritório.">
     <Card><Heading>Acesso de responsável necessário</Heading><Text style={styles.text}>Somente a conta owner pode configurar credenciais de integração.</Text></Card>
-    <ActionButton label="Voltar para assuntos e processos" secondary onPress={onBack} />
+    <ActionButton label="Voltar para configurações" secondary onPress={onBack} />
   </Screen>;
 
-  if (loading && !settings) return <Screen title="Integrações" subtitle="Carregando as configurações seguras do escritório." tourScreenId="cases">
+  if (loading && !settings) return <Screen title="Integrações" subtitle="Carregando as configurações seguras do escritório.">
     <Card><Text accessibilityLiveRegion="polite" style={styles.text}>Carregando…</Text></Card>
   </Screen>;
 
-  return <Screen eyebrow="Operação" title="Integrações" subtitle="Configure as credenciais e autorize as conexões do escritório." tourScreenId="cases"
+  return <Screen eyebrow="Operação" title="Integrações" subtitle="Configure as credenciais e autorize as conexões do escritório."
     headerAction={<View style={styles.actionRow}>
-      <ActionButton label="Voltar para assuntos e processos" compact secondary onPress={onBack} />
+      <ActionButton label="Voltar para configurações" compact secondary onPress={onBack} />
       <ActionButton label="Atualizar status das conexões" icon="refresh-outline" compact secondary onPress={() => { setLoading(true); void load(); }} disabled={saving} />
     </View>}>
     {issue ? <Card><Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text><ActionButton label="Tentar carregar novamente" secondary onPress={() => { setLoading(true); setIssue(""); void load(); }} /></Card> : null}

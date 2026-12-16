@@ -29,7 +29,7 @@ O cenário Playwright de sincronização, reabertura da ficha, ações e confer�
 
 ### Atualizações automáticas configuráveis
 
-**Central de automações e histórico técnico.** A tela **Processos → Central de automações** reúne agendas independentes de DataJud (andamentos) e DJEN (publicações por processo). A busca DJEN por OAB aparece como operação manual monitorada. A API `GET /api/court-jobs` reúne disponibilidade, preferência, próxima janela e últimas tentativas, com o acesso responsável já usado no escritório. As agendas começam desativadas e precisam de uma janela explícita. O job do DJEN consulta números CNJ já cadastrados e não procura novas carteiras por OAB.
+**Central de automações e histórico técnico.** A tela **Configurações → Central de automações** reúne agendas independentes de DataJud (andamentos) e DJEN (publicações por processo). A busca DJEN por OAB aparece como operação manual monitorada. A API `GET /api/court-jobs` reúne disponibilidade, preferência, próxima janela e últimas tentativas, com o acesso responsável já usado no escritório. As agendas começam desativadas e precisam de uma janela explícita. O job do DJEN consulta números CNJ já cadastrados e não procura novas carteiras por OAB.
 
 O agendador usa a mesma seleção de janela e fila para os dois jobs. Cada adaptador indica disponibilidade e reutiliza o fluxo de consulta e gravação da fonte. O limite inicial é **uma consulta externa a cada 10 minutos no total** e uma por processo e fonte em 24 h. A fila prioriza o par escritório/fonte com a tentativa mais antiga, depois o processo menos recente, e mantém a cota judicial compartilhada. Resposta vazia, erro ou cobertura incompleta preservam a distinção na ficha. Políticas de prazo continuam exigindo confirmação humana.
 

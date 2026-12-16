@@ -1,19 +1,22 @@
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
-import { useEffect, useRef, useState } from "react";
-import { useLocalSearchParams, useRouter } from "expo-router";
-import { Platform, Text, View, type TextInputInstance, type ViewInstance } from "react-native";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { Text, View, type TextInputInstance, type ViewInstance } from "react-native";
 import { ActionButton, Card, Heading, Screen, TaskList } from "@/components/Ui";
 import { FormDrawer } from "@/components/FormDrawer";
 import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
 import { appointments } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
+import { interval, useAgendaList } from "@/use-agenda-window";
 import { AgendaMonth } from "@/AgendaMonth";
 import { DateField } from "@/components/DateField";
 import { colors, styles } from "@/theme";
-import { normalizeWorkspaceSearch } from "@/search";
-import { useWorkspaceSearchNavigation } from "@/WorkspaceSearchNavigation";
+import { normalizeWorkspaceSearch, relationSearchKey } from "@/search";
+import { BrowseToolbar } from "@/components/BrowseToolbar";
+import { AgendaContextPicker, TaskOrigin } from "@/components/TaskContext";
+import { useWorkspaceSearchNavigation, type TaskLink } from "@/WorkspaceSearchNavigation";
 import { dateInputToIso, isoDateToInput, zonedInstantToInputs, zonedInputsToInstant } from "@/zoned-time";
 
 type AgendaView = "calendar" | "tasks";
@@ -26,11 +29,19 @@ function taskRank(status?: string) {
   return status === "in_progress" ? 0 : status === "todo" ? 1 : status === "done" ? 2 : 3;
 }
 
+function formatAgendaTime(value: string) {
+  const digits = value.replace(/\D/g, "").slice(0, 4);
+  return digits.length > 2 ? digits.slice(0, 2) + ":" + digits.slice(2) : digits;
+}
+
 export default function AgendaScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ quick?: string | string[]; day?: string; view?: string }>();
+  const openPublication = (caseId: string, taskId: string) =>
+    router.push({ pathname: "/processo/[id]", params: { id: caseId, task: taskId } });
+  const params = useLocalSearchParams<{ quick?: string | string[]; draft?: string; day?: string; view?: string; status?: string; item?: string; from?: string }>();
   const quickAction = Array.isArray(params.quick) ? params.quick[0] : params.quick;
   const quickTask = quickAction === "task";
+  const quickAppointment = quickAction === "appointment";
   const agendaDay = typeof params.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.day)
     ? dateInputToIso(isoDateToInput(params.day)) ?? undefined : undefined;
   const searchNavigation = useWorkspaceSearchNavigation();
@@ -49,16 +60,28 @@ export default function AgendaScreen() {
   const [view, setView] = useState<{ tab: AgendaView; day?: string }>({ tab: quickTask ? "tasks" : "calendar", day: agendaDay });
   const setActiveView = (tab: AgendaView) => {
     setView({ tab, day: agendaDay });
-    if (requestedView && requestedView !== tab) router.setParams({ view: undefined });
+    if (requestedView && requestedView !== tab) router.setParams({ view: undefined, item: undefined });
   };
-  const currentView: AgendaView = quickTask ? "tasks" : requestedView ?? (view.day === agendaDay ? view.tab : "calendar");
+  const currentView: AgendaView = quickTask ? "tasks" : quickAppointment ? "calendar" : requestedView ?? (view.day === agendaDay ? view.tab : "calendar");
+  const itemId = !quickAction && typeof params.item === "string" && params.item ? params.item : undefined;
+  const openOnly = !itemId && currentView === "tasks" && params.status === "open";
+  const list = useAgendaList(currentView, searchQuery, openOnly, !demoMode, itemId);
+  const changeSearch = (text: string) => {
+    if (itemId) router.setParams({ item: undefined });
+    searchNavigation.setSearchQuery("agenda", text);
+  };
   const [taskFormOpen, setTaskFormOpen] = useState(false);
   const [appointmentFormOpen, setAppointmentFormOpen] = useState(false);
   const [formNavigationVersion, setFormNavigationVersion] = useState(0);
   const [title, setTitle] = useState("");
   const [taskDate, setTaskDate] = useState("");
-  const [selectedTaskMatterId, setSelectedTaskMatterId] = useState<string | null>(null);
+  const [link, setLink] = useState<TaskLink>({ matterId: null });
+  const [taskTime, setTaskTime] = useState("");
+  const [notes, setNotes] = useState("");
+  const linked = link.matterId || link.caseId || link.clientId || link.origin;
   const [appointmentTitle, setAppointmentTitle] = useState("");
+  const [appointmentLink, setAppointmentLink] = useState<TaskLink>({ matterId: null });
+  const [appointmentNotes, setAppointmentNotes] = useState("");
   const [appointmentDate, setAppointmentDate] = useState("");
   const [startsAt, setStartsAt] = useState("");
   const [endsAt, setEndsAt] = useState("");
@@ -82,31 +105,48 @@ export default function AgendaScreen() {
   const [savingAppointment, setSavingAppointment] = useState(false);
   const [taskStatusSavingId, setTaskStatusSavingId] = useState<string | null>(null);
   const [appointmentStatusSavingId, setAppointmentStatusSavingId] = useState<string | null>(null);
-  const isTaskFormOpen = taskFormOpen || quickTask;
-  const isAppointmentFormOpen = appointmentFormOpen;
-
-  useEffect(() => {
-    if (Platform.OS !== "web" || demoMode || currentView !== "tasks" || !isTaskFormOpen) return;
-    const frame = requestAnimationFrame(() => taskTitleInput.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [currentView, demoMode, isTaskFormOpen, quickAction]);
-
-  useEffect(() => {
-    if (Platform.OS !== "web" || demoMode || currentView !== "calendar" || !isAppointmentFormOpen) return;
-    const frame = requestAnimationFrame(() => appointmentTitleInput.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [currentView, demoMode, isAppointmentFormOpen]);
+  // Wait for the focused route to accept or reject the incoming context. The
+  // drawer must not accept typing while the original link is still in transit.
+  const [readyTask, setReadyTask] = useState<string>();
+  const [readyAppointment, setReadyAppointment] = useState<string>();
+  const isTaskFormOpen = quickTask ? !params.draft || readyTask === params.draft : taskFormOpen;
+  const isAppointmentFormOpen = quickAppointment ? !params.draft || readyAppointment === params.draft : appointmentFormOpen;
+  const [taskPending, setTaskPending] = useState(false);
+  const [appointmentPending, setAppointmentPending] = useState(false);
+  const [taskSource, setTaskSource] = useState<TaskLink | null>(null);
+  const [appointmentSource, setAppointmentSource] = useState<TaskLink | null>(null);
+  const [returnSource, setReturnSource] = useState<TaskLink | null>(null);
+  const [taskExpired, setTaskExpired] = useState(false);
+  const [appointmentExpired, setAppointmentExpired] = useState(false);
+  const [conflict, setConflict] = useState("");
+  const [checkIssue, setCheckIssue] = useState(false);
+  const startInputRef = useRef<TextInputInstance>(null);
+  const endInputRef = useRef<TextInputInstance>(null);
+  const savingLock = useRef(false);
+  const backToSource = () => {
+    if (!returnSource) return;
+    setReturnSource(null);
+    if (returnSource.fromClientFile && returnSource.clientId) {
+      router.navigate({ pathname: "/clientes", params: { id: returnSource.clientId } });
+    } else if (returnSource.caseId) router.dismissTo({ pathname: "/processo/[id]", params: { id: returnSource.caseId } });
+    else {
+      searchNavigation.setProcessesView(returnSource.clientId ? "clients" : "matters");
+      searchNavigation.setExpanded(returnSource.clientId || returnSource.matterId || null);
+      router.navigate("/processos");
+    }
+  };
 
   const clearQuickAction = () => {
-    if (quickTask) router.setParams({ quick: undefined });
+    if (quickTask || quickAppointment) router.setParams({ quick: undefined, draft: undefined });
   };
   const openTaskForm = (date?: string) => {
-    if (date && (editingTaskId || title.trim() || taskDate.trim() || selectedTaskMatterId)) {
+    if (date && (editingTaskId || title.trim() || taskDate.trim() || linked || taskTime || notes.trim())) {
       setNoticeMessage("Há um rascunho de tarefa. Continue ou descarte-o antes de criar outra para este dia.");
       return;
     }
     if (date) setTaskDate(isoDateToInput(date));
     setActiveView("tasks");
+    setReturnSource(null);
     setTaskFormOpen(true);
     setAppointmentFormOpen(false);
     setPendingTaskDiscard(false);
@@ -117,20 +157,25 @@ export default function AgendaScreen() {
   const closeTaskForm = () => {
     setActiveView("tasks");
     setTaskFormOpen(false);
+    setTaskPending(false);
     setPendingTaskDiscard(false);
     setTaskFormMessage("");
     clearQuickAction();
   };
   const discardTaskDraft = () => {
+    setTaskSource(null); setTaskExpired(false); setTaskDateIssue("");
     setTitle("");
     setTaskDate("");
-    setSelectedTaskMatterId(null);
+    setLink({ matterId: null }); setTaskTime(""); setNotes("");
     setEditingTaskId(null);
     setEditingTaskVersion(null);
     closeTaskForm();
   };
+  const hasAppointmentDraft = Boolean(editingAppointmentId || appointmentTitle.trim() || appointmentDate.trim() ||
+    startsAt.trim() || endsAt.trim() || location.trim() || appointmentNotes.trim() ||
+    appointmentLink.caseId || appointmentLink.matterId || appointmentLink.clientId);
   const openAppointmentForm = (date?: string) => {
-    if (date && (editingAppointmentId || appointmentTitle.trim() || appointmentDate.trim() || startsAt.trim() || endsAt.trim() || location.trim())) {
+    if (date && hasAppointmentDraft) {
       setNoticeMessage("Há um rascunho de compromisso. Continue ou descarte-o antes de criar outro para este dia.");
       return;
     }
@@ -140,15 +185,20 @@ export default function AgendaScreen() {
     setTaskFormOpen(false);
     setPendingAppointmentDiscard(false);
     setAppointmentFormMessage("");
+    setReturnSource(null);
     setNoticeMessage("");
     setFormNavigationVersion((version) => version + 1);
   };
   const closeAppointmentForm = () => {
+    setActiveView("calendar");
+    setAppointmentPending(false); setConflict(""); setCheckIssue(false);
     setAppointmentFormOpen(false);
     setPendingAppointmentDiscard(false);
     setAppointmentFormMessage("");
+    if (quickAppointment) clearQuickAction();
   };
   const discardAppointmentDraft = () => {
+    setAppointmentNotes(""); setAppointmentLink({ matterId: null });
     setAppointmentTitle("");
     setAppointmentDate("");
     setStartsAt("");
@@ -158,6 +208,7 @@ export default function AgendaScreen() {
     setEditingAppointmentVersion(null);
     setAppointmentTimeZone(deviceTimeZone());
     closeAppointmentForm();
+    setAppointmentSource(null); setAppointmentExpired(false); setAppointmentDateIssue("");
   };
   const switchView = (view: AgendaView) => {
     setActiveView(view);
@@ -173,36 +224,39 @@ export default function AgendaScreen() {
   };
 
   const saveTask = () => {
+    if (savingLock.current) return;
+    if (taskPending || taskExpired) { setTaskFormMessage("Escolha um vínculo ou confirme como deseja continuar."); return; }
     if (!title.trim() || saving) { setTaskFormMessage("Informe um título para a tarefa."); return; }
-    if (editingTaskId && !api.tasks.some((task) => task.id === editingTaskId && (task.status === "todo" || task.status === "in_progress"))) {
-      setTaskFormMessage("Essa tarefa não está mais aberta para edição. Atualize a lista."); return;
-    }
     if (editingTaskId && !editingTaskVersion) { setTaskFormMessage("Feche e abra novamente esta edição para conferir a versão atual."); return; }
     const scheduledOn = taskDate.trim() ? dateInputToIso(taskDate) : null;
     if (taskDate.trim() && !scheduledOn) { setTaskDateIssue("Informe uma data válida ou deixe o campo vazio."); taskDateInput.current?.focus(); return; }
     setTaskDateIssue("");
-    const selectedMatter = api.matters.find((matter) => matter.id === selectedTaskMatterId);
-    const currentTask = editingTaskId ? api.tasks.find((task) => task.id === editingTaskId) : null;
-    if (selectedTaskMatterId && (!selectedMatter || (selectedMatter.status === "archived" && currentTask?.matterId !== selectedMatter.id))) {
-      setTaskFormMessage("Escolha um assunto ativo para vincular à tarefa."); return;
+    if (taskTime && (!scheduledOn || !/^([01]\d|2[0-3]):[0-5]\d$/.test(taskTime))) {
+      setTaskFormMessage("Para usar um horário, informe a data e a hora no formato HH:MM."); return;
     }
+    const input = { title: title.trim(), scheduledOn, taskTime: taskTime || null, notes: notes.trim() || null,
+      matterId: link.matterId, caseId: link.caseId ?? null, clientId: link.clientId ?? null };
+    savingLock.current = true;
     setSaving(true);
     setTaskFormMessage("");
     setNoticeMessage("");
     const wasEditing = Boolean(editingTaskId);
     const operation = editingTaskId && editingTaskVersion
-      ? api.updateTask(editingTaskId, title, selectedTaskMatterId, scheduledOn, editingTaskVersion)
-      : api.createTask(title, selectedTaskMatterId, scheduledOn);
+      ? api.updateTask(editingTaskId, { ...input, expectedUpdatedAt: editingTaskVersion })
+      : api.createTask({ ...input, origin: link.origin ? { caseId: link.origin.caseId, sourceHash: link.origin.sourceHash } : undefined });
     void operation.then(() => {
       setActiveView("tasks");
-      setTitle(""); setTaskDate(""); setSelectedTaskMatterId(null); setEditingTaskId(null); setEditingTaskVersion(null);
+      setReturnSource(taskSource); setTaskSource(null);
+      setTitle(""); setTaskDate(""); setLink({ matterId: null }); setTaskTime(""); setNotes(""); setEditingTaskId(null); setEditingTaskVersion(null);
       setTaskFormOpen(false); clearQuickAction();
-      setNoticeMessage(wasEditing ? "Alterações da tarefa salvas." : "Tarefa cadastrada na API.");
+      setNoticeMessage(wasEditing ? "Alterações da tarefa salvas." : "Tarefa cadastrada.");
     }, (error: unknown) => setTaskFormMessage(error instanceof Error ? error.message : "Não foi possível salvar a tarefa."))
-      .finally(() => setSaving(false));
+      .finally(() => { savingLock.current = false; setSaving(false); });
   };
 
-  const saveAppointment = () => {
+  const saveAppointment = (confirmed = false) => {
+    if (savingLock.current) return;
+    if (appointmentPending || appointmentExpired) { setAppointmentFormMessage("Escolha um vínculo ou confirme como deseja continuar."); return; }
     if (!appointmentTitle.trim() || savingAppointment) { setAppointmentFormMessage("Informe um título para o compromisso."); return; }
     if (!dateInputToIso(appointmentDate)) { setAppointmentDateIssue("Informe uma data válida no formato DD/MM/AAAA."); appointmentDateInput.current?.focus(); return; }
     setAppointmentDateIssue("");
@@ -212,24 +266,49 @@ export default function AgendaScreen() {
       ? "Esse horário não existe no fuso escolhido por causa da mudança de relógio. Escolha outro horário."
       : status === "ambiguous" ? "Esse horário ocorre duas vezes no fuso escolhido. Escolha outro horário para evitar dúvida."
         : "Informe uma data e horários válidos.";
-    if (start.status !== "ok") { setAppointmentFormMessage(timeError(start.status)); return; }
-    if (end.status !== "ok") { setAppointmentFormMessage(timeError(end.status)); return; }
+    if (start.status !== "ok") { setAppointmentFormMessage(startsAt ? timeError(start.status) : "Informe o horário de início."); startInputRef.current?.focus(); return; }
+    if (end.status !== "ok") { setAppointmentFormMessage(endsAt ? timeError(end.status) : "Informe o horário de término."); endInputRef.current?.focus(); return; }
     if (Date.parse(end.iso) <= Date.parse(start.iso)) { setAppointmentFormMessage("O término precisa ser depois do início."); return; }
     if (editingAppointmentId && !editingAppointmentVersion) { setAppointmentFormMessage("Feche e abra novamente esta edição para conferir a versão atual."); return; }
+    savingLock.current = true;
     setSavingAppointment(true);
     setAppointmentFormMessage("");
     setNoticeMessage("");
     const wasEditing = Boolean(editingAppointmentId);
-    const fields = { title: appointmentTitle, startsAt: start.iso, endsAt: end.iso, location: location.trim() || null };
-    const operation = editingAppointmentId && editingAppointmentVersion
-      ? api.updateAppointment(editingAppointmentId, fields, editingAppointmentVersion)
-      : api.createAppointment({ ...fields, timezone: appointmentTimeZone });
-    void operation.then(() => {
-      setAppointmentTitle(""); setAppointmentDate(""); setStartsAt(""); setEndsAt(""); setLocation("");
-      setAppointmentTimeZone(deviceTimeZone()); setEditingAppointmentId(null); setEditingAppointmentVersion(null); setAppointmentFormOpen(false);
+    const { caseId, matterId, clientId } = appointmentLink;
+    // Older records can contain both IDs. Keep them until a replacement is chosen.
+    const context = editingAppointmentId && caseId && matterId ? {} : {
+      caseId: caseId ?? null, matterId, clientId: clientId ?? null,
+    };
+    const fields = { ...context, title: appointmentTitle.trim(), startsAt: start.iso, endsAt: end.iso,
+      location: location.trim() || null, notes: appointmentNotes.trim() || null };
+    const submit = async () => {
+      if (!confirmed) {
+        const overlaps = api.appointments.some(item => item.id !== editingAppointmentId && item.status === "scheduled" &&
+          Date.parse(item.startsAt) < Date.parse(end.iso) && Date.parse(item.endsAt) > Date.parse(start.iso));
+        let busy = overlaps;
+        if (!busy && api.appointments.length >= 100) {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 10000);
+          try {
+            const page = await api.readAgenda({ mode: "conflicts", ...interval(dateInputToIso(appointmentDate)!, 1),
+              startsAt: start.iso, endsAt: end.iso, exceptId: editingAppointmentId ?? undefined }, controller.signal);
+            busy = !!page.appointments.length;
+          } catch {
+            setCheckIssue(true);
+            return;
+          } finally { clearTimeout(timeout); }
+        }
+        if (busy) { setConflict("Já há um compromisso nesse horário."); return; }
+      }
+      if (editingAppointmentId && editingAppointmentVersion) await api.updateAppointment(editingAppointmentId, fields, editingAppointmentVersion);
+      else await api.createAppointment({ ...fields, timezone: appointmentTimeZone });
+      setReturnSource(appointmentSource);
+      discardAppointmentDraft();
       setNoticeMessage(wasEditing ? "Alterações do compromisso salvas." : "Compromisso cadastrado no escritório.");
-    }, (error: unknown) => setAppointmentFormMessage(error instanceof Error ? error.message : "Não foi possível salvar o compromisso."))
-      .finally(() => setSavingAppointment(false));
+    };
+    void submit().catch((error: unknown) => setAppointmentFormMessage(error instanceof Error ? error.message : "Não foi possível salvar o compromisso."))
+      .finally(() => { savingLock.current = false; setSavingAppointment(false); });
   };
 
   const changeTaskStatus = (taskId: string, status: "todo" | "done", updatedAt: string) => {
@@ -254,80 +333,153 @@ export default function AgendaScreen() {
     }).finally(() => setAppointmentStatusSavingId(null));
   };
 
-  const taskMatterOptions = api.matters.filter((matter) => matter.status !== "archived" || matter.id === selectedTaskMatterId);
-  const orderedTasks = [...api.tasks].sort((left, right) => {
-    const leftClosed = left.status === "done" || left.status === "cancelled";
-    const rightClosed = right.status === "done" || right.status === "cancelled";
-    if (leftClosed !== rightClosed) return leftClosed ? 1 : -1;
-    return (left.scheduledOn ?? "9999-12-31").localeCompare(right.scheduledOn ?? "9999-12-31") || left.title.localeCompare(right.title, "pt-BR");
-  });
-  const searchedAppointments = api.appointments.filter((appointment) => normalizeWorkspaceSearch(`${appointment.title} ${appointment.location ?? ""}`).includes(normalizedSearch));
-  const searchedTasks = orderedTasks.filter((task) => normalizeWorkspaceSearch(`${task.title} ${api.matters.find((matter) => matter.id === task.matterId)?.title ?? ""}`).includes(normalizedSearch));
-  const hasTaskDraft = Boolean(editingTaskId || title.trim() || taskDate.trim() || selectedTaskMatterId);
-  const hasAppointmentDraft = Boolean(editingAppointmentId || appointmentTitle.trim() || appointmentDate.trim() || startsAt.trim() || endsAt.trim() || location.trim());
+  const orderedTasks = useMemo(() => [...api.tasks].sort((left, right) => {
+    const rank = taskRank(left.status) - taskRank(right.status);
+    if (rank) return rank;
+    return (left.scheduledOn ?? "9999-12-31").localeCompare(right.scheduledOn ?? "9999-12-31") || (left.taskTime ?? "99").localeCompare(right.taskTime ?? "99") || left.title.localeCompare(right.title, "pt-BR");
+  }), [api.tasks]);
+  const searchedAppointments = useMemo(() => list.page?.appointments ?? api.appointments.filter((item) => itemId ? item.id === itemId : !normalizedSearch ||
+    relationSearchKey(item.title, item.location, item.contextLabel).includes(normalizedSearch))
+    .sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt)), [api.appointments, normalizedSearch, list.page, itemId]);
+  const searchedTasks = list.page?.tasks ?? orderedTasks.filter(task => itemId ? task.id === itemId :
+    (!openOnly || task.status === "todo" || task.status === "in_progress") &&
+    (!normalizedSearch || relationSearchKey(task.title, task.contextLabel).includes(normalizedSearch)));
+  const paging = list.pending ? <Text style={styles.small} accessibilityLiveRegion="polite">Buscando na agenda…</Text>
+    : list.failed ? <View style={styles.tight}><Text style={styles.error} accessibilityLiveRegion="assertive">Não foi possível consultar a lista completa.</Text>
+      <ActionButton secondary label="Tentar carregar a lista novamente" onPress={list.retry} /></View>
+    : list.more ? <ActionButton secondary label={currentView === "tasks" ? "Ver mais tarefas" : "Ver mais compromissos"} onPress={list.more} /> : null;
+  const hasTaskDraft = Boolean(editingTaskId || title.trim() || taskDate.trim() || linked || taskTime || notes.trim());
+
+
+  const consumed = useRef<string | null>(null);
+  const consumedAppointment = useRef<string | null>(null);
+  const { pendingTaskRef } = searchNavigation;
+  useFocusEffect(useCallback(() => {
+    if (!quickTask || !params.draft || consumed.current === params.draft) return;
+    consumed.current = params.draft;
+    setReadyTask(params.draft);
+    const request = pendingTaskRef.current;
+    if (!request || request.key !== params.draft) {
+      if (!hasTaskDraft) setTaskExpired(true);
+      setTaskFormMessage("O contexto de origem expirou. Confira o vínculo antes de salvar.");
+      return;
+    }
+    pendingTaskRef.current = null;
+    setReturnSource(null);
+    if (hasTaskDraft || saving) {
+      setTaskFormMessage("Você já tinha uma tarefa em edição. Mantivemos o rascunho anterior. Salve ou descarte antes de iniciar outra pela ficha.");
+      return;
+    }
+    setTaskSource(request.link); setTaskExpired(false);
+    setLink(request.link);
+    setTaskFormMessage("");
+    if (request.link.origin) setTitle("Conferir publicação e definir a providência");
+  }, [quickTask, params.draft, pendingTaskRef, hasTaskDraft, saving]));
+
+  const { pendingAppointmentRef } = searchNavigation;
+  useFocusEffect(useCallback(() => {
+    if (!quickAppointment || !params.draft || consumedAppointment.current === params.draft) return;
+    consumedAppointment.current = params.draft;
+    setReadyAppointment(params.draft);
+    const request = pendingAppointmentRef.current;
+    if (!request || request.key !== params.draft) {
+      if (!hasAppointmentDraft) setAppointmentExpired(true);
+      setAppointmentFormMessage("O contexto de origem expirou. Confira o vínculo antes de salvar.");
+      return;
+    }
+    pendingAppointmentRef.current = null;
+    setReturnSource(null);
+    if (hasAppointmentDraft || savingAppointment) {
+      setAppointmentFormMessage("Há um compromisso em edição. Salve ou descarte antes de iniciar outro pela ficha.");
+      return;
+    }
+    setAppointmentSource(request.link); setAppointmentExpired(false);
+    setAppointmentLink(request.link);
+    setAppointmentFormMessage("");
+  }, [quickAppointment, params.draft, pendingAppointmentRef, hasAppointmentDraft, savingAppointment]));
 
   const taskForm = isTaskFormOpen ? <Card testID="agenda-task-form">
-    <Text style={styles.small}>Organize um próximo passo; esta data não confirma prazo processual.</Text>
+    {link.origin ? <TaskOrigin origin={link.origin} /> : null}
+    <Text style={styles.small}>A data da tarefa organiza o trabalho e não confirma prazo judicial.</Text>
     <AccessibleTextInput testID="agenda-task-title-input" ref={taskTitleInput} accessibilityLabel="Título da tarefa" placeholder="Ex.: Separar documentos" placeholderTextColor={colors.muted}
       value={title} onChangeText={(value) => { setTitle(value); setTaskFormMessage(""); }} editable={!saving} maxLength={160} style={styles.input} />
     <DateField inputRef={taskDateInput} testID="agenda-task-date-input" label="Data para organizar" optional value={taskDate}
       onChangeText={(value) => { setTaskDate(value); setTaskDateIssue(""); setTaskFormMessage(""); }} disabled={saving} error={taskDateIssue} />
     <View style={styles.tight}>
-      <Text style={styles.strong}>Assunto relacionado (opcional)</Text>
-      <ActionButton label={selectedTaskMatterId ? "Remover vínculo com assunto" : "Sem assunto vinculado"} secondary disabled={saving} onPress={() => setSelectedTaskMatterId(null)} />
-      {taskMatterOptions.map((matter) => <ActionButton key={matter.id}
-        label={selectedTaskMatterId === matter.id ? `Selecionado: ${matter.title}` : `Selecionar assunto: ${matter.title}`}
-        secondary disabled={saving} onPress={() => setSelectedTaskMatterId(matter.id)} />)}
-      {api.matters.filter((matter) => matter.status !== "archived").length === 0 && !api.loading ? <Text style={styles.small}>Cadastre um assunto em Processos para organizar a tarefa por pasta.</Text> : null}
+      <Text style={styles.inputLabel}>Horário (opcional)</Text>
+      <AccessibleTextInput accessibilityLabel="Horário da tarefa" keyboardType="number-pad" placeholder="HH:MM"
+        value={taskTime} editable={!saving} maxLength={5} style={styles.input} placeholderTextColor={colors.muted}
+        onChangeText={text => {
+          setTaskTime(formatAgendaTime(text));
+          setTaskFormMessage("");
+        }} />
     </View>
+    <AgendaContextPicker entry="tarefa" value={link} onPending={setTaskPending} onChange={value => { setLink(value); setTaskExpired(false); setTaskFormMessage(""); }} disabled={saving} />
+    <AccessibleTextInput accessibilityLabel="Observação da tarefa" multiline placeholder="Observação (opcional)"
+      placeholderTextColor={colors.muted} value={notes} onChangeText={setNotes} editable={!saving} maxLength={4000} style={styles.input} />
+    {taskExpired ? <ActionButton compact secondary label="Continuar sem vínculo" onPress={() => {
+      setTaskExpired(false); setTaskFormMessage("");
+    }} /> : null}
+  </Card> : null;
+  const taskFormFooter = <View style={styles.tight}>
     {taskFormMessage ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{taskFormMessage}</Text> : null}
-    {pendingTaskDiscard ? <View style={styles.tight}>
+    {pendingTaskDiscard ? <>
       <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingTaskId
         ? "Descartar as alterações? A tarefa já salva continuará como está."
         : "Descartar este cadastro? Os campos preenchidos serão apagados; nada foi salvo ainda."}</Text>
-    </View> : null}
-  </Card> : null;
-  const taskFormFooter = pendingTaskDiscard
-    ? <View style={styles.actionRow}>
-      <ActionButton label={editingTaskId ? "Descartar alterações da tarefa" : "Descartar cadastro da tarefa"} disabled={saving} onPress={discardTaskDraft} />
-      <ActionButton label="Continuar editando tarefa" secondary disabled={saving} onPress={() => setPendingTaskDiscard(false)} />
-    </View>
-    : <View style={styles.actionRow}>
+      <View style={styles.actionRow}>
+        <ActionButton label={editingTaskId ? "Descartar alterações da tarefa" : "Descartar cadastro da tarefa"} disabled={saving} onPress={discardTaskDraft} />
+        <ActionButton label="Continuar editando tarefa" secondary disabled={saving} onPress={() => setPendingTaskDiscard(false)} />
+      </View>
+    </> : <View style={styles.actionRow}>
       <ActionButton label={saving ? "Salvando…" : editingTaskId ? "Salvar alterações da tarefa" : "Cadastrar tarefa"} disabled={saving} onPress={saveTask} />
       <ActionButton label={editingTaskId ? "Cancelar edição da tarefa" : "Cancelar cadastro da tarefa"} secondary disabled={saving} onPress={() => setPendingTaskDiscard(true)} />
-    </View>;
+    </View>}
+  </View>;
 
   const appointmentForm = isAppointmentFormOpen ? <Card testID="agenda-appointment-form">
     <Text style={styles.small}>Audiências e reuniões são lembretes de trabalho. Confira qualquer prazo no canal oficial.</Text>
     <AccessibleTextInput testID="agenda-appointment-title-input" ref={appointmentTitleInput} accessibilityLabel="Título do compromisso" placeholder="Ex.: Reunião de preparação" placeholderTextColor={colors.muted}
       value={appointmentTitle} onChangeText={(value) => { setAppointmentTitle(value); setAppointmentFormMessage(""); }} editable={!savingAppointment} maxLength={160} style={styles.input} />
     <DateField inputRef={appointmentDateInput} testID="agenda-appointment-date-input" label="Data do compromisso" value={appointmentDate}
-      onChangeText={(value) => { setAppointmentDate(value); setAppointmentDateIssue(""); setAppointmentFormMessage(""); }} disabled={savingAppointment} error={appointmentDateIssue} />
+      onChangeText={(value) => { setAppointmentDate(value); setConflict(""); setCheckIssue(false); setAppointmentDateIssue(""); setAppointmentFormMessage(""); }} disabled={savingAppointment} error={appointmentDateIssue} />
     <View style={styles.columns}>
-      <AccessibleTextInput testID="agenda-appointment-start-input" accessibilityLabel="Horário de início (HH:MM)" placeholder="Início · HH:MM" placeholderTextColor={colors.muted}
-        value={startsAt} onChangeText={(value) => { setStartsAt(value); setAppointmentFormMessage(""); }} editable={!savingAppointment} keyboardType="numbers-and-punctuation" maxLength={5} style={[styles.input, styles.flexible]} />
-      <AccessibleTextInput testID="agenda-appointment-end-input" accessibilityLabel="Horário de término (HH:MM)" placeholder="Término · HH:MM" placeholderTextColor={colors.muted}
-        value={endsAt} onChangeText={(value) => { setEndsAt(value); setAppointmentFormMessage(""); }} editable={!savingAppointment} keyboardType="numbers-and-punctuation" maxLength={5} style={[styles.input, styles.flexible]} />
+      <AccessibleTextInput ref={startInputRef} testID="agenda-appointment-start-input" accessibilityLabel="Horário de início (HH:MM)" placeholder="Início · HH:MM" placeholderTextColor={colors.muted}
+        value={startsAt} onChangeText={(value) => { setStartsAt(formatAgendaTime(value)); setConflict(""); setCheckIssue(false); setAppointmentFormMessage(""); }} editable={!savingAppointment} keyboardType="number-pad" maxLength={5} style={[styles.input, styles.flexible]} />
+      <AccessibleTextInput ref={endInputRef} testID="agenda-appointment-end-input" accessibilityLabel="Horário de término (HH:MM)" placeholder="Término · HH:MM" placeholderTextColor={colors.muted}
+        value={endsAt} onChangeText={(value) => { setEndsAt(formatAgendaTime(value)); setConflict(""); setCheckIssue(false); setAppointmentFormMessage(""); }} editable={!savingAppointment} keyboardType="number-pad" maxLength={5} style={[styles.input, styles.flexible]} />
     </View>
+    <AgendaContextPicker entry="compromisso" value={appointmentLink} onPending={setAppointmentPending} onChange={value => { setAppointmentLink(value); setAppointmentExpired(false); setAppointmentFormMessage(""); }} disabled={savingAppointment} />
     <AccessibleTextInput accessibilityLabel="Local do compromisso (opcional)" placeholder="Local ou link (opcional)" placeholderTextColor={colors.muted}
       value={location} onChangeText={(value) => { setLocation(value); setAppointmentFormMessage(""); }} editable={!savingAppointment} maxLength={500} style={styles.input} />
-    <Text style={styles.small}>Horários em formato de 24 horas, no fuso {appointmentTimeZone}. Horários ambíguos ou inexistentes por mudança de relógio são recusados para evitar deslocamentos silenciosos.</Text>
+    <AccessibleTextInput accessibilityLabel="Observações do compromisso" placeholder="Observações (opcional)" multiline
+      placeholderTextColor={colors.muted} value={appointmentNotes} onChangeText={setAppointmentNotes} editable={!savingAppointment} maxLength={4000} style={styles.input} />
+    <Text style={styles.small}>Fuso horário · {appointmentTimeZone}</Text>
+    {appointmentExpired ? <ActionButton compact secondary label="Continuar sem vínculo" onPress={() => {
+      setAppointmentExpired(false); setAppointmentFormMessage("");
+    }} /> : null}
+  </Card> : null;
+  const appointmentFormFooter = <View style={styles.tight}>
     {appointmentFormMessage ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{appointmentFormMessage}</Text> : null}
-    {pendingAppointmentDiscard ? <View style={styles.tight}>
+    {pendingAppointmentDiscard ? <>
       <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingAppointmentId
         ? "Descartar as alterações? O compromisso salvo continuará como está."
         : "Descartar este cadastro? Os campos preenchidos serão apagados; nada foi salvo ainda."}</Text>
-    </View> : null}
-  </Card> : null;
-  const appointmentFormFooter = pendingAppointmentDiscard
-    ? <View style={styles.actionRow}>
-      <ActionButton label={editingAppointmentId ? "Descartar alterações do compromisso" : "Descartar cadastro do compromisso"} disabled={savingAppointment} onPress={discardAppointmentDraft} />
-      <ActionButton label="Continuar editando compromisso" secondary disabled={savingAppointment} onPress={() => setPendingAppointmentDiscard(false)} />
-    </View>
-    : <View style={styles.actionRow}>
-      <ActionButton label={savingAppointment ? "Salvando compromisso…" : editingAppointmentId ? "Salvar alterações do compromisso" : "Cadastrar compromisso"} disabled={savingAppointment} onPress={saveAppointment} />
+      <View style={styles.actionRow}>
+        <ActionButton label={editingAppointmentId ? "Descartar alterações do compromisso" : "Descartar cadastro do compromisso"} disabled={savingAppointment} onPress={discardAppointmentDraft} />
+        <ActionButton label="Continuar editando compromisso" secondary disabled={savingAppointment} onPress={() => setPendingAppointmentDiscard(false)} />
+      </View>
+    </> : conflict || checkIssue ? <View style={styles.tight}>
+      <Text accessibilityLiveRegion="assertive" style={styles.error}>{conflict || "Não foi possível conferir outros horários."}</Text>
+      <View style={styles.actionRow}>
+        <ActionButton compact secondary label="Rever horário" disabled={savingAppointment} onPress={() => { setConflict(""); setCheckIssue(false); startInputRef.current?.focus(); }} />
+        <ActionButton compact label="Manter mesmo assim" disabled={savingAppointment} onPress={() => saveAppointment(true)} />
+      </View>
+    </View> : <View style={styles.actionRow}>
+      <ActionButton label={savingAppointment ? "Salvando compromisso…" : editingAppointmentId ? "Salvar alterações do compromisso" : "Cadastrar compromisso"} disabled={savingAppointment} onPress={() => saveAppointment()} />
       <ActionButton label={editingAppointmentId ? "Cancelar edição do compromisso" : "Cancelar cadastro do compromisso"} secondary disabled={savingAppointment} onPress={() => setPendingAppointmentDiscard(true)} />
-    </View>;
+    </View>}
+  </View>;
 
   if (!demoMode) return <Screen eyebrow="Organização" title="Agenda" subtitle="Compromissos e tarefas. Nada aqui confirma prazo processual." tourScreenId="calendar"
     scrollToTop={formNavigationVersion}
@@ -342,23 +494,42 @@ export default function AgendaScreen() {
         testID="agenda-new-entry" label={isAppointmentFormOpen ? "Fechar formulário de compromisso" : editingAppointmentId ? "Continuar edição do compromisso" : hasAppointmentDraft ? "Continuar compromisso" : "Novo compromisso"}
         accessibilityHint={isAppointmentFormOpen ? "Fecha o formulário mantendo o rascunho para continuar depois." : "Abre o formulário para anotar uma audiência ou reunião."}
         ref={formTrigger} secondary={isAppointmentFormOpen} disabled={saving || savingAppointment} onPress={() => isAppointmentFormOpen ? closeAppointmentForm() : openAppointmentForm()} /></TourAnchor></View>}>
-    {searchQuery ? <Card><Text style={styles.eyebrow}>BUSCA DO ESCRITÓRIO</Text><Text style={styles.strong}>Resultados para “{searchQuery}”</Text><Text style={styles.small}>A lista de compromissos e tarefas está filtrada. O calendário continua mostrando todos os itens.</Text><ActionButton label="Limpar busca da agenda" secondary onPress={() => searchNavigation.setSearchQuery("agenda", "")} /></Card> : null}
+
     <FormDrawer visible={isTaskFormOpen && currentView === "tasks"} title={editingTaskId ? "Editar tarefa" : "Nova tarefa"} testID="agenda-task-dialog"
+      waitStatus={saving ? { title: "Salvando tarefa…", detail: "Aguarde a confirmação." } : undefined}
+      initialFocusRef={taskTitleInput}
       returnFocusRef={formTrigger} onClose={closeTaskForm} footer={isTaskFormOpen && currentView === "tasks" ? taskFormFooter : undefined}>{taskForm}</FormDrawer>
     <FormDrawer visible={isAppointmentFormOpen} title={editingAppointmentId ? "Editar compromisso" : "Novo compromisso"} testID="agenda-appointment-dialog"
+      waitStatus={savingAppointment ? { title: "Salvando compromisso…", detail: "Aguarde a confirmação." } : undefined}
+      initialFocusRef={appointmentTitleInput}
       returnFocusRef={formTrigger} onClose={closeAppointmentForm} footer={isAppointmentFormOpen ? appointmentFormFooter : undefined}>{appointmentForm}</FormDrawer>
     {!isAppointmentFormOpen ? <View style={styles.actionRow}>
       <ActionButton testID="agenda-view-calendar" compact label={currentView === "calendar" ? "Agenda selecionada" : "Agenda"} secondary={currentView !== "calendar"} disabled={saving || savingAppointment} onPress={() => switchView("calendar")} />
       <ActionButton testID="agenda-view-tasks" compact label={currentView === "tasks" ? "Tarefas selecionadas" : "Tarefas"} secondary={currentView !== "tasks"} disabled={saving || savingAppointment} onPress={() => switchView("tasks")} />
     </View> : null}
+    {!isTaskFormOpen && !isAppointmentFormOpen ? <BrowseToolbar label="Buscar na agenda" clearLabel="Limpar busca da agenda"
+      placeholder="Buscar por título, cliente, processo ou assunto" query={searchQuery} onQueryChange={changeSearch} /> : null}
+    {itemId && !isTaskFormOpen && !isAppointmentFormOpen ? <View style={styles.actionRow}>
+      <Text style={styles.small}>{params.from === "client"
+        ? currentView === "tasks" ? "Tarefa selecionada na ficha do cliente" : "Compromisso selecionado na ficha do cliente"
+        : currentView === "tasks" ? "Tarefa selecionada em Hoje" : "Compromisso selecionado em Hoje"}</Text>
+      <ActionButton compact secondary label={searchQuery ? "Ver todos os resultados" : "Ver lista completa"}
+        onPress={() => changeSearch(searchQuery)} />
+    </View> : null}
     {noticeMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{noticeMessage}</Text> : null}
-    <View style={currentView === "calendar" && !isAppointmentFormOpen ? undefined : { display: "none" }}>
-      <AgendaMonth key={agendaDay ?? "today"} initialDay={agendaDay} tasks={api.tasks} appointments={api.appointments} loading={api.loading} initialLoading={initialWorkspaceLoad} issue={api.issue}
+    {returnSource && !isAppointmentFormOpen && !isTaskFormOpen ? <ActionButton
+      label="Voltar para onde estava"
+      accessibilityHint="Retorna à ficha de origem."
+      secondary
+      onPress={backToSource}
+    /> : null}
+    <View style={currentView === "calendar" && !isAppointmentFormOpen && !itemId && !normalizedSearch ? undefined : { display: "none" }}>
+      <AgendaMonth onOpenPublication={openPublication} enabled={currentView === "calendar" && !itemId && !normalizedSearch && !isAppointmentFormOpen} key={agendaDay ?? "today"} initialDay={agendaDay} tasks={api.tasks} appointments={api.appointments} loading={api.loading} initialLoading={initialWorkspaceLoad} issue={api.issue}
         onCreateTaskForDay={(date) => openTaskForm(date)} onCreateAppointmentForDay={(date) => openAppointmentForm(date)} />
     </View>
     {currentView === "calendar" ? <>
       <Card>
-        <Heading>Próximos compromissos</Heading>
+        <Heading>Compromissos</Heading>
         {initialWorkspaceLoad ? <SkeletonGroup label="Carregando compromissos" testID="agenda-appointments-skeleton">
           {[0, 1].map((item) => <View key={item} style={styles.tight}>
             <Skeleton width="60%" height={18} />
@@ -367,10 +538,14 @@ export default function AgendaScreen() {
         </SkeletonGroup> : null}
         {api.loading && hasLoadedWorkspace ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando compromissos…</Text> : null}
         {api.issue ? <View style={styles.tight}><Text accessibilityLiveRegion="assertive" style={styles.text}>{api.issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => void api.refresh()} /></View> : null}
-        {api.sessionInfo && hasLoadedWorkspace && searchedAppointments.length === 0 ? <Text style={styles.text}>{searchQuery ? "Nenhum compromisso corresponde à busca." : "Nenhum compromisso cadastrado."}</Text> : null}
+        {api.sessionInfo && !list.pending && !list.failed && hasLoadedWorkspace && searchedAppointments.length === 0 ? <Text style={styles.text}>{itemId ? "Este compromisso não está mais disponível." : searchQuery ? "Nenhum compromisso corresponde à busca." : "Nenhum compromisso cadastrado."}</Text> : null}
         {api.sessionInfo && searchedAppointments.map((appointment) => <View key={appointment.id} testID="agenda-appointment-row" style={styles.tight}>
           <Text style={styles.strong}>{appointment.title}</Text>
           <Text style={styles.small}>{new Intl.DateTimeFormat("pt-BR", { timeZone: appointment.timezone, dateStyle: "medium", timeStyle: "short" }).format(new Date(appointment.startsAt))} · {appointment.timezone}</Text>
+          {appointment.contextLabel ? <Text style={styles.small}>{appointment.contextLabel}</Text> : null}
+          {appointment.caseId ? <ActionButton compact secondary label="Abrir processo" onPress={() =>
+            router.push({ pathname: "/processo/[id]", params: { id: appointment.caseId! } })} /> : null}
+          {appointment.notes ? <Text style={styles.text}>{appointment.notes}</Text> : null}
           {appointment.location ? <Text style={styles.small}>{appointment.location}</Text> : null}
           <Text accessibilityLabel={`Status do compromisso ${appointment.title}: ${appointment.status === "cancelled" ? "Cancelado" : "Agendado"}`}
             style={styles.badge}>{appointment.status === "cancelled" ? "Cancelado" : "Agendado · lembrete de trabalho"}</Text>
@@ -382,6 +557,8 @@ export default function AgendaScreen() {
               const startInput = zonedInstantToInputs(appointment.startsAt, appointment.timezone);
               const endInput = zonedInstantToInputs(appointment.endsAt, appointment.timezone);
               if (startInput.date !== endInput.date) { setNoticeMessage("Este compromisso atravessa a meia-noite; crie uma nova versão e cancele a anterior para preservar as datas corretamente."); return; }
+              setAppointmentLink({ matterId: appointment.matterId, caseId: appointment.caseId, clientId: appointment.clientId, contextLabel: appointment.contextLabel });
+              setAppointmentNotes(appointment.notes ?? "");
               setEditingAppointmentId(appointment.id); setAppointmentTitle(appointment.title); setAppointmentDate(startInput.date);
               setStartsAt(startInput.time); setEndsAt(endInput.time); setLocation(appointment.location ?? "");
               setEditingAppointmentVersion(appointment.updatedAt); setAppointmentTimeZone(appointment.timezone); setAppointmentFormMessage("");
@@ -397,11 +574,13 @@ export default function AgendaScreen() {
           </View> : <ActionButton label={`Cancelar compromisso: ${appointment.title}`} secondary disabled={Boolean(appointmentStatusSavingId)} onPress={() => setPendingAppointmentCancellationId(appointment.id)} /> : null}
           <View style={styles.divider} />
         </View>)}
+        {paging}
       </Card>
     </> : null}
     {currentView === "tasks" ? <>
       <Card>
-        <Heading>Tarefas cadastradas</Heading>
+        <Heading>{openOnly ? "Tarefas em aberto" : "Tarefas cadastradas"}</Heading>
+        {openOnly ? <ActionButton compact secondary label="Mostrar todas as tarefas" onPress={() => router.setParams({ status: undefined })} /> : null}
         {initialWorkspaceLoad ? <SkeletonGroup label="Carregando tarefas" testID="agenda-tasks-skeleton">
           {[0, 1, 2].map((item) => <View key={item} style={styles.tight}>
             <Skeleton width="54%" height={18} />
@@ -410,16 +589,14 @@ export default function AgendaScreen() {
         </SkeletonGroup> : null}
         {api.loading && hasLoadedWorkspace ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando tarefas…</Text> : null}
         {api.issue ? <View style={styles.tight}><Text accessibilityLiveRegion="assertive" style={styles.text}>{api.issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => void api.refresh()} /></View> : null}
-        {api.sessionInfo && hasLoadedWorkspace && searchedTasks.length === 0 ? <Text style={styles.text}>{searchQuery ? "Nenhuma tarefa corresponde à busca." : "Ainda não há tarefas cadastradas."}</Text> : null}
-        {api.sessionInfo && [...searchedTasks].sort((x, y) => taskRank(x.status) - taskRank(y.status) || (x.scheduledOn ?? "9999").localeCompare(y.scheduledOn ?? "9999")).map((task) => {
-          const linkedMatter = api.matters.find((matter) => matter.id === task.matterId);
-          const linkedMatterLabel = linkedMatter
-            ? `${linkedMatter.status === "archived" ? "Assunto arquivado" : "Assunto"}: ${linkedMatter.title}`
-            : "Sem assunto vinculado";
+        {api.sessionInfo && !list.pending && !list.failed && hasLoadedWorkspace && searchedTasks.length === 0 ? <Text style={styles.text}>{itemId ? "Esta tarefa não está mais disponível." : searchQuery ? "Nenhuma tarefa corresponde à busca." : openOnly ? "Nenhuma tarefa em aberto." : "Ainda não há tarefas cadastradas."}</Text> : null}
+        {api.sessionInfo && searchedTasks.map((task) => {
+          const context = [task.taskTime, task.contextLabel || (task.deadlineSource ? "Prazo confirmado · DJEN" : "Escritório")].filter(Boolean).join(" · ");
+          const sourceCase = task.deadlineSource?.caseId ?? task.origin?.caseId;
           const taskStatusLabel = task.status === "done" ? "Concluída" : task.status === "in_progress" ? "Em andamento" : task.status === "cancelled" ? "Cancelada" : "A fazer";
           return <View key={task.id} testID="agenda-task-row" style={styles.tight}>
             <Text style={styles.strong}>{task.title}</Text>
-            <Text accessibilityLabel={`Assunto da tarefa ${task.title}: ${linkedMatter?.title ?? "Sem assunto vinculado"}${linkedMatter?.status === "archived" ? " (arquivado)" : ""}`} style={styles.small}>{linkedMatterLabel}</Text>
+            <Text style={styles.small}>{context}</Text>
             <Text accessibilityLabel={`Status da tarefa ${task.title}: ${taskStatusLabel}`} style={styles.small}>{taskStatusLabel}</Text>
             {task.deadlineSource && task.scheduledOn ? <>
               <Text style={styles.badge}>Prazo do escritório · DJEN</Text>
@@ -427,12 +604,18 @@ export default function AgendaScreen() {
               <ActionButton label="Abrir ficha do processo" secondary onPress={() =>
                 router.push({ pathname: "/processo/[id]", params: { id: task.deadlineSource!.caseId } })} />
             </> : <Text style={styles.small}>{task.scheduledOn ? `Organizada para ${isoDateToInput(task.scheduledOn)}` : "Sem data de organização"} · lembrete de trabalho, não prazo judicial.</Text>}
+            {sourceCase ? <ActionButton compact secondary label="Ver publicação de origem" onPress={() => openPublication(sourceCase, task.id)} /> : null}
+            {task.caseId && !task.deadlineSource ? <ActionButton compact secondary label="Abrir processo" onPress={() =>
+              router.push({ pathname: "/processo/[id]", params: { id: task.caseId! } })} /> : null}
+            {task.origin ? <TaskOrigin origin={task.origin} compact /> : null}
+            {task.notes ? <Text style={styles.small} numberOfLines={3}>{task.notes}</Text> : null}
             {taskRowMessages[task.id] ? <Text accessibilityLiveRegion="polite" style={styles.small}>{taskRowMessages[task.id]}</Text> : null}
             {!task.deadlineSource && (task.status === "todo" || task.status === "in_progress") ? <ActionButton label={`Editar tarefa: ${task.title}`} secondary disabled={saving || savingAppointment} onPress={() => {
               if (editingTaskId === task.id) { openTaskForm(); return; }
               if (hasTaskDraft) { setNoticeMessage("Há um rascunho de tarefa. Continue ou descarte-o antes de editar outra."); return; }
               setEditingTaskId(task.id); setEditingTaskVersion(task.updatedAt); setTitle(task.title);
-              setTaskDate(task.scheduledOn ? isoDateToInput(task.scheduledOn) : ""); setSelectedTaskMatterId(task.matterId ?? null); setTaskFormMessage("");
+              setTaskDate(task.scheduledOn ? isoDateToInput(task.scheduledOn) : ""); setTaskTime(task.taskTime ?? ""); setNotes(task.notes ?? "");
+              setLink({ matterId: task.matterId, caseId: task.caseId, clientId: task.clientId, contextLabel: task.contextLabel, origin: task.origin }); setTaskFormMessage("");
               openTaskForm();
             }} /> : null}
             {task.status !== "cancelled" ? <ActionButton label={task.status === "done" ? `Reabrir tarefa: ${task.title}` : `Concluir tarefa: ${task.title}`} secondary disabled={saving || savingAppointment || Boolean(taskStatusSavingId)} onPress={() => {
@@ -441,6 +624,7 @@ export default function AgendaScreen() {
             <View style={styles.divider} />
           </View>;
         })}
+        {paging}
       </Card>
     </> : null}
   </Screen>;

@@ -1,3 +1,4 @@
+import { useAgendaWindow } from "@/use-agenda-window";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import { ActionButton, Card } from "@/components/Ui";
@@ -5,8 +6,8 @@ import type { AppointmentItem, TaskItem } from "@/work-api";
 import { colors, desktopWidth, space, styles } from "@/theme";
 
 type CalendarEvent =
-  | { kind: "task"; id: string; title: string; status: string; fromDjen: boolean }
-  | { kind: "appointment"; id: string; title: string; startsAt: string; timezone: string; location: string | null };
+  | { kind: "task"; id: string; title: string; status: string; context: string; fromDjen: boolean; sourceCase?: string }
+  | { kind: "appointment"; context?: string; id: string; title: string; startsAt: string; endsAt: string; timezone: string; location: string | null };
 
 const WEEKDAYS = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 
@@ -41,6 +42,16 @@ function fullDayLabel(value: string, timeZone: string) {
   return new Intl.DateTimeFormat("pt-BR", { timeZone, dateStyle: "full" }).format(dateFromKey(value));
 }
 
+function meetingHours(start: string, end: string, timeZone: string) {
+  const first = new Date(start);
+  const last = new Date(end);
+  const overnight = dateKeyAtTimeZone(first, timeZone) !== dateKeyAtTimeZone(last, timeZone);
+  const time = new Intl.DateTimeFormat("pt-BR", {
+    timeZone, hour: "2-digit", minute: "2-digit", ...(overnight ? { day: "2-digit", month: "2-digit" } : {}),
+  });
+  return time.format(first) + " – " + time.format(last);
+}
+
 function dayCountLabel(taskCount: number, appointmentCount: number) {
   const tasks = taskCount === 0 ? "nenhuma tarefa" : `${taskCount} ${taskCount === 1 ? "tarefa" : "tarefas"}`;
   const appointments = appointmentCount === 0
@@ -49,13 +60,15 @@ function dayCountLabel(taskCount: number, appointmentCount: number) {
   return `${tasks} e ${appointments}`;
 }
 
-export function AgendaMonth({ tasks, appointments, loading, issue, initialLoading = false, initialDay, onCreateTaskForDay, onCreateAppointmentForDay }: {
+export function AgendaMonth({ tasks, appointments, enabled = true, loading, issue, initialLoading = false, initialDay, onOpenPublication, onCreateTaskForDay, onCreateAppointmentForDay }: {
+  enabled?: boolean;
   tasks: TaskItem[];
   appointments: AppointmentItem[];
   loading: boolean;
   issue: string | null;
   initialLoading?: boolean;
   initialDay?: string;
+  onOpenPublication: (caseId: string, taskId: string) => void;
   onCreateTaskForDay: (isoDate: string) => void;
   onCreateAppointmentForDay: (isoDate: string) => void;
 }) {
@@ -64,29 +77,6 @@ export function AgendaMonth({ tasks, appointments, loading, issue, initialLoadin
   const [selectedDay, setSelectedDay] = useState(initialDay ?? todayKey);
   const [month, setMonth] = useState(() => monthStartFromKey(initialDay ?? todayKey));
   const [focusedDay, setFocusedDay] = useState<string | null>(null);
-
-  const eventsByDay = useMemo(() => {
-    const result = new Map<string, CalendarEvent[]>();
-    const addEvent = (key: string, event: CalendarEvent) => result.set(key, [...(result.get(key) ?? []), event]);
-    for (const task of tasks) {
-      if (task.scheduledOn && task.status !== "cancelled") {
-        addEvent(task.scheduledOn, { kind: "task", id: task.id, title: task.title, status: task.status ?? "todo", fromDjen: Boolean(task.deadlineSource) });
-      }
-    }
-    for (const appointment of appointments) {
-      if (appointment.status !== "cancelled") {
-        try {
-          addEvent(dateKeyAtTimeZone(new Date(appointment.startsAt), appointment.timezone), {
-            kind: "appointment", id: appointment.id, title: appointment.title,
-            startsAt: appointment.startsAt, timezone: appointment.timezone, location: appointment.location ?? null,
-          });
-        } catch {
-          // A malformed timezone must not prevent the rest of the agenda from rendering.
-        }
-      }
-    }
-    return result;
-  }, [appointments, tasks]);
 
   const days = useMemo(() => {
     const first = new Date(month.getFullYear(), month.getMonth(), 1);
@@ -97,6 +87,34 @@ export function AgendaMonth({ tasks, appointments, loading, issue, initialLoadin
       return { date, key: dateKeyAtDeviceTimeZone(date), inMonth: date.getMonth() === month.getMonth() };
     });
   }, [month]);
+
+  const window = useAgendaWindow("calendar", days[0]!.key, enabled && (tasks.length >= 100 || appointments.length >= 100));
+  const eventsByDay = useMemo(() => {
+    const result = new Map<string, CalendarEvent[]>();
+    const addEvent = (key: string, event: CalendarEvent) => result.set(key, [...(result.get(key) ?? []), event]);
+    for (const task of window.data?.tasks ?? tasks) {
+      if (task.scheduledOn && task.status !== "cancelled") {
+        addEvent(task.scheduledOn, { kind: "task", id: task.id, title: task.title, status: task.status ?? "todo", context: [task.taskTime, task.contextLabel].filter(Boolean).join(" · "), fromDjen: Boolean(task.deadlineSource),
+          sourceCase: task.deadlineSource?.caseId ?? task.origin?.caseId });
+      }
+    }
+    for (const appointment of window.data?.appointments ?? appointments) {
+      if (appointment.status === "cancelled") continue;
+      const start = Date.parse(appointment.startsAt);
+      const end = Date.parse(appointment.endsAt);
+      for (const { date, key } of days) {
+        const tomorrow = new Date(date);
+        tomorrow.setDate(date.getDate() + 1);
+        if (start < tomorrow.getTime() && end > date.getTime()) addEvent(key, {
+          kind: "appointment", context: appointment.contextLabel, id: appointment.id, title: appointment.title,
+          startsAt: appointment.startsAt, endsAt: appointment.endsAt, timezone: appointment.timezone, location: appointment.location ?? null,
+        });
+      }
+    }
+    for (const events of result.values()) events.sort((a, b) => a.kind === "appointment" && b.kind === "appointment"
+      ? Date.parse(a.startsAt) - Date.parse(b.startsAt) : 0);
+    return result;
+  }, [appointments, tasks, days, window.data]);
 
   const selectedEvents = eventsByDay.get(selectedDay) ?? [];
   const { width } = useWindowDimensions();
@@ -163,17 +181,24 @@ export function AgendaMonth({ tasks, appointments, loading, issue, initialLoadin
       {initialLoading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando tarefas e compromissos…</Text>
         : loading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando agenda…</Text> : null}
       {issue ? <Text accessibilityLiveRegion="assertive" style={styles.small}>A agenda não pôde ser atualizada. Confira a conexão antes de considerar este dia vazio.</Text> : null}
-      {!initialLoading && !loading && !issue && selectedEvents.length === 0
+      {window.pending ? <Text style={styles.small}>Atualizando mês…</Text> : null}
+      {window.failed ? <View><Text style={styles.error}>Este mês está incompleto.</Text>
+        <ActionButton secondary label="Atualizar mês" onPress={window.retry} /></View> : null}
+      {!window.pending && !window.failed && !initialLoading && !loading && !issue && selectedEvents.length === 0
         ? <Text style={styles.small}>Nada organizado para este dia. Tarefas sem data aparecem na aba Tarefas.</Text> : null}
       {selectedEvents.map((event) => <View key={`${event.kind}:${event.id}`} style={calendarStyles.event}>
         <Text style={styles.eyebrow}>{event.kind === "task" ? event.fromDjen ? "PRAZO CONFERIDO · DJEN" : "TAREFA" : "COMPROMISSO"}</Text>
         <Text style={styles.strong}>{event.title}</Text>
+        {event.context ? <Text style={styles.small}>{event.context}</Text> : null}
         {event.kind === "task" ? <Text style={styles.small}>
           {event.status === "done" ? "Concluída · organização de trabalho" : event.status === "in_progress" ? "Em andamento · organização de trabalho" : "A fazer · organização de trabalho"}
         </Text> : <>
-          <Text style={styles.small}>{new Intl.DateTimeFormat("pt-BR", { timeZone: event.timezone, hour: "2-digit", minute: "2-digit" }).format(new Date(event.startsAt))} · lembrete de trabalho</Text>
+          <Text style={styles.small}>{meetingHours(event.startsAt, event.endsAt, timeZone)}
+            {event.timezone !== timeZone ? " · fuso de origem " + event.timezone : ""} · lembrete de trabalho</Text>
           {event.location ? <Text style={styles.small}>{event.location}</Text> : null}
         </>}
+        {event.kind === "task" && event.sourceCase ? <ActionButton compact secondary label="Ver publicação de origem"
+          onPress={() => onOpenPublication(event.sourceCase!, event.id)} /> : null}
       </View>)}
     </Card>
   </View>;

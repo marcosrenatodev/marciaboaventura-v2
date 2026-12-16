@@ -1,9 +1,17 @@
+import { useOfficeSearch, type OfficeMatch } from "@/use-office-search";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
+import { RecordDocuments } from "@/components/RecordDocuments";
+import { ClientDirectory } from "@/components/ClientDirectory";
 import { CourtPicker } from "@/components/CourtPicker";
-import { RelationPicker } from "@/components/RelationPicker";
+import { ClientPicker, RelationPicker } from "@/components/RelationPicker";
 import { BrowseToolbar } from "@/components/BrowseToolbar";
+import { ProcessScopeDemo } from "@/components/ProcessScopeDemo";
+import { DjenRecipientPicker, matchDjenClient } from "@/components/DjenRecipientPicker";
+import { CourtCaseAssignmentPanel } from "@/components/CourtCaseAssignmentPanel";
+import { CourtCaseAssignmentPicker, type CourtAssignmentDraft } from "@/components/CourtCaseAssignmentPicker";
 import { DjenDiscoveryPanel } from "@/components/DjenDiscoveryPanel";
 import { CourtCaseTimeline } from "@/components/CourtCaseTimeline";
+import { HonorariumPlanCard, type HonorariumPlanCardData } from "@/components/HonorariumPlanCard";
 import { FormDrawer } from "@/components/FormDrawer";
 import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
 import { findCourtRegistration } from "@/court-portal-options";
@@ -17,10 +25,11 @@ import { matters } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
 import { bodyFont, colors, headingFont, radii, shadows, space, styles } from "@/theme";
-import { IntegrationsSettings } from "@/IntegrationsSettings";
-import { CourtJobsSettings } from "@/CourtJobsSettings";
+import { useLinkSearch } from "@/use-link-search";
 import { normalizeWorkspaceSearch } from "@/search";
-import { useWorkspaceSearchNavigation } from "@/WorkspaceSearchNavigation";
+import { todayInSaoPaulo } from "@/financial-projection";
+import { formatMoney } from "@/money";
+import { useStartAppointment, useStartDocument, useStartTask, useWorkspaceSearchNavigation } from "@/WorkspaceSearchNavigation";
 import { formatCnjCaseNumber, isCnjCaseNumberCandidate, isValidCnjCaseNumber } from "@marcia/contracts";
 
 type CollectionStatus = "active" | "archived";
@@ -52,14 +61,20 @@ function courtCaseLookupLinks(courtName: string, jurisdiction: string | null | u
   return [];
 }
 
+function formatDateOnly(value: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  return match ? `${match[3]}/${match[2]}/${match[1]}` : value;
+}
+
 export default function MattersScreen() {
   const { width } = useWindowDimensions();
   const compactCollection = width < 480;
   const router = useRouter();
+  const { expanded, setExpanded } = useWorkspaceSearchNavigation();
   const params = useLocalSearchParams<{ quick?: string | string[] }>();
   const quickAction = Array.isArray(params.quick) ? params.quick[0] : params.quick;
   const { demoMode } = useAuth();
-  const { searchQueries, processesView, setSearchQuery, setProcessesView, showCourtCaseList } = useWorkspaceSearchNavigation();
+  const { collectionStatus, setCollectionStatus, searchQueries, processesView, setSearchQuery, setProcessesView, showCourtCaseList } = useWorkspaceSearchNavigation();
   const courtPickerTrigger = useRef<ViewInstance>(null);
   const matterNameInput = useRef<TextInputInstance>(null);
   const caseFormTrigger = useRef<ViewInstance>(null);
@@ -71,8 +86,6 @@ export default function MattersScreen() {
   const [title, setTitle] = useState("");
   const [matterFormOpen, setMatterFormOpen] = useState(false);
   const [confirmDiscardMatter, setConfirmDiscardMatter] = useState(false);
-  const [integrationsView, setIntegrationsView] = useState(false);
-  const [courtJobsView, setCourtJobsView] = useState(false);
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
   const [matterMessage, setMatterMessage] = useState("");
   const [formIssue, setFormIssue] = useState("");
@@ -85,6 +98,7 @@ export default function MattersScreen() {
   const [caseLabel, setCaseLabel] = useState("");
   const [selectedMatterId, setSelectedMatterId] = useState<string | null>(null);
   const [selectedCaseClientId, setSelectedCaseClientId] = useState<string | null>(null);
+  const [caseAssignmentDraft, setCaseAssignmentDraft] = useState<CourtAssignmentDraft | null>(null);
   const [caseIssue, setCaseIssue] = useState("");
   const [caseMessage, setCaseMessage] = useState("");
   const [caseFormOpen, setCaseFormOpen] = useState(false);
@@ -103,20 +117,44 @@ export default function MattersScreen() {
   const [editingCaseId, setEditingCaseId] = useState<string | null>(null);
   const [editingCaseVersion, setEditingCaseVersion] = useState<string | null>(null);
   const [pendingArchive, setPendingArchive] = useState<{ entity: "matter" | "court-case"; id: string } | null>(null);
-  const [collectionStatus, setCollectionStatus] = useState<Record<"matters" | "courtCases" | "clients", CollectionStatus>>({
-    matters: "active", courtCases: "active", clients: "active",
-  });
   const [statusMessage, setStatusMessage] = useState("");
   const [statusSaving, setStatusSaving] = useState(false);
+  const [courtCaseScopeIssue, setCourtCaseScopeIssue] = useState("");
   const api = useWorkData();
+  const collection = activeView === "courtCases" ? "case" : activeView === "clients" ? "client" : "matter";
+  const partial = collection === "case" ? !!api.courtCasesNextCursor : (collection === "client" ? api.clients : api.matters).length >= 100;
+  const remote = useOfficeSearch(!demoMode && partial ? query : "", "find", collectionStatus[activeView] === "archived", collection);
+  const [lookupError, setLookupError] = useState("");
+  const openMatch = async (item: OfficeMatch) => {
+    if (item.type !== "case" && item.type !== "client" && item.type !== "matter") return;
+    setLookupError("");
+    if (item.type === "case") {
+      router.push({ pathname: "/processo/[id]", params: { id: item.id } });
+      return;
+    }
+    try {
+      const status = await api.fetchRecord(item.type, item.id);
+      const view = item.type === "client" ? "clients" : "matters";
+      setSearchQuery(view, item.title);
+      setCollectionStatus(current => ({ ...current, [view]: status }));
+      setExpanded(item.id);
+    } catch { setLookupError("Não foi possível abrir o cadastro. Tente novamente."); }
+  };
+  const links = useLinkSearch(api.clients, api.matters, api.courtCases);
   const hasLoadedWorkspace = Boolean(api.sessionInfo);
   const isCaseFormOpen = caseFormOpen || (!demoMode && quickAction === "case");
+  const loggedInUserId = typeof api.sessionInfo?.user.id === "string" ? api.sessionInfo.user.id : null;
+  const suggestedCaseAssignment: CourtAssignmentDraft = {
+    leadUserId: loggedInUserId && api.officeMembers.some((member) => member.userId === loggedInUserId) ? loggedInUserId : null,
+    collaboratorUserIds: [],
+  };
+  const setCaseScope = (scope: "mine" | "working" | "all") => {
+    setCourtCaseScopeIssue("");
+    void api.setCourtCaseScope(scope).catch((error: unknown) => {
+      setCourtCaseScopeIssue(error instanceof Error ? error.message : "Não foi possível atualizar esta visão de processos.");
+    });
+  };
   useFocusEffect(useCallback(() => () => setOabSearchOpen(false), []));
-  useEffect(() => {
-    if (Platform.OS !== "web" || demoMode || activeView !== "matters" || !matterFormOpen) return;
-    const frame = requestAnimationFrame(() => matterNameInput.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [activeView, demoMode, matterFormOpen]);
   const clearQuickAction = () => {
     if (quickAction === "case") router.setParams({ quick: undefined });
   };
@@ -130,6 +168,7 @@ export default function MattersScreen() {
   const discardCaseDraft = () => {
     if (savingCaseClient) return;
     setCourtName(""); setJurisdiction(""); setCourtSelectionPending(false); setCaseNumber(""); setNumberKind("cnj"); setCaseLabel(""); setSelectedMatterId(null); setSelectedCaseClientId(null);
+    setCaseAssignmentDraft(null);
     setCreatingCaseClient(false); setNewCaseClientName(""); setCaseClientIssue(""); setCaseClientMessage("");
     setEditingCaseId(null); setEditingCaseVersion(null); setCaseIssue(""); setCaseFormOpen(false); setConfirmDiscardCase(false);
     clearQuickAction();
@@ -149,12 +188,23 @@ export default function MattersScreen() {
     const invalidCnjNumber = numberKind === "cnj" && isCnjCaseNumberCandidate(caseNumber) && !isValidCnjCaseNumber(caseNumber);
     const normalizedQuery = normalizeWorkspaceSearch(query);
     const filteredApi = api.matters.filter((matter) => matter.status === collectionStatus.matters
-      && normalizeWorkspaceSearch(`${matter.title} ${matter.client?.displayName ?? ""}`).includes(normalizedQuery));
-    const filteredCases = api.courtCases.filter((courtCase) => courtCase.status === collectionStatus.courtCases && normalizeWorkspaceSearch([
-      courtCase.courtName, findCourtRegistration(courtCase.courtName)?.code ?? "", courtCase.jurisdiction ?? "", courtCase.caseNumber ?? "", courtCase.label ?? "",
-      api.matters.find((matter) => matter.id === courtCase.matterId)?.title ?? "",
-      api.clients.find((client) => client.id === courtCase.clientId)?.displayName ?? "",
-    ].join(" ")).includes(normalizedQuery));
+      && normalizeWorkspaceSearch(`${matter.title} ${matter.description ?? ""} ${matter.client?.displayName ?? ""}`).includes(normalizedQuery));
+    const filteredCases = api.courtCases.filter((courtCase) => courtCase.status === collectionStatus.courtCases && (!normalizedQuery || links.caseKey(courtCase).includes(normalizedQuery)));
+    const localIds = new Set((collection === "client" ? api.clients : collection === "matter" ? api.matters : api.courtCases).map(item => item.id));
+    const extra = remote.items.filter(item => !localIds.has(item.id));
+    const remoteResults = partial && normalizedQuery ? <View style={styles.tight}>
+      {normalizedQuery.length < 2 ? <Text style={styles.small}>Digite mais um caractere para buscar além da lista carregada.</Text> : null}
+      {remote.pending ? <Text accessibilityLiveRegion="polite" style={styles.small}>Buscando no escritório…</Text> : null}
+      {remote.failed ? <ActionButton label="Busca parcial · tentar novamente" secondary onPress={remote.retry} /> : null}
+      {lookupError ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{lookupError}</Text> : null}
+      {extra.map(item => <Card key={item.id} style={processStyles.listCard}>
+        <ActionButton label={item.title} secondary accessibilityLabel={item.type === "case" ? "Abrir ficha do processo: " + item.title : "Abrir cadastro: " + item.title}
+          onPress={() => void openMatch(item)} />
+        {item.detail ? <Text style={styles.small}>{item.detail}</Text> : null}
+      </Card>)}
+      {remote.loadMore ? <ActionButton secondary label="Mais resultados" disabled={remote.pending} onPress={remote.loadMore} /> : null}
+    </View> : null;
+    const remoteWaiting = !!(extra.length || remote.pending || remote.failed || remote.loadMore || (partial && normalizedQuery.length === 1));
     const hasCaseDraft = Boolean(editingCaseId || courtName.trim() || jurisdiction.trim() || caseNumber.trim() || caseLabel.trim() || selectedMatterId || selectedCaseClientId || newCaseClientName.trim());
     const saveCase = () => {
       if (savingCase || savingCaseClient) return;
@@ -174,12 +224,15 @@ export default function MattersScreen() {
       const wasEditing = Boolean(editingCaseId);
       const operation = editingCaseId && editingCaseVersion
         ? api.updateCourtCase(editingCaseId, input, editingCaseVersion)
-        : api.createCourtCase(input);
+        : api.createCourtCase({ ...input, ...(api.canManageCourtAssignments
+          ? { assignment: caseAssignmentDraft ?? suggestedCaseAssignment }
+          : {}) });
       void operation.then(() => {
         setCourtName(""); setJurisdiction(""); setCourtSelectionPending(false); setCaseNumber(""); setNumberKind("cnj"); setCaseLabel(""); setSelectedMatterId(null); setSelectedCaseClientId(null);
+        setCaseAssignmentDraft(null);
         setEditingCaseId(null); setEditingCaseVersion(null); setCaseFormOpen(false); setConfirmDiscardCase(false); clearQuickAction();
-        setCaseMessage(wasEditing ? "Alterações do processo salvas. Nenhum tribunal foi consultado."
-          : "Processo cadastrado pela API. Nenhum tribunal foi consultado.");
+        setCaseMessage(wasEditing ? "Alterações do processo salvas."
+          : "Processo cadastrado.");
       }, (error: unknown) => setCaseIssue(error instanceof Error ? error.message : "Não foi possível cadastrar o processo.")).finally(() => setSavingCase(false));
     };
     const caseFormFooter = confirmDiscardCase
@@ -224,7 +277,7 @@ export default function MattersScreen() {
         : api.createMatter(title, selectedClientId);
       void operation.then(() => {
         setTitle(""); setSelectedClientId(null); setEditingMatterId(null); setEditingMatterVersion(null); setMatterFormOpen(false); setConfirmDiscardMatter(false);
-        setMatterMessage(editingMatterId ? "Alterações do assunto salvas." : "Assunto cadastrado pela API.");
+        setMatterMessage(editingMatterId ? "Alterações do assunto salvas." : "Assunto cadastrado.");
       }, (error: unknown) => setFormIssue(error instanceof Error ? error.message : "Não foi possível cadastrar.")).finally(() => setSaving(false));
     };
     const matterFormFooter = confirmDiscardMatter
@@ -264,7 +317,19 @@ export default function MattersScreen() {
       <Text style={styles.inputLabel}>Identificação curta <Text style={styles.small}>(opcional)</Text></Text>
       <AccessibleTextInput accessibilityLabel="Identificação curta, opcional" placeholder="Ex.: Revisional · Ana Paula" placeholderTextColor={colors.muted}
         value={caseLabel} onChangeText={(value) => { setCaseLabel(value); setCaseIssue(""); }} editable={!savingCase} maxLength={160} style={styles.input} />
-      <RelationPicker testID="court-case-client-picker" label="Cliente (opcional)" emptyLabel="Sem cliente vinculado"
+      {!editingCaseId && numberKind === "cnj" && isValidCnjCaseNumber(caseNumber)
+        && !api.matters.find((matter) => matter.id === selectedMatterId)?.client ? (
+        <DjenRecipientPicker key={caseNumber} caseNumber={caseNumber} disabled={savingCase || savingCaseClient}
+          onSelect={(name) => {
+            const matched = matchDjenClient(api.clients, name);
+            setSelectedCaseClientId(matched?.id ?? null);
+            setNewCaseClientName(matched ? "" : name);
+            setCreatingCaseClient(!matched);
+            setCaseClientIssue("");
+            setCaseClientMessage("");
+          }} />
+      ) : null}
+      <ClientPicker testID="court-case-client-picker" label="Cliente (opcional)" emptyLabel="Sem cliente vinculado"
         selectedId={selectedCaseClientId} options={api.clients.filter((client) => client.status !== "archived" || client.id === selectedCaseClientId)
           .map((client) => ({ id: client.id, label: client.displayName, detail: client.status === "archived" ? "Cliente arquivado · vínculo existente" : undefined }))}
         actionLabel="Cadastrar cliente" onAction={() => { setCreatingCaseClient(true); setCaseClientIssue(""); setCaseClientMessage(""); }}
@@ -299,6 +364,10 @@ export default function MattersScreen() {
           setCaseIssue("");
         }} />
       {api.matters.filter((matter) => matter.status !== "archived").length === 0 && !api.loading ? <Text style={styles.small}>Cadastre um assunto acima para vinculá-lo aqui.</Text> : null}
+      {api.canManageCourtAssignments ? <CourtCaseAssignmentPicker members={api.officeMembers}
+        value={caseAssignmentDraft ?? suggestedCaseAssignment} onChange={setCaseAssignmentDraft}
+        disabled={savingCase || savingCaseClient} loading={api.loading && !api.sessionInfo} issue={api.issue}
+        onRetry={() => void api.refresh()} /> : null}
       {caseIssue ? <Text accessibilityLiveRegion="assertive" role={Platform.OS === "web" ? "alert" : undefined} style={styles.error}>{caseIssue}</Text> : null}
       {confirmDiscardCase ? <View style={styles.tight}>
         <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingCaseId
@@ -306,11 +375,6 @@ export default function MattersScreen() {
           : "Descartar este cadastro? Os campos preenchidos serão apagados; nada foi salvo no escritório ainda."}</Text>
       </View> : null}
     </View> : null;
-    if (courtJobsView && api.sessionInfo?.tenant.role === "owner") return <CourtJobsSettings onBack={() => setCourtJobsView(false)} />;
-    if (integrationsView) return <IntegrationsSettings onBack={() => setIntegrationsView(false)} onCourtJobs={() => {
-      setIntegrationsView(false);
-      setCourtJobsView(true);
-    }} />;
     const isCaseView = activeView === "courtCases";
     const isClientView = activeView === "clients";
     const viewNavigationKey = activeView === "courtCases" ? 1 : activeView === "matters" ? 2 : 3;
@@ -341,15 +405,41 @@ export default function MattersScreen() {
         if (view !== "courtCases") { clearQuickAction(); setOabSearchOpen(false); }
         setProcessesView(view);
       }} />
-      {!isClientView ? <View style={processStyles.collectionSummary}>
-        <Text style={styles.small}>{api.sessionInfo ? `${isCaseView ? filteredCases.length : filteredApi.length} ${titleLabel.toLocaleLowerCase("pt-BR")}` : ""}</Text>
-        {headerAction}
+      {isCaseView ? <RelationPicker fixed testID="court-case-scope-picker" label="Visão dos processos"
+        emptyLabel={api.courtCaseScope === "working" ? "Processos em que trabalho" : api.courtCaseScope === "all" ? "Todos do escritório" : "Meus processos"}
+        selectedId={api.courtCaseScope} options={[
+          { id: "mine", label: "Meus processos", detail: "Responsável principal atual" },
+          { id: "working", label: "Processos em que trabalho", detail: "Responsável ou colaboradora" },
+          { id: "all", label: "Todos do escritório", detail: "Inclui processos ainda sem atribuição" },
+        ]} onSelect={(scope) => setCaseScope(scope === "working" || scope === "all" ? scope : "mine")} /> : null}
+      {isCaseView && (courtCaseScopeIssue || api.courtCasesIssue) ? <View style={styles.tight}>
+        <Text accessibilityLiveRegion="assertive" style={styles.error}>{courtCaseScopeIssue || api.courtCasesIssue}</Text>
+        <ActionButton label="Tentar carregar esta visão" secondary onPress={() => setCaseScope(api.courtCaseScope)} />
+      </View> : null}
+      {!isClientView ? <View style={[processStyles.collectionSummary, compactCollection && processStyles.collectionSummaryMobile]}>
+        <Text accessibilityLiveRegion="polite" style={styles.small}>{api.sessionInfo ? `${(isCaseView ? filteredCases.length : filteredApi.length) + extra.length} ${titleLabel.toLocaleLowerCase("pt-BR")}` : ""}</Text>
+        <View style={[styles.actionRow, compactCollection && processStyles.collectionActionsMobile]}>
+          {isCaseView && !isCaseFormOpen && api.sessionInfo?.tenant.role === "owner" ? (
+            <ActionButton label={oabSearchOpen ? "Fechar busca por OAB" : "Encontrar processos por OAB"} icon="search-outline"
+              expanded={oabSearchOpen} secondary compact onPress={() => setOabSearchOpen(!oabSearchOpen)} />
+          ) : null}
+          {headerAction}
+        </View>
       </View> : null}
       {isClientView ? <TourAnchor id="cases.return-to-matters">
         <ActionButton label="Voltar para processos" secondary onPress={showCourtCaseList} />
       </TourAnchor> : null}
       <View style={isClientView ? undefined : { display: "none" }}>
-        <ClientDirectory visible={isClientView} api={api} query={searchQueries.clients} onQueryChange={(value) => setSearchQuery("clients", value)}
+        <ClientDirectory renderSummary={(client) => <>
+          <ActivitySummary clientId={client.id} active={client.status === "active"} />
+          <View style={styles.actionRow}><ActionButton compact secondary label="Abrir ficha completa"
+            onPress={() => router.push({ pathname: "/clientes", params: { id: client.id } })} /></View>
+        </>}
+          filters={<CollectionStatusFilter label="clientes" selected={collectionStatus.clients}
+            activeCount={api.clients.filter(client => client.status === "active").length}
+            archivedCount={api.clients.filter(client => client.status === "archived").length}
+            onSelect={(value) => setCollectionStatus(current => ({ ...current, clients: value }))} />}
+          extraCount={isClientView ? extra.length : 0} remoteWaiting={remoteWaiting} results={isClientView ? remoteResults : null} visible={isClientView} api={api} query={searchQueries.clients} onQueryChange={(value) => setSearchQuery("clients", value)}
           statusFilter={collectionStatus.clients} onStatusFilterChange={(value) => setCollectionStatus((current) => ({ ...current, clients: value }))} />
       </View>
       {!isClientView && isCaseView && caseMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{caseMessage}</Text> : null}
@@ -364,14 +454,7 @@ export default function MattersScreen() {
           archivedCount={(isCaseView ? api.courtCases : api.matters).filter((item) => item.status === "archived").length}
           onSelect={(status) => setCollectionStatus((current) => ({ ...current, [isCaseView ? "courtCases" : "matters"]: status }))} />
       </BrowseToolbar> : null}
-      {isCaseView && query && api.courtCasesNextCursor ? <View style={styles.tight}>
-          <Text accessibilityLiveRegion="polite" style={styles.small}>A busca considera apenas os {api.courtCases.length} processos carregados; há outros registros para consultar.</Text>
-          <ActionButton label={api.courtCasesLoading ? "Ampliando busca…" : "Ampliar busca carregando processos"} secondary disabled={api.courtCasesLoading} onPress={() => void api.loadMoreCourtCases()} />
-        </View> : null}
-      {isCaseView && !isCaseFormOpen && (oabSearchOpen || api.sessionInfo?.tenant.role === "owner") ? (
-        <ActionButton label={oabSearchOpen ? "Fechar busca por OAB" : "Encontrar processos por OAB"} secondary
-          onPress={() => setOabSearchOpen(!oabSearchOpen)} />
-      ) : null}
+      {!isClientView ? remoteResults : null}
       {isCaseView && oabSearchOpen ? <View style={isCaseFormOpen ? { display: "none" } : undefined}>
         <DjenDiscoveryPanel search={api.discoverCourtCases} selectionBlocked={hasCaseDraft}
           profileOab={api.sessionInfo?.professionalOab ?? null} onOpenProfile={() => {
@@ -379,25 +462,26 @@ export default function MattersScreen() {
             router.push("/seguranca");
           }}
           clients={api.clients} matters={api.matters}
+          officeMembers={api.officeMembers} currentUserId={loggedInUserId} loadAssignments={api.loadCourtCaseAssignments}
           loadPending={api.loadCourtCaseDiscoveries} resolve={api.resolveCourtCaseDiscovery} dismiss={api.dismissCourtCaseDiscovery}
-          existingNumbers={new Set(api.courtCases.flatMap((item) => item.caseNumber ? [item.caseNumber.replace(/\D/g, "")] : []))}
           />
       </View> : null}
       {isCaseView ? <FormDrawer visible={isCaseFormOpen} title={editingCaseId ? "Editar processo" : "Novo processo"} testID="court-case-dialog"
-        waitStatus={savingCase && !editingCaseId ? { title: "Cadastrando processo…", detail: "Aguardando a confirmação do servidor." } : undefined}
+        waitStatus={savingCase && !editingCaseId ? { title: "Cadastrando processo…", detail: "Aguarde a confirmação antes de fechar." } : undefined}
         returnFocusRef={caseFormTrigger} initialFocusRef={courtPickerTrigger} onClose={() => {
           if (savingCase || savingCaseClient) return;
           setCaseFormOpen(false); setCourtSelectionPending(false); setConfirmDiscardCase(false); clearQuickAction();
         }}
         footer={isCaseFormOpen ? caseFormFooter : undefined}>{caseForm}</FormDrawer> : null}
       {!isClientView && !isCaseView ? <FormDrawer visible={matterFormOpen} title={editingMatterId ? "Editar assunto" : "Novo assunto"} testID="matter-dialog"
-        returnFocusRef={matterFormTrigger} onClose={() => { setMatterFormOpen(false); setConfirmDiscardMatter(false); }} footer={matterFormOpen ? matterFormFooter : undefined}>
+        initialFocusRef={matterNameInput} returnFocusRef={matterFormTrigger}
+        onClose={() => { setMatterFormOpen(false); setConfirmDiscardMatter(false); }} footer={matterFormOpen ? matterFormFooter : undefined}>
         {matterFormOpen ? <View testID="matter-form"><Card>
         {formIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{formIssue}</Text> : null}
         <AccessibleTextInput testID="matter-name-input" ref={matterNameInput} accessibilityLabel="Nome do assunto" placeholder="Ex.: Organização de documentos" placeholderTextColor={colors.muted}
           value={title} onChangeText={(value) => { setTitle(value); setFormIssue(""); }} editable={!saving} maxLength={160} style={styles.input} />
         <Text style={styles.small}>Vincule um cliente se este assunto for de uma pessoa cadastrada.</Text>
-        <RelationPicker testID="matter-client-picker" label="Cliente vinculado (opcional)" emptyLabel="Sem cliente vinculado"
+        <ClientPicker testID="matter-client-picker" label="Cliente vinculado (opcional)" emptyLabel="Sem cliente vinculado"
           selectedId={selectedClientId} options={api.clients.filter((client) => client.status === "active" || client.id === selectedClientId)
             .map((client) => ({ id: client.id, label: client.displayName, detail: client.status === "archived" ? "Cliente arquivado · vínculo existente" : client.email ?? client.phone ?? undefined }))}
           disabled={saving} onSelect={setSelectedClientId} />
@@ -406,8 +490,6 @@ export default function MattersScreen() {
           <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingMatterId
             ? "Descartar as alterações deste formulário? O assunto salvo continuará sem mudanças."
             : "Descartar este cadastro? Os campos preenchidos serão apagados; nada foi salvo no escritório ainda."}</Text>
-          <ActionButton label={editingMatterId ? "Descartar alterações do assunto" : "Descartar cadastro do assunto"} disabled={saving} onPress={discardMatterDraft} />
-          <ActionButton label="Continuar preenchendo assunto" secondary disabled={saving} onPress={() => setConfirmDiscardMatter(false)} />
         </View> : null}
       </Card></View> : null}
       </FormDrawer> : null}
@@ -418,19 +500,23 @@ export default function MattersScreen() {
         </View>)}
       </SkeletonGroup> : null}
       {!isClientView ? <ApiStatus loading={api.loading && hasLoadedWorkspace} issue={api.issue} empty={false} emptyText="" onRetry={() => void api.refresh()} /> : null}
-      {isCaseView && hasLoadedWorkspace && filteredCases.length === 0 ? <Card><Heading>Sem processos</Heading><Text style={styles.text}>{query
-        ? api.courtCasesNextCursor ? "Nenhum processo correspondente entre os processos carregados. Há mais registros para consultar." : "Nenhum processo corresponde à busca."
+      {isCaseView && api.courtCasesLoading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando processos desta visão…</Text> : null}
+      {isCaseView && hasLoadedWorkspace && !api.courtCasesLoading && !api.courtCasesIssue && !remoteWaiting && filteredCases.length === 0 ? <Card><Heading>Sem processos</Heading><Text style={styles.text}>{query
+        ? "Nenhum processo corresponde à busca."
         : "Ainda não há processos cadastrados."}</Text></Card> : null}
-      {!isClientView && !isCaseView && hasLoadedWorkspace && filteredApi.length === 0 ? <Card><Heading>Sem assuntos</Heading><Text style={styles.text}>{query ? "Nenhum assunto corresponde à busca." : "Ainda não há assuntos cadastrados."}</Text></Card> : null}
+      {!isClientView && !isCaseView && hasLoadedWorkspace && !remoteWaiting && filteredApi.length === 0 ? <Card><Heading>Sem assuntos</Heading><Text style={styles.text}>{query ? "Nenhum assunto corresponde à busca." : "Ainda não há assuntos cadastrados."}</Text></Card> : null}
       {!isClientView && !isCaseView && api.sessionInfo && filteredApi.map((matter) => <Card key={matter.id} style={processStyles.listCard}>
-        <View style={processStyles.collectionCardRow}>
+        <View style={[processStyles.collectionCardRow, compactCollection && processStyles.collectionCardRowMobile]}>
           <View style={processStyles.caseIcon}><Ionicons accessible={false} name="briefcase-outline" size={18} color={colors.wine} /></View>
-          <View style={styles.flexible}>
+          <Pressable style={[styles.flexible, processStyles.summaryTrigger]} accessibilityRole="button"
+            accessibilityLabel={`Resumo do assunto: ${matter.title}`} accessibilityState={{ expanded: expanded === matter.id }}
+            onPress={() => setExpanded(expanded === matter.id ? null : matter.id)}>
             <Heading compact numberOfLines={2}>{matter.title}</Heading>
+            <Text style={processStyles.assignmentMeta}>{expanded === matter.id ? "Fechar resumo" : "Ver resumo"}</Text>
             <Text style={processStyles.rowMeta}>{matter.client?.displayName || "Sem cliente vinculado"}{matter.client?.status === "archived" ? " · cliente arquivado" : ""}{matter.status === "archived" ? " · Arquivado" : ""}</Text>
             {matter.description ? <Text style={styles.text}>{matter.description}</Text> : null}
-          </View>
-          <View style={[processStyles.rowActions, compactCollection && processStyles.rowActionsMobile]}>
+          </Pressable>
+          <View style={processStyles.rowActions}>
           {matter.status !== "archived" ? <CompactRowAction icon="create-outline" label={`Editar assunto: ${matter.title}`} onPress={() => {
           if (editingMatterId === matter.id) { openMatterForm(); return; }
           if (editingMatterId || title.trim() || selectedClientId) {
@@ -447,6 +533,7 @@ export default function MattersScreen() {
           : <CompactRowAction icon="archive-outline" label={`Arquivar assunto: ${matter.title}`} disabled={statusSaving} onPress={() => { setPendingArchive({ entity: "matter", id: matter.id }); setStatusMessage(""); }} />}
           </View>
         </View>
+        {expanded === matter.id ? <ActivitySummary matterId={matter.id} active={matter.status === "active"} /> : null}
         {pendingArchive?.entity === "matter" && pendingArchive.id === matter.id ? <View style={styles.tight}>
           <Text accessibilityLiveRegion="polite" style={styles.small}>O assunto ficará arquivado. O histórico e as tarefas vinculadas continuarão visíveis. Confirma?</Text>
           <ActionButton label={`Confirmar arquivamento do assunto: ${matter.title}`} disabled={statusSaving} onPress={() => {
@@ -461,8 +548,15 @@ export default function MattersScreen() {
         const linkedMatter = api.matters.find((matter) => matter.id === courtCase.matterId);
         const caseTitle = courtCase.label || courtCase.caseNumber || courtCase.courtName;
         const court = findCourtRegistration(courtCase.courtName);
+        const myRoleLabel = courtCase.myAssignmentRole === "lead" ? "Você: responsável"
+          : courtCase.myAssignmentRole === "collaborator" ? "Você: colaboração"
+            : courtCase.leadDisplayName ? "Você sem atribuição" : "Sem responsável";
+        const assignmentMeta = [myRoleLabel,
+          courtCase.myAssignmentRole !== "lead" && courtCase.leadDisplayName ? `Resp.: ${courtCase.leadDisplayName}` : null,
+          courtCase.collaboratorCount ? `${courtCase.collaboratorCount} ${courtCase.collaboratorCount === 1 ? "colaborador" : "colaboradores"}` : null,
+        ].filter(Boolean).join(" · ");
         return <Card key={courtCase.id} style={processStyles.listCard}>
-          <View style={processStyles.collectionCardRow}>
+          <View style={[processStyles.collectionCardRow, compactCollection && processStyles.collectionCardRowMobile]}>
             <Pressable accessibilityRole="button" accessibilityLabel={`Abrir ficha do processo: ${caseTitle}`}
               onPress={() => router.push({ pathname: "/processo/[id]", params: { id: courtCase.id } } as unknown as Href)}
               style={({ pressed }) => [processStyles.caseRow, styles.flexible, pressed && processStyles.caseRowPressed]}>
@@ -475,6 +569,7 @@ export default function MattersScreen() {
                 linkedMatter?.title,
                 courtCase.clientId && linkedMatter?.client?.id !== courtCase.clientId ? api.clients.find((client) => client.id === courtCase.clientId)?.displayName : null,
               ].filter(Boolean).join(" · ") || "Sem cliente ou assunto vinculado"}</Text>
+              <Text testID={`court-case-assignment-meta-${courtCase.id}`} style={processStyles.assignmentMeta} numberOfLines={1}>{assignmentMeta}</Text>
               </View>
               <Text style={processStyles.chevron}>›</Text>
             </Pressable>
@@ -507,23 +602,17 @@ export default function MattersScreen() {
           </View> : null}
         </Card>;
       })}
-      {isCaseView && api.sessionInfo && api.courtCasesNextCursor ? <Card>
-        <Text style={styles.small}>{query
-          ? `A busca considera os ${api.courtCases.length} processos já carregados. Carregue mais para ampliar a busca.`
-          : `Você carregou ${api.courtCases.length} processos. Há mais registros nesta lista.`}</Text>
+      {isCaseView && api.sessionInfo && api.courtCasesNextCursor && !normalizedQuery ? <Card>
+        <Text style={styles.small}>Você carregou {api.courtCases.length} processos. Há mais registros nesta lista.</Text>
         {api.courtCasesIssue ? <Text accessibilityLiveRegion="assertive" style={styles.small}>{api.courtCasesIssue}</Text> : null}
         <ActionButton label={api.courtCasesLoading ? "Carregando processos…" : api.courtCasesIssue ? "Tentar carregar mais processos" : "Carregar mais processos"}
           secondary disabled={api.courtCasesLoading} onPress={() => void api.loadMoreCourtCases()} />
       </Card> : null}
       {!isClientView && statusMessage ? <Text accessibilityLiveRegion="polite" style={styles.small}>{statusMessage}</Text> : null}
-      {isCaseView && api.sessionInfo?.tenant.role === "owner" ? <ActionButton label="Central de automações" secondary compact
-        onPress={() => setCourtJobsView(true)} /> : null}
-      {!isClientView && api.sessionInfo?.tenant.role === "owner" ? <ActionButton label="Configurações de integrações" secondary onPress={() => setIntegrationsView(true)} /> : null}
     </Screen>;
   }
   const filtered = matters.filter((matter) => normalizeWorkspaceSearch(`${matter.title} ${matter.label}`).includes(normalizeWorkspaceSearch(query)));
-  return (
-    <Screen title="Seus assuntos" subtitle="Encontre o próximo passo sem perder o contexto." tourScreenId="cases">
+  const demoMatters = <>
       <View style={styles.tight}>
         <Text style={styles.strong}>Buscar nos exemplos</Text>
         <AccessibleTextInput accessibilityLabel="Buscar um assunto fictício" placeholder="Ex.: contrato ou documentos"
@@ -540,8 +629,13 @@ export default function MattersScreen() {
         <Text style={styles.small}>Origem: demonstração local. Sem número de processo, tribunal ou andamento judicial.</Text>
       </Card>)}
       {filtered.length === 0 && <Card><Heading>Nenhum exemplo encontrado</Heading><Text style={styles.text}>Tente “contrato”, “documentos” ou apague a busca.</Text></Card>}
-    </Screen>
-  );
+  </>;
+  if (process.env.EXPO_PUBLIC_PROCESS_SCOPE_DEMO === "1") {
+    return <ProcessScopeDemo>{demoMatters}</ProcessScopeDemo>;
+  }
+  return <Screen title="Seus assuntos" subtitle="Encontre o próximo passo sem perder o contexto." tourScreenId="cases">
+    {demoMatters}
+  </Screen>;
 }
 
 function ApiStatus({ loading, issue, empty, emptyText, onRetry }: { loading: boolean; issue: string | null; empty: boolean; emptyText: string; onRetry: () => void }) {
@@ -607,13 +701,24 @@ function CompactRowAction({ label, icon, onPress, disabled = false }: { label: s
 }
 
 type WorkData = ReturnType<typeof useWorkData>;
+type ProcessFinancialSummary = Awaited<ReturnType<WorkData["loadFinancialSummary"]>>;
 
 export function CourtCaseDetailScreen({ id }: { id: string }) {
+  const params = useLocalSearchParams<{ task?: string; pending?: string }>();
+  const originTaskId = typeof params.task === "string" && params.task ? params.task : undefined;
+  const pendingOnly = !originTaskId && params.pending === "1";
   const api = useWorkData();
-  const { sessionInfo, loadCourtCase } = api;
+  const { sessionInfo, loadCourtCase, canManageFinance, loadFinancialSummary, loadHonorariumPlans, setFinancialStatus, updateHonorariumInstallment } = api;
   const router = useRouter();
+  const startTask = useStartTask();
+  const startAppointment = useStartAppointment();
+  const startDocument = useStartDocument();
   const listedCase = api.courtCases.find((item) => item.id === id);
   const [loadResult, setLoadResult] = useState<{ id: string; item?: WorkData["courtCases"][number]; issue?: string } | null>(null);
+  const [financialSummaryResult, setFinancialSummaryResult] = useState<{ caseId: string; tenantId: string; summary: ProcessFinancialSummary | null; issue: string; loading: boolean } | null>(null);
+  const [financialSummaryRefreshVersion, setFinancialSummaryRefreshVersion] = useState(0);
+  const [honorariumResult, setHonorariumResult] = useState<{ caseId: string; tenantId: string; plans: HonorariumPlanCardData[]; issue: string; loading: boolean } | null>(null);
+  const [honorariumRefreshVersion, setHonorariumRefreshVersion] = useState(0);
   const loadedCase = loadResult?.id === id ? loadResult.item ?? null : null;
   const loadIssue = loadResult?.id === id ? loadResult.issue ?? "" : "";
   const loading = Boolean(sessionInfo && !listedCase && loadResult?.id !== id);
@@ -632,9 +737,60 @@ export function CourtCaseDetailScreen({ id }: { id: string }) {
   }, [id, listedCase, loadCourtCase, loadResult?.id, sessionInfo]);
 
   const title = courtCase?.label || courtCase?.caseNumber || courtCase?.courtName || "Ficha do processo";
+  const financeTenantId = sessionInfo?.tenant.id;
   const links = courtCase ? courtCaseLookupLinks(courtCase.courtName, courtCase.jurisdiction) : [];
   const linkedMatter = courtCase?.matterId ? api.matters.find((item) => item.id === courtCase.matterId) : null;
-  const linkedClient = courtCase?.clientId ? api.clients.find((item) => item.id === courtCase.clientId) : null;
+  const linkedClient = courtCase?.clientId ? api.clients.find((item) => item.id === courtCase.clientId) : linkedMatter?.client;
+
+  useEffect(() => {
+    if (originTaskId || pendingOnly || !canManageFinance || !financeTenantId) return;
+    let cancelled = false;
+    void loadFinancialSummary({ caseId: id }).then((summary) => {
+      if (!cancelled) setFinancialSummaryResult({ caseId: id, tenantId: financeTenantId, summary, issue: "", loading: false });
+    }, (error: unknown) => {
+      if (!cancelled) setFinancialSummaryResult({ caseId: id, tenantId: financeTenantId, summary: null,
+        issue: error instanceof Error ? error.message : "Não foi possível carregar os totais financeiros deste processo.", loading: false });
+    });
+    void loadHonorariumPlans({ caseId: id }).then((plans) => {
+      if (!cancelled) setHonorariumResult({ caseId: id, tenantId: financeTenantId, plans, issue: "", loading: false });
+    }, (error: unknown) => {
+      if (!cancelled) setHonorariumResult((current) => ({ caseId: id, tenantId: financeTenantId,
+        plans: current?.caseId === id && current.tenantId === financeTenantId ? current.plans : [],
+        issue: error instanceof Error ? error.message : "Não foi possível carregar o resumo financeiro deste processo.", loading: false }));
+    });
+    return () => { cancelled = true; };
+  }, [originTaskId, pendingOnly, canManageFinance, financeTenantId, loadFinancialSummary, loadHonorariumPlans, id, financialSummaryRefreshVersion, honorariumRefreshVersion]);
+
+  const refreshFinancialSummary = async () => {
+    try {
+      const summary = await loadFinancialSummary({ caseId: id });
+      if (financeTenantId) setFinancialSummaryResult({ caseId: id, tenantId: financeTenantId, summary, issue: "", loading: false });
+    } catch {
+      if (!financeTenantId) return;
+      setFinancialSummaryResult({ caseId: id, tenantId: financeTenantId, summary: null,
+        issue: "A alteração foi salva, mas os totais não atualizaram agora. Tente carregar novamente.", loading: false });
+    }
+  };
+
+  const refreshHonorariumSummary = async () => {
+    try {
+      const plans = await loadHonorariumPlans({ caseId: id });
+      if (financeTenantId) setHonorariumResult({ caseId: id, tenantId: financeTenantId, plans, issue: "", loading: false });
+    } catch {
+      if (!financeTenantId) return;
+      setHonorariumResult((current) => ({ caseId: id, tenantId: financeTenantId,
+        plans: current?.caseId === id && current.tenantId === financeTenantId ? current.plans : [],
+        issue: "A alteração foi salva, mas o resumo não atualizou agora. Tente carregar novamente.", loading: false }));
+    }
+  };
+  const updateHonorariumStatus = async (entryId: string, status: "planned" | "paid" | "cancelled", expectedUpdatedAt: string) => {
+    await setFinancialStatus(entryId, status, expectedUpdatedAt);
+    await Promise.all([refreshFinancialSummary(), refreshHonorariumSummary()]);
+  };
+  const updateHonorariumDueOn = async (entryId: string, input: { dueOn: string }, expectedUpdatedAt: string) => {
+    await updateHonorariumInstallment(entryId, input, expectedUpdatedAt);
+    await Promise.all([refreshFinancialSummary(), refreshHonorariumSummary()]);
+  };
 
   return <Screen eyebrow="Acervo" title="Ficha do processo" subtitle="Confira os dados e a origem de cada registro." workspaceNavigation
     headerAction={<ActionButton label="Voltar para processos" icon="arrow-back-outline" secondary compact onPress={goBack} />}>
@@ -649,11 +805,69 @@ export function CourtCaseDetailScreen({ id }: { id: string }) {
         <Text style={processStyles.heroText}>{courtCase.status === "archived" ? "Arquivado" : "Ativo"}
           {linkedClient ? ` · Cliente: ${linkedClient.displayName}` : " · Sem cliente"}
           {linkedMatter ? ` · Assunto: ${linkedMatter.title}` : " · Sem assunto"}</Text>
+        {courtCase.status === "active" ? <View style={styles.actionRow}>
+        <ActionButton compact secondary label="Nova tarefa" icon="checkbox-outline"
+          onPress={() => startTask({ caseId: courtCase.id, courtCase })} />
+        <ActionButton compact secondary label="Novo compromisso" icon="calendar-outline"
+          onPress={() => startAppointment({ caseId: courtCase.id, courtCase })} />
+        <ActionButton compact secondary icon="document-outline" label="Guardar PDF"
+          onPress={() => startDocument({ caseId: courtCase.id, courtCase })} />
+        {canManageFinance ? <ActionButton compact secondary icon="cash-outline" label="Novo lançamento"
+          onPress={() => router.push({ pathname: "/financeiro", params: { quick: "income", caseId: courtCase.id } })} /> : null}
+        </View> : null}
         {links.length ? <CourtCaseLookupShortcuts links={links} caseAccessibleName={title} textStyle={processStyles.heroText} /> : <Text style={processStyles.heroText}>A consulta deste tribunal deve ser feita no portal oficial indicado pelo próprio tribunal.</Text>}
       </Card>
+      {originTaskId || pendingOnly ? <CourtCaseTimeline key={courtCase.id + (originTaskId ?? ":pending")} pendingOnly={pendingOnly} api={api} courtCase={courtCase} originTaskId={originTaskId} /> : <>
+      <RecordDocuments key={courtCase.id} type="case" id={courtCase.id} />
+      <CourtCaseAssignmentPanel key={courtCase.id} caseId={courtCase.id} members={api.officeMembers} canManage={api.canManageCourtAssignments}
+        loadAssignments={api.loadCourtCaseAssignments} saveAssignments={api.saveCourtCaseAssignments} />
+      {api.canManageFinance ? <View testID="court-case-finance-summary" style={styles.stack}>
+        <View style={styles.actionRow}>
+          <View style={styles.flexible}>
+            <Text style={styles.eyebrow}>HONORÁRIOS</Text>
+            <Heading compact>Resumo financeiro do processo</Heading>
+          </View>
+          <ActionButton label="Ver financeiro" accessibilityLabel="Ver financeiro filtrado por este processo" compact secondary
+            onPress={() => router.push({ pathname: "/financeiro", params: { caseId: id } } as unknown as Href)} />
+        </View>
+        {financialSummaryResult?.caseId !== id || financialSummaryResult.tenantId !== financeTenantId || financialSummaryResult.loading ? <Card>
+          <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando totais financeiros…</Text>
+        </Card> : null}
+        {financialSummaryResult?.caseId === id && financialSummaryResult.tenantId === financeTenantId && financialSummaryResult.issue ? <Card>
+          <Text accessibilityLiveRegion="assertive" style={styles.error}>{financialSummaryResult.issue}</Text>
+          <ActionButton label="Tentar carregar totais financeiros" secondary onPress={() => {
+            setFinancialSummaryResult({ caseId: id, tenantId: financeTenantId ?? "", summary: null, issue: "", loading: true });
+            setFinancialSummaryRefreshVersion((value) => value + 1);
+          }} />
+        </Card> : null}
+        {financialSummaryResult?.caseId === id && financialSummaryResult.tenantId === financeTenantId && !financialSummaryResult.loading
+          && !financialSummaryResult.issue && financialSummaryResult.summary ? <Card testID="court-case-financial-totals">
+          <View style={processStyles.financialTotals}>
+            <View style={styles.flexible}><Text style={styles.eyebrow}>A RECEBER</Text><Text style={styles.strong}>{formatMoney(financialSummaryResult.summary.plannedIncomeCents)}</Text></View>
+            <View style={styles.flexible}><Text style={styles.eyebrow}>RECEBIDO</Text><Text style={styles.strong}>{formatMoney(financialSummaryResult.summary.receivedIncomeCents)}</Text></View>
+          </View>
+          <Text style={styles.small}>{financialSummaryResult.summary.nextIncomeDueOn
+            ? `Próximo vencimento · ${formatDateOnly(financialSummaryResult.summary.nextIncomeDueOn)}`
+            : "Sem próximo vencimento informado."}</Text>
+        </Card> : null}
+        {honorariumResult?.caseId !== id || honorariumResult.tenantId !== financeTenantId || honorariumResult.loading ? <Card><Text accessibilityLiveRegion="polite" style={styles.small}>Carregando resumo financeiro…</Text></Card> : null}
+        {honorariumResult?.caseId === id && honorariumResult.tenantId === financeTenantId && honorariumResult.issue ? <Card>
+          <Text accessibilityLiveRegion="assertive" style={styles.error}>{honorariumResult.issue}</Text>
+          <ActionButton label="Tentar carregar resumo financeiro" secondary onPress={() => {
+            setHonorariumResult({ caseId: id, tenantId: financeTenantId ?? "", plans: honorariumResult.plans, issue: "", loading: true });
+            setHonorariumRefreshVersion((value) => value + 1);
+          }} />
+        </Card> : null}
+        {honorariumResult?.caseId === id && honorariumResult.tenantId === financeTenantId && !honorariumResult.loading && !honorariumResult.issue && honorariumResult.plans.length === 0
+          ? <Card><Text style={styles.text}>Não há planos de honorários vinculados a este processo.</Text></Card> : null}
+        {honorariumResult?.caseId === id && honorariumResult.tenantId === financeTenantId && !honorariumResult.issue ? honorariumResult.plans.map((plan) => <HonorariumPlanCard key={plan.id}
+          plan={plan} today={todayInSaoPaulo()} onSetFinancialStatus={updateHonorariumStatus} onUpdateDueOn={updateHonorariumDueOn}
+          testID={`court-case-honorarium-plan-${plan.id}`} />) : null}
+      </View> : null}
       <CourtCaseTimeline key={courtCase.id + ":" + courtCase.caseNumber} api={api} courtCase={courtCase}>
         <CourtAlertsPanel courtCase={courtCase} />
       </CourtCaseTimeline>
+      </>}
     </> : null}
   </Screen>;
 }
@@ -676,13 +890,13 @@ function courtAlertGuide(courtName: string, jurisdiction: string | null | undefi
   }
   if (/\btrf\s?4\b|tribunal regional federal.{0,16}4/.test(identity)) {
     return {
-      description: "O TRF4 oferece o Sob Medida para cadastrar processos manualmente ou pela OAB e enviar avisos por e-mail. O cadastro é feito no serviço oficial; as fontes consultadas não documentam API/webhook para trazer esses avisos ao app. A entrega de e-mail pode falhar. Confira sempre no portal do tribunal.",
+      description: "O TRF4 oferece o Sob Medida para cadastrar processos manualmente ou pela OAB e enviar avisos por e-mail. Faça o cadastro no portal oficial e confira os andamentos diretamente no tribunal.",
       links: [{ label: "Ver instruções do TRF4 Sob Medida", url: "https://www.trf4.jus.br/trf4/controlador.php?acao=pagina_visualizar&id_pagina=84" }],
     };
   }
   if (/\btjpr\b|parana/.test(identity)) {
     return {
-      description: "A Resolução TJPR 532/2026 prevê consulta automatizada sem login para movimentações públicas pelo SCMPP, mas o manual técnico ainda descreve um acesso legado. O app mantém a atualização automática desligada até o TJPR confirmar o contrato técnico atual. O SCMPP também não substitui avisos de publicação nem o DJEN.",
+      description: "Acesse o portal do TJPR para conferir os avisos disponíveis para o processo. Consulte também as publicações do DJEN.",
       links: [{ label: "Abrir portal do TJPR", url: "https://www.tjpr.jus.br/" }],
     };
   }
@@ -719,6 +933,8 @@ const processStyles = StyleSheet.create({
   collectionNavigation: { alignSelf: "flex-start", maxWidth: "100%" },
   collectionTabNarrow: { paddingHorizontal: space.xs, gap: space.xxs },
   collectionSummary: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm, flexWrap: "wrap" },
+  collectionSummaryMobile: { alignItems: "stretch" },
+  collectionActionsMobile: { width: "100%", flexDirection: "column", alignItems: "stretch" },
   statusFilterTab: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.xs,
     paddingHorizontal: space.sm, borderRadius: radii.button, borderWidth: 2, borderColor: "transparent" },
   statusFilterTabSelected: { backgroundColor: colors.paper, ...shadows.soft },
@@ -726,15 +942,19 @@ const processStyles = StyleSheet.create({
   statusFilterCount: { minWidth: 17, color: colors.wine, fontSize: 11, fontWeight: "700", textAlign: "center", backgroundColor: colors.wineWash,
     borderRadius: radii.control, paddingHorizontal: space.xxs },
   statusFilterLabelSelected: { color: colors.wine },
+  summaryTrigger: { minHeight: 48, justifyContent: "center" },
   collectionCardRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  collectionCardRowMobile: { flexWrap: "wrap" },
   rowActions: { flexDirection: "row", gap: 6, alignItems: "center" },
-  rowActionsMobile: { alignSelf: "flex-end", justifyContent: "flex-end" },
+  rowActionsMobile: { width: "100%", justifyContent: "flex-end" },
   rowAction: { width: 48, height: 48, alignItems: "center", justifyContent: "center", borderRadius: radii.button, borderWidth: 2, borderColor: "transparent" },
   listCard: { paddingVertical: space.sm, paddingHorizontal: space.md, gap: space.xs, marginBottom: -space.sm },
   caseRow: { minHeight: 58, flexDirection: "row", alignItems: "center", gap: space.sm },
   rowTitle: { color: colors.ink, fontFamily: bodyFont, fontSize: 15, fontWeight: "600" },
   rowNumber: { color: colors.muted, fontFamily: bodyFont, fontSize: 14, fontVariant: ["tabular-nums"] },
   rowMeta: { color: colors.muted, fontFamily: bodyFont, fontSize: 12, lineHeight: 17 },
+  assignmentMeta: { color: colors.wine, fontFamily: bodyFont, fontSize: 12, fontWeight: "600", lineHeight: 17 },
+  financialTotals: { flexDirection: "row", gap: space.md, flexWrap: "wrap" },
   caseRowPressed: { opacity: 0.78 },
   caseIcon: { width: 44, height: 44, borderRadius: radii.card, alignItems: "center", justifyContent: "center", backgroundColor: colors.wineWash },
   caseIconText: { color: colors.wine, fontFamily: headingFont, fontSize: 13 },
@@ -769,133 +989,50 @@ function CourtAlertsPanel({ courtCase }: { courtCase: WorkData["courtCases"][num
   </View>;
 }
 
-function ClientDirectory({ visible, api, query, onQueryChange, statusFilter, onStatusFilterChange }: {
-  visible: boolean; api: WorkData; query: string; onQueryChange: (value: string) => void;
-  statusFilter: CollectionStatus; onStatusFilterChange: (status: CollectionStatus) => void;
-}) {
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [phone, setPhone] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editingVersion, setEditingVersion] = useState<string | null>(null);
-  const [formOpen, setFormOpen] = useState(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const [pendingArchive, setPendingArchive] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [issue, setIssue] = useState("");
-  const [message, setMessage] = useState("");
-  const nameInput = useRef<TextInputInstance>(null);
-  const formTrigger = useRef<ViewInstance>(null);
-  const normalizedQuery = normalizeWorkspaceSearch(query);
-  const filteredClients = api.clients.filter((client) => client.status === statusFilter
-    && normalizeWorkspaceSearch(`${client.displayName} ${client.email ?? ""} ${client.phone ?? ""}`).includes(normalizedQuery));
-  const hasDraft = Boolean(editingId || name.trim() || email.trim() || phone.trim());
-
-  useEffect(() => {
-    if (Platform.OS !== "web" || !visible || !formOpen) return;
-    const frame = requestAnimationFrame(() => nameInput.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [formOpen, visible]);
-
-  const resetForm = () => {
-    setName(""); setEmail(""); setPhone(""); setEditingId(null); setEditingVersion(null); setIssue(""); setConfirmDiscard(false);
-  };
-
-  const saveClient = () => {
-    if (!name.trim()) { setIssue("Informe o nome do cliente."); return; }
-    if (saving) return;
-    if (editingId && !editingVersion) { setIssue("Feche e abra novamente esta edição para conferir a versão atual."); return; }
-    setSaving(true); setIssue(""); setMessage("");
-    const input = { displayName: name, email: email || null, phone: phone || null };
-    const operation = editingId && editingVersion
-      ? api.updateClient(editingId, input, editingVersion)
-      : api.createClient(input);
-    void operation.then(() => {
-      const wasEditing = Boolean(editingId);
-      resetForm(); setFormOpen(false); setMessage(wasEditing ? "Alterações do cliente salvas." : "Cliente cadastrado.");
-    }, (error: unknown) => setIssue(error instanceof Error ? error.message : "Não foi possível salvar o cliente."))
-      .finally(() => setSaving(false));
-  };
-
-  const changeStatus = (client: WorkData["clients"][number], status: "active" | "archived") => {
-    if (saving) return;
-    setSaving(true); setIssue(""); setMessage("");
-    void api.setClientStatus(client.id, status, client.updatedAt).then(() => {
-      onStatusFilterChange(status);
-      setPendingArchive(null); setMessage(status === "archived" ? `Cliente arquivado: ${client.displayName}.` : `Cliente reativado: ${client.displayName}.`);
-    }, (error: unknown) => setIssue(error instanceof Error ? error.message : "Não foi possível alterar o status do cliente."))
-      .finally(() => setSaving(false));
-  };
-
-  const clientFooter = confirmDiscard ? <View style={styles.actionRow}>
-    <ActionButton label="Continuar preenchendo cliente" secondary disabled={saving} onPress={() => setConfirmDiscard(false)} />
-    <ActionButton label={editingId ? "Descartar alterações do cliente" : "Descartar cadastro do cliente"} disabled={saving}
-      onPress={() => { resetForm(); setFormOpen(false); }} />
-  </View> : <View style={styles.actionRow}>
-    <ActionButton label="Cancelar" secondary disabled={saving} onPress={() => setConfirmDiscard(true)} />
-    <ActionButton label={saving ? "Salvando…" : editingId ? "Salvar alterações do cliente" : "Cadastrar cliente"} disabled={saving} onPress={saveClient} />
-  </View>;
-  return <>
-    <View style={processStyles.collectionSummary}>
-    <Text style={styles.small}>{api.sessionInfo ? `${filteredClients.length} clientes` : ""}</Text>
-    <ActionButton ref={formTrigger} label={formOpen ? "Fechar formulário de cliente" : editingId ? "Continuar edição do cliente" : hasDraft ? "Continuar cadastro do cliente" : "Novo cliente"}
-      secondary={formOpen} accessibilityHint={formOpen ? "Fecha o formulário mantendo os campos para continuar depois." : "Abre o cadastro de cliente antes da lista."}
-      onPress={() => { setFormOpen((open) => !open); setConfirmDiscard(false); setIssue(""); }} />
-    </View>
-    <FormDrawer visible={visible && formOpen} title={editingId ? "Editar cliente" : "Novo cliente"} testID="client-dialog" closeLabel="Fechar formulário de cliente"
-      returnFocusRef={formTrigger} onClose={() => { if (!saving) { setFormOpen(false); setConfirmDiscard(false); } }} footer={clientFooter}>
-    {formOpen ? <View testID="client-form" style={styles.stack}>
-      {issue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text> : null}
-      <Text style={styles.inputLabel}>Nome</Text>
-      <AccessibleTextInput testID="client-name-input" ref={nameInput} accessibilityLabel="Nome do cliente" placeholder="Nome" placeholderTextColor={colors.muted} value={name} onChangeText={(value) => { setName(value); setIssue(""); }} maxLength={160} style={styles.input} />
-      <Text style={styles.inputLabel}>E-mail <Text style={styles.small}>(opcional)</Text></Text>
-      <AccessibleTextInput testID="client-email-input" accessibilityLabel="E-mail do cliente, opcional" placeholder="E-mail (opcional)" placeholderTextColor={colors.muted} value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" autoCorrect={false} maxLength={254} style={styles.input} />
-      <Text style={styles.inputLabel}>Telefone <Text style={styles.small}>(opcional)</Text></Text>
-      <AccessibleTextInput testID="client-phone-input" accessibilityLabel="Telefone do cliente, opcional" placeholder="Telefone (opcional)" placeholderTextColor={colors.muted} value={phone} onChangeText={setPhone} keyboardType="phone-pad" maxLength={40} style={styles.input} />
-      {confirmDiscard ? <View style={styles.tight}>
-        <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingId
-          ? "Descartar as alterações deste formulário? O cadastro salvo continuará sem mudanças."
-          : "Descartar este cadastro? Os campos preenchidos serão apagados; nada foi salvo no escritório ainda."}</Text>
-      </View> : null}
+function ActivitySummary({ clientId, matterId, active }: { clientId?: string; matterId?: string; active: boolean }) {
+  const { courtCases, appointments, tasks, matters, courtCasesNextCursor, canManageFinance } = useWorkData();
+  const router = useRouter();
+  const startTask = useStartTask();
+  const startAppointment = useStartAppointment();
+  const startDocument = useStartDocument();
+  const [adding, setAdding] = useState(false);
+  const folders = new Set(matters.filter(m => matterId ? m.id === matterId : m.client?.id === clientId).map(m => m.id));
+  const related = courtCases.filter(c => matterId ? c.matterId === matterId :
+    c.clientId ? c.clientId === clientId : c.matterId && folders.has(c.matterId));
+  const ids = new Set(related.map(c => c.id));
+  const matches = (item: { caseId?: string | null; matterId?: string | null; clientId?: string | null }) =>
+    item.caseId ? ids.has(item.caseId) : item.matterId ? folders.has(item.matterId) : clientId && item.clientId === clientId;
+  const [now] = useState(Date.now);
+  const next = appointments.filter(a => matches(a) && a.status === "scheduled" && Date.parse(a.endsAt) > now)
+    .sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt))[0];
+  const pending = tasks.filter(t => matches(t) && (t.status === "todo" || t.status === "in_progress"))
+    .sort((a, b) => (a.scheduledOn ?? "9999").localeCompare(b.scheduledOn ?? "9999"));
+  const context = { clientId: clientId ?? null, matterId: matterId ?? null };
+  const payerId = clientId ?? matters.find(m => m.id === matterId)?.client?.id;
+  return <View style={styles.tight}>
+    <View style={styles.divider} />
+    {active ? <View style={styles.actionRow}>
+      <ActionButton compact label={adding ? "Fechar ações" : "Adicionar"} icon={adding ? "close" : "add"} onPress={() => setAdding(!adding)} />
+      {adding ? <>
+        <ActionButton compact secondary icon="calendar-outline" label="Compromisso" onPress={() => startAppointment(context)} />
+        <ActionButton compact secondary icon="checkbox-outline" label="Tarefa" onPress={() => startTask(context)} />
+        <ActionButton compact secondary icon="document-outline" label="Guardar PDF" onPress={() => startDocument(context)} />
+        {canManageFinance && payerId ? <ActionButton compact secondary icon="cash-outline" label={matterId ? "Lançamento do cliente" : "Lançamento"}
+          onPress={() => router.push({ pathname: "/financeiro", params: { clientId: payerId, quick: "income" } })} /> : null}
+      </> : null}
     </View> : null}
-    </FormDrawer>
-    <BrowseToolbar label="Buscar clientes por nome, e-mail ou telefone" query={query} onQueryChange={onQueryChange}
-      placeholder="Buscar por nome, e-mail ou telefone" clearLabel="Limpar busca de clientes">
-      <CollectionStatusFilter label="clientes" selected={statusFilter}
-      activeCount={api.clients.filter((client) => client.status === "active").length}
-      archivedCount={api.clients.filter((client) => client.status === "archived").length} onSelect={onStatusFilterChange} />
-    </BrowseToolbar>
-    <ApiStatus loading={api.loading} issue={api.issue} empty={false} emptyText="" onRetry={() => void api.refresh()} />
-    {api.sessionInfo && !api.loading && !api.issue && filteredClients.length === 0 ? <Card>
-      <Heading>{query ? "Nenhum cliente encontrado" : "Diretório vazio"}</Heading>
-      <Text style={styles.text}>{query ? "Nenhum cadastro corresponde à busca." : "Cadastre o primeiro cliente pelo botão Novo cliente acima."}</Text>
-    </Card> : null}
-    {api.sessionInfo && filteredClients.map((client) => <Card key={client.id} style={processStyles.listCard}>
-      <View style={processStyles.collectionCardRow}>
-        <View style={processStyles.caseIcon}><Ionicons accessible={false} name="person-outline" size={18} color={colors.wine} /></View>
-        <View style={styles.flexible}>
-          <Text style={processStyles.rowTitle} numberOfLines={2}>{client.displayName}</Text>
-          {client.email ? <Text style={processStyles.rowMeta} numberOfLines={1}>{client.email}</Text> : null}
-          {client.phone ? <Text style={processStyles.rowMeta} numberOfLines={1}>{client.phone}</Text> : null}
-        </View>
-        <View style={processStyles.rowActions}>
-      {client.status === "active" ? <CompactRowAction icon="create-outline" label={`Editar cliente: ${client.displayName}`} onPress={() => {
-        if (editingId === client.id) { setFormOpen(true); setIssue(""); setMessage(""); return; }
-        if (hasDraft) { setMessage("Há um rascunho de cliente. Continue ou descarte-o antes de editar outro."); return; }
-        setEditingId(client.id); setEditingVersion(client.updatedAt); setName(client.displayName); setEmail(client.email ?? ""); setPhone(client.phone ?? ""); setIssue(""); setMessage(""); setConfirmDiscard(false); setFormOpen(true);
-      }} /> : null}
-      {client.status === "archived"
-        ? <CompactRowAction icon="refresh-outline" label={`Reativar cliente: ${client.displayName}`} disabled={saving} onPress={() => changeStatus(client, "active")} />
-        : <CompactRowAction icon="archive-outline" label={`Arquivar cliente: ${client.displayName}`} disabled={saving} onPress={() => { setPendingArchive(client.id); setIssue(""); setMessage(""); }} />}
-        </View>
-      </View>
-      {pendingArchive === client.id ? <View style={styles.tight}>
-        <Text style={styles.small}>O cadastro ficará arquivado e continuará disponível nos assuntos já vinculados. Confirma?</Text>
-        <ActionButton label={`Confirmar arquivamento do cliente: ${client.displayName}`} disabled={saving} onPress={() => changeStatus(client, "archived")} />
-        <ActionButton label="Cancelar arquivamento do cliente" secondary disabled={saving} onPress={() => setPendingArchive(null)} />
-      </View> : null}
-    </Card>)}
-    {message ? <Text accessibilityLiveRegion="polite" style={styles.small}>{message}</Text> : null}
-    {issue && !formOpen ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text> : null}
-  </>;
+    {clientId ? <RecordDocuments type="client" id={clientId} />
+      : matterId ? <RecordDocuments type="matter" id={matterId} /> : null}
+    {next ? <View style={styles.tight}>
+      <Text style={styles.eyebrow}>Próximo compromisso</Text>
+      <Text style={styles.strong}>{next.title}</Text>
+      <Text style={styles.small}>{new Date(next.startsAt).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" })}</Text>
+    </View> : null}
+    {pending.length ? <Text style={styles.eyebrow}>Para fazer</Text> : null}
+    {pending.slice(0, 4).map(t => <Text key={t.id} style={styles.text}>{t.title}{t.scheduledOn ? " · " + formatDateOnly(t.scheduledOn) : ""}</Text>)}
+    {related.map(c => <ActionButton key={c.id} compact secondary label={c.label || c.caseNumber || c.courtName}
+      onPress={() => router.push({ pathname: "/processo/[id]", params: { id: c.id } })} />)}
+    {!next && !pending.length && !related.length ? <Text style={styles.small}>Sem atividades ou processos nos registros carregados.</Text> : null}
+    {courtCasesNextCursor || appointments.length >= 100 || tasks.length >= 100 ? <Text style={styles.small}>Este resumo considera os registros carregados.</Text> : null}
+  </View>;
 }

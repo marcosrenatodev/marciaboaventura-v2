@@ -21,7 +21,7 @@ export default function ForgotPasswordScreen() {
 
   return (
     <AuthFrame title="Recuperar acesso" subtitle="Informe o e-mail da sua conta. Se ele estiver cadastrado, enviaremos um link seguro para criar outra senha.">
-      {!apiConfigured ? <StatusMessage>A API não está configurada. Fale com quem administra o app.</StatusMessage> : null}
+      {!apiConfigured ? <StatusMessage>A conexão com o escritório está indisponível. Fale com quem administra o app.</StatusMessage> : null}
       {serviceMaintenance ? <StatusMessage>O sistema está em manutenção. Tente novamente depois que a tela inicial indicar que voltou.</StatusMessage> : null}
       {sent ? <>
         <StatusMessage>Se este e-mail corresponder a uma conta do escritório, uma mensagem de redefinição será enviada. Confira sua caixa de entrada e o spam.</StatusMessage>

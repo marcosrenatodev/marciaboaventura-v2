@@ -137,13 +137,13 @@ export function AuthProvider({ children }: PropsWithChildren) {
       checkingSession: false,
       session: null,
       demoMode,
-      enterDemo: () => setDemoMode(true),
+      enterDemo: () => { if (__DEV__) setDemoMode(true); },
       exitDemo: () => setDemoMode(false),
-      signIn: async () => ({ error: "Configure a API para entrar com sua conta.", twoFactorRequired: false }),
-      verifySecondFactor: async () => "Configure a API para confirmar o código.",
-      requestPasswordReset: async () => "Configure a API para recuperar a conta.",
-      resetPassword: async () => "Configure a API para trocar a senha.",
-      setupOwner: async () => "Configure a API para fazer a primeira configuração.",
+      signIn: async () => ({ error: "A conexão com o escritório está indisponível. Procure a administração.", twoFactorRequired: false }),
+      verifySecondFactor: async () => "A conexão com o escritório está indisponível. Procure a administração.",
+      requestPasswordReset: async () => "A conexão com o escritório está indisponível. Procure a administração.",
+      resetPassword: async () => "A conexão com o escritório está indisponível. Procure a administração.",
+      setupOwner: async () => "A conexão com o escritório está indisponível. Procure a administração.",
       signOut: async () => undefined,
     }}>
       {apiBaseUrl ? <ConnectedAuth>{children}</ConnectedAuth> : children}
@@ -156,7 +156,7 @@ function ConnectedAuth({ children }: PropsWithChildren) {
   const parent = useContext(AuthContext);
   if (!parent) throw new Error("ConnectedAuth precisa de AuthProvider");
 
-  const missingSession = "O acesso foi aceito, mas a sessão não foi confirmada. Confira se o endereço do app e o da API usam o mesmo host e tente novamente.";
+  const missingSession = "O acesso foi aceito, mas a sessão não foi confirmada. Confira a conexão e tente entrar novamente.";
   const value: AuthContextValue = {
     ...parent,
     connectionIssue: Boolean(error),
@@ -179,7 +179,7 @@ function ConnectedAuth({ children }: PropsWithChildren) {
       } catch {
         sessionConfirmation.cancel();
         const maintenance = await parent.checkServiceStatus();
-        return { error: maintenance ? maintenanceMessage : "Não foi possível conectar à API. Verifique a conexão e tente novamente.", twoFactorRequired: false };
+        return { error: maintenance ? maintenanceMessage : "Não foi possível acessar o escritório. Verifique a conexão e tente novamente.", twoFactorRequired: false };
       }
     },
     verifySecondFactor: async (code, method) => {
@@ -214,7 +214,7 @@ function ConnectedAuth({ children }: PropsWithChildren) {
       } catch {
         return await parent.checkServiceStatus()
           ? maintenanceMessage
-          : "Não foi possível conectar à API. Verifique a conexão e tente novamente.";
+          : "Não foi possível acessar o escritório. Verifique a conexão e tente novamente.";
       }
     },
     resetPassword: async (token, newPassword) => {

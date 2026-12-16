@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { discoverDjenCases, DjenProviderError, fetchDjenPublications } from "./djen";
+import { discoverDjenCases, DjenProviderError, fetchDjenPublications, fetchDjenRecipients } from "./djen";
 
 const requestedProcess = "00000000000000000000";
 const basePublication = {
@@ -22,16 +22,16 @@ describe("DJEN OAB case discovery", () => {
     siglaTribunal: "TJPR",
     data_disponibilizacao: "2099-01-12",
     ativo: true,
-    destinatarios: [{ nome: "Pessoa sintética" }],
+    destinatarios: [{ nome: "Pessoa sintética", polo: "A" }],
     destinatarioadvogados: [{ advogado: { numero_oab: query.oabNumber, uf_oab: query.oabState, nome: "Advogada sintética" } }],
     texto: "Conteúdo inventado que não pode aparecer no resultado",
   };
 
-  it("uses one bounded request and projects only eligible case metadata", async () => {
+  it("uses one bounded request and returns eligible cases with deduplicated recipient names", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response({
       status: "success", count: 12, items: [
         publication,
-        { ...publication, data_disponibilizacao: "2099-01-15" },
+        { ...publication, data_disponibilizacao: "2099-01-15", destinatarios: [...publication.destinatarios, { nome: "VÍTIMA", polo: "P" }] },
         { ...publication, destinatarios: [{ nome: "SIGILO 1" }] },
         { ...publication, destinatarioadvogados: [{ advogado: { numero_oab: query.oabNumber, uf_oab: "SC" } }] },
         { ...publication, ativo: false },
@@ -39,7 +39,8 @@ describe("DJEN OAB case discovery", () => {
     }));
     await expect(discoverDjenCases(query, "production", fetcher)).resolves.toEqual({
       sourceCount: 12, returnedCount: 5, omittedCount: 3, hasMore: true, remainingRequests: null,
-      items: [{ caseNumber: publication.numero_processo, tribunalCode: "TJPR", availableOn: "2099-01-15" }],
+      items: [{ caseNumber: publication.numero_processo, tribunalCode: "TJPR", availableOn: "2099-01-15",
+        recipients: [{ name: "Pessoa sintética", pole: "A" }] }],
     });
     expect(fetcher).toHaveBeenCalledOnce();
     const url = new URL(fetcher.mock.calls[0]![0] as string);
@@ -53,6 +54,32 @@ describe("DJEN OAB case discovery", () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response({}, { status: 429, headers: { "Retry-After": "90" } }));
     await expect(discoverDjenCases(query, "production", fetcher)).rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: 90 });
     expect(fetcher).toHaveBeenCalledOnce();
+  });
+});
+
+describe("DJEN recipients by case number", () => {
+  it("uses the established page size and projects only matching public recipient names", async () => {
+    const publication = {
+      numero_processo: requestedProcess, ativo: true,
+      destinatarios: [{ nome: "Pessoa fictícia", polo: "A" }, { nome: "VÍTIMA" }, { nome: "000.000.000-00" }],
+      destinatarioadvogados: [{ advogado: { nome: "Advogada fictícia" } }],
+      texto: "Conteúdo sintético que deve ficar fora da projeção",
+    };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response({
+      status: "success", count: 15, items: [
+        publication, publication,
+        { ...publication, ativo: false },
+        { ...publication, destinatarios: [{ nome: "SIGILO" }, { nome: "Pessoa protegida" }] },
+        { ...publication, numero_processo: "11111111111111111111" },
+      ],
+    }));
+    await expect(fetchDjenRecipients(requestedProcess, 2, "production", "fixture", fetcher)).resolves.toEqual({
+      recipients: [{ name: "Pessoa fictícia", pole: "A" }], hasMore: true, remainingRequests: null,
+    });
+    const url = new URL(fetcher.mock.calls[0]![0] as string);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      numeroProcesso: requestedProcess, pagina: "2", itensPorPagina: "5",
+    });
   });
 });
 

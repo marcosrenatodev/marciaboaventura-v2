@@ -30,6 +30,10 @@ type DocumentRow = {
   tenant_id: string;
   matter_id: string | null;
   case_id: string | null;
+  client_id: string | null;
+  client_name?: string;
+  matter_title?: string;
+  case_label?: string;
   file_name: string;
   mime_type: "application/pdf";
   byte_size: number;
@@ -198,6 +202,8 @@ function documentFromRow(row: DocumentRow): unknown {
     tenantId: row.tenant_id,
     matterId: row.matter_id,
     caseId: row.case_id,
+    clientId: row.client_id,
+    contextLabel: [row.case_label, row.matter_title, row.client_name].filter(Boolean).join(" · ") || undefined,
     fileName: row.file_name,
     mimeType: row.mime_type,
     byteSize: row.byte_size,
@@ -387,12 +393,42 @@ async function createDocumentSigningRecord(request: Request, env: DocumentBindin
 }
 
 async function listDocuments(request: Request, env: DocumentBindings, auth: DocumentSession): Promise<Response> {
-  const includeArchived = new URL(request.url).searchParams.get("includeArchived") === "true";
-  const query = `SELECT document_id, tenant_id, matter_id, case_id, file_name, mime_type, byte_size, sha256, status, created_at, updated_at
-    FROM documents WHERE tenant_id = ?1 ${includeArchived ? "AND status IN ('ready', 'archived')" : "AND status = 'ready'"}
-    ORDER BY created_at DESC, document_id DESC LIMIT 100`;
-  const result = await env.DB.prepare(query).bind(auth.tenant.id).all<DocumentRow>();
-  return json(DocumentsResponseSchema.parse({ items: result.results.map(documentFromRow) }), 200);
+  const params = new URL(request.url).searchParams;
+  const includeArchived = params.get("includeArchived") === "true";
+  const cursor = params.get("cursor");
+  const selectors = {
+    itemId: "d.document_id",
+    clientId: "d.client_id",
+    relatedClientId: "CASE WHEN d.client_id IS NULL THEN COALESCE(cc.client_id, mc.client_id) END",
+    matterId: "m.matter_id",
+    caseId: "d.case_id",
+  };
+  const fields = (Object.keys(selectors) as (keyof typeof selectors)[]).filter(key => params.has(key));
+  const field = fields[0];
+  const id = field ? params.get(field) : null;
+  if (field && (fields.length !== 1 || !id || !idPattern.test(id) || params.getAll(field).length !== 1
+    || (field === "itemId" && cursor !== null))) return json({ error: "invalid_query" }, 400);
+  const limit = field && field !== "itemId" ? 8 : 100;
+  if (cursor !== null && !idPattern.test(cursor)) return json({ error: "invalid_cursor" }, 400);
+  const query = `SELECT d.document_id, d.tenant_id, d.matter_id, d.case_id, d.client_id, d.file_name, d.mime_type,
+    d.byte_size, d.sha256, d.status, d.created_at, d.updated_at, m.title AS matter_title, cl.display_name AS client_name,
+    COALESCE(c.case_number, c.label, c.court_name) AS case_label
+    FROM documents d
+    LEFT JOIN court_cases c ON c.tenant_id=d.tenant_id AND c.case_id=d.case_id AND c.deleted_at IS NULL
+    LEFT JOIN matters m ON m.tenant_id=d.tenant_id AND m.matter_id=COALESCE(d.matter_id,c.matter_id) AND m.deleted_at IS NULL
+    LEFT JOIN court_case_clients cc ON cc.tenant_id=d.tenant_id AND cc.case_id=c.case_id
+    LEFT JOIN matter_clients mc ON mc.tenant_id=d.tenant_id AND mc.matter_id=m.matter_id
+    LEFT JOIN clients cl ON cl.tenant_id=d.tenant_id AND cl.client_id=COALESCE(d.client_id,cc.client_id,mc.client_id)
+    WHERE d.tenant_id = ?1 ${includeArchived ? "AND d.status IN ('ready', 'archived')" : "AND d.status = 'ready'"}
+      ${field ? `AND ${selectors[field]} = ?3` : ""}
+      AND (?2 IS NULL OR (d.created_at,d.document_id) < (
+        SELECT created_at, document_id FROM documents WHERE tenant_id=?1 AND document_id=?2
+      ))
+    ORDER BY d.created_at DESC, d.document_id DESC LIMIT ${limit + 1}`;
+  const result = await env.DB.prepare(query).bind(auth.tenant.id, cursor, ...(field ? [id] : [])).all<DocumentRow>();
+  const rows = result.results.slice(0, limit);
+  const nextCursor = result.results.length > limit ? rows[limit - 1]!.document_id : null;
+  return json(DocumentsResponseSchema.parse({ items: rows.map(documentFromRow), ...(nextCursor ? { nextCursor } : {}) }), 200);
 }
 
 async function uploadDocument(request: Request, env: DocumentBindings, auth: DocumentSession): Promise<Response> {
@@ -436,9 +472,22 @@ async function uploadDocument(request: Request, env: DocumentBindings, auth: Doc
     return json({ error: "pdf_signature_invalid" }, 415);
   }
 
-  const requestedCaseId = form.get("caseId");
-  const caseId = typeof requestedCaseId === "string" && requestedCaseId ? requestedCaseId : null;
-  if (caseId && !idPattern.test(caseId)) return json({ error: "invalid_case_id" }, 400);
+  const fields = ["clientId", "matterId", "caseId"];
+  const targets = fields.flatMap(field => form.getAll(field));
+  if (targets.length > 1 || targets.some(id => typeof id !== "string" || !idPattern.test(id))) {
+    return json({ error: "invalid_document_link" }, 400);
+  }
+  const caseId = form.get("caseId") as string | null;
+  const clientId = form.get("clientId") as string | null;
+  const matterId = form.get("matterId") as string | null;
+  if (clientId || matterId) {
+    const sql = clientId
+      ? "SELECT 1 FROM clients WHERE tenant_id=?1 AND client_id=?2 AND status='active'"
+      : "SELECT 1 FROM matters WHERE tenant_id=?1 AND matter_id=?2 AND status='active' AND deleted_at IS NULL";
+    if (!await env.DB.prepare(sql).bind(auth.tenant.id, clientId ?? matterId).first()) {
+      return json({ error: "document_link_unavailable" }, 404);
+    }
+  }
   if (caseId) {
     const linkedCase = await env.DB.prepare("SELECT case_id FROM court_cases WHERE tenant_id = ?1 AND case_id = ?2 AND status = 'active' AND deleted_at IS NULL")
       .bind(auth.tenant.id, caseId).first<{ case_id: string }>();
@@ -462,12 +511,14 @@ async function uploadDocument(request: Request, env: DocumentBindings, auth: Doc
   try {
     const created = await env.DB.batch([
       env.DB.prepare(`INSERT INTO documents (
-        tenant_id, document_id, matter_id, case_id, object_key, file_name, mime_type, byte_size, sha256,
+        tenant_id, document_id, matter_id, case_id, client_id, object_key, file_name, mime_type, byte_size, sha256,
         encryption_key_version, encryption_iv, status, backup_required, created_at, updated_at, created_by_user_id, updated_by_user_id
-      ) SELECT ?1, ?2, NULL, ?3, ?4, ?5, 'application/pdf', ?6, ?7, 1, ?8, 'uploading', ?9, ?10, ?10, ?11, ?11
-      WHERE EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?11)`)
+      ) SELECT ?1, ?2, ?12, ?3, ?13, ?4, ?5, 'application/pdf', ?6, ?7, 1, ?8, 'uploading', ?9, ?10, ?10, ?11, ?11
+      WHERE EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?11)
+        AND (?3 IS NULL OR EXISTS (SELECT 1 FROM court_cases WHERE tenant_id=?1 AND case_id=?3 AND status='active' AND deleted_at IS NULL))
+        AND (?12 IS NULL OR EXISTS (SELECT 1 FROM matters WHERE tenant_id=?1 AND matter_id=?12 AND status='active' AND deleted_at IS NULL))`)
         .bind(auth.tenant.id, documentId, caseId, objectKey, displayName, bytes.byteLength, sha256,
-          ivBase64, backupEnabled ? 1 : 0, now, auth.user.id),
+          ivBase64, backupEnabled ? 1 : 0, now, auth.user.id, matterId, clientId),
       auditStatement(env, { tenantId: auth.tenant.id, documentId, userId: auth.user.id, action: "upload_started", now, requestId, condition: "changes() = 1" }),
     ]);
     if ((created[0]?.meta.changes ?? 0) !== 1 || (created[1]?.meta.changes ?? 0) !== 1) return json({ error: "document_record_create_failed" }, 500);
@@ -555,7 +606,7 @@ async function uploadDocument(request: Request, env: DocumentBindings, auth: Doc
   }
 
   const item = DocumentFileSchema.parse({
-    id: documentId, tenantId: auth.tenant.id, matterId: null, caseId, fileName: displayName,
+    id: documentId, tenantId: auth.tenant.id, matterId, caseId, clientId, fileName: displayName,
     mimeType: "application/pdf", byteSize: bytes.byteLength, status: "ready", createdAt: now, updatedAt: readyAt,
   });
   return json({ item }, 201);
@@ -790,11 +841,13 @@ export async function importPdfIntoVault(
   request: Request,
   env: DocumentBindings,
   auth: DocumentSession,
-  input: { bytes: Uint8Array; fileName: string; caseId: string | null },
+  input: { bytes: Uint8Array; fileName: string; displayName?: string; caseId: string | null; matterId?: string | null; clientId?: string | null },
 ): Promise<Response> {
   const form = new FormData();
   form.set("file", new File([input.bytes], input.fileName, { type: "application/pdf" }));
-  form.set("fileName", input.fileName);
+  form.set("fileName", input.displayName ?? input.fileName);
+  if (input.matterId) form.set("matterId", input.matterId);
+  if (input.clientId) form.set("clientId", input.clientId);
   if (input.caseId) form.set("caseId", input.caseId);
   const internal = new Request(new URL("/api/documents", request.url), { method: "POST", body: form });
   return uploadDocument(internal, env, auth);

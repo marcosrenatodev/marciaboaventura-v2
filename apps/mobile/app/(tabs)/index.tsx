@@ -2,7 +2,7 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
 import { useRouter } from "expo-router";
-import { useState, type ComponentProps } from "react";
+import { useCallback, useRef, useState, type ComponentProps } from "react";
 import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { ActionButton, Card, Heading, Screen, TaskList } from "@/components/Ui";
 import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
@@ -11,15 +11,23 @@ import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
 import { colors, desktopWidth, styles, todayStyles } from "@/theme";
 import { isoDateToInput } from "@/zoned-time";
-import { sumCents } from "@/money";
+import { useOfficeSearch, type OfficeMatch } from "@/use-office-search";
+import { useAgendaWindow } from "@/use-agenda-window";
 import { formatOpenTaskCount } from "@/open-task-count";
-import { normalizeWorkspaceSearch } from "@/search";
+import { useLinkSearch } from "@/use-link-search";
+import { normalizeWorkspaceSearch, relationSearchKey } from "@/search";
 import { useWorkspaceSearchNavigation } from "@/WorkspaceSearchNavigation";
 
 function dateKeyInTimeZone(value: Date, timeZone: string) {
   const parts = new Intl.DateTimeFormat("en-GB", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(value);
   const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value ?? "";
   return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function activityDate(value?: string | null) {
+  if (!value) return "Sem data";
+  return value.length === 10 ? isoDateToInput(value)
+    : new Date(value).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
 }
 
 export default function TodayScreen() {
@@ -36,68 +44,119 @@ export default function TodayScreen() {
   const { reviewSeen, setReviewSeen, tasks: demoTasks } = useDemo();
   const { demoMode } = useAuth();
   const api = useWorkData();
-  const { requestSearch } = useWorkspaceSearchNavigation();
+  const links = useLinkSearch(api.clients, api.matters, api.courtCases);
+  const { requestSearch, setExpanded } = useWorkspaceSearchNavigation();
   const [workspaceSearch, setWorkspaceSearch] = useState("");
   const [workspaceSearchFocused, setWorkspaceSearchFocused] = useState(false);
-  const openSearchResult = (target: "matters" | "courtCases" | "clients" | "agenda" | "finance", pathname: "/processos" | "/agenda" | "/financeiro") => {
-    requestSearch(target, workspaceSearch);
-    router.push(pathname);
-  };
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [openIssue, setOpenIssue] = useState("");
+  const opening = useRef(0);
+  const remote = useOfficeSearch(workspaceSearch, "find", includeArchived);
+  const openActivity = useCallback((type: "task" | "appointment", id: string) => {
+    requestSearch("agenda", workspaceSearch);
+    router.push({ pathname: "/agenda", params: { view: type === "task" ? "tasks" : "calendar", item: id } });
+  }, [requestSearch, router, workspaceSearch]);
+  const openEntry = useCallback((id: string) => {
+    requestSearch("finance", workspaceSearch);
+    router.push({ pathname: "/financeiro", params: { entryId: id } });
+  }, [requestSearch, router, workspaceSearch]);
+  const openRecord = useCallback(async (item: OfficeMatch) => {
+    const token = ++opening.current;
+    setOpenIssue("");
+    if (item.type === "case") {
+      router.push({ pathname: "/processo/[id]", params: { id: item.id } });
+      return;
+    }
+    if (item.type === "task" || item.type === "appointment") {
+      openActivity(item.type, item.id);
+      return;
+    }
+    if (item.type === "financial") return openEntry(item.id);
+    if (item.type === "document") {
+      router.push({ pathname: "/arquivos", params: { item: item.id } });
+      return;
+    }
+    if (item.type === "client") {
+      router.push({ pathname: "/clientes", params: { id: item.id } });
+      return;
+    }
+    const current = api.matters.find(matter => matter.id === item.id);
+    try {
+      const status = current?.status ?? await api.fetchRecord("matter", item.id);
+      if (token !== opening.current) return;
+      setExpanded(item.id);
+      requestSearch("matters", current ? workspaceSearch : item.title, status === "archived");
+      router.push("/processos");
+    } catch {
+      if (token === opening.current) setOpenIssue("Este cadastro não está disponível. Tente abrir novamente.");
+    }
+  }, [api, openActivity, openEntry, requestSearch, router, setExpanded, workspaceSearch]);
+  const todayKey = dateKeyInTimeZone(now, userTimeZone);
+  const day = useAgendaWindow("today", todayKey, !demoMode);
   if (!demoMode) {
-    const todayKey = dateKeyInTimeZone(now, userTimeZone);
-    const todayAppointments = api.appointments.filter((appointment) => {
-      if (appointment.status !== "scheduled") return false;
-      return dateKeyInTimeZone(new Date(appointment.startsAt), userTimeZone) === todayKey;
-    }).sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt));
-    const openTasks = api.tasks.filter((task) => task.status !== "done" && task.status !== "cancelled")
-      .sort((left, right) => (left.scheduledOn ?? "9999-12-31").localeCompare(right.scheduledOn ?? "9999-12-31")).slice(0, 5);
-    const openTaskCount = api.tasks.filter((task) => task.status !== "done" && task.status !== "cancelled").length;
-    const expectedIncome = api.financialEntries.filter((entry) => entry.kind === "income" && entry.status !== "paid" && entry.status !== "cancelled");
-    const toReceive = sumCents(expectedIncome.map((entry) => entry.amountCents));
-    const overdueIncomeCount = expectedIncome.filter((entry) => entry.dueOn && entry.dueOn < todayKey).length;
+    const todayAppointments = day.data?.appointments ?? [];
+    const openTasks = day.data?.tasks ?? [];
+    const totals = day.data?.summary;
+    const openTaskCount = totals?.openTasks ?? 0;
+    const meetingCount = totals?.appointments ?? 0;
+    const overdueIncomeCount = totals?.overdue ?? 0;
+    const toReceive = totals?.income;
     const timeLabel = new Intl.DateTimeFormat("pt-BR", { timeZone: userTimeZone, hour: "2-digit", minute: "2-digit" });
-    const openAgenda = () => router.push({ pathname: "/agenda", params: { view: "calendar" } });
-    const openTasksView = () => router.push({ pathname: "/agenda", params: { view: "tasks" } });
-    const openFinance = () => router.push("/financeiro");
+    const openAgenda = () => { requestSearch("agenda", ""); router.push({ pathname: "/agenda", params: { view: "calendar", day: todayKey } }); };
+    const openTasksView = () => {
+      requestSearch("agenda", "");
+      router.push({ pathname: "/agenda", params: { view: "tasks", status: "open" } });
+    };
+    const openFinance = () => { requestSearch("finance", ""); router.push({ pathname: "/financeiro", params: { outstanding: "income" } }); };
     const openContent = () => router.push("/conteudo");
     const displayName = typeof api.sessionInfo?.user.name === "string" ? api.sessionInfo.user.name.split(" ")[0] : "Márcia";
-    const activeMatterCount = api.matters.filter((matter) => matter.status !== "archived").length;
     const normalizedQuery = normalizeWorkspaceSearch(workspaceSearch);
-    const matches = normalizedQuery.length < 2 ? [] : [
-      ...api.courtCases.filter((item) => normalizeWorkspaceSearch([
-        item.caseNumber ?? "", item.label ?? "", item.courtName, item.jurisdiction ?? "",
-        api.matters.find((matter) => matter.id === item.matterId)?.title ?? "",
-      ].join(" ")).includes(normalizedQuery)).slice(0, 3).map((item) => ({
+    const local = normalizedQuery.length < 2 ? [] : [
+      ...api.courtCases.filter((item) => (includeArchived || item.status === "active") && links.caseKey(item).includes(normalizedQuery)).slice(0, 3).map((item) => ({
         id: `case-${item.id}`, kind: "Processo", title: item.label || item.caseNumber || item.courtName,
         detail: [item.caseNumber, item.courtName, item.jurisdiction].filter(Boolean).join(" · "),
-        open: () => openSearchResult("courtCases", "/processos"),
+        open: () => void openRecord({ type: "case", id: item.id, title: item.label || item.caseNumber || item.courtName, detail: "", archived: item.status === "archived" }),
       })),
-      ...api.matters.filter((item) => normalizeWorkspaceSearch(`${item.title} ${item.description ?? ""} ${item.client?.displayName ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
+      ...api.matters.filter((item) => (includeArchived || item.status === "active") && normalizeWorkspaceSearch(`${item.title} ${item.description ?? ""} ${item.client?.displayName ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
         id: `matter-${item.id}`, kind: "Assunto", title: item.title,
         detail: item.client?.displayName ? `Cliente: ${item.client.displayName}` : "Sem cliente vinculado",
-        open: () => openSearchResult("matters", "/processos"),
+        open: () => void openRecord({ type: "matter", id: item.id, title: item.title, detail: "", archived: item.status === "archived" }),
       })),
-      ...api.clients.filter((item) => normalizeWorkspaceSearch(`${item.displayName} ${item.email ?? ""} ${item.phone ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
+      ...api.clients.filter((item) => (includeArchived || item.status === "active") && normalizeWorkspaceSearch(`${item.displayName} ${item.email ?? ""} ${item.phone ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
         id: `client-${item.id}`, kind: "Cliente", title: item.displayName,
         detail: item.email || item.phone || "Contato sem e-mail ou telefone",
-        open: () => openSearchResult("clients", "/processos"),
+        open: () => void openRecord({ type: "client", id: item.id, title: item.displayName, detail: "", archived: item.status === "archived" }),
       })),
-      ...api.tasks.filter((item) => normalizeWorkspaceSearch(`${item.title} ${api.matters.find((matter) => matter.id === item.matterId)?.title ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
+      ...api.tasks.filter((item) => relationSearchKey(item.title, item.contextLabel).includes(normalizedQuery)).slice(0, 3).map((item) => ({
         id: `task-${item.id}`, kind: "Tarefa", title: item.title,
-        detail: item.status === "done" ? "Concluída · lembrete de trabalho" : "Em aberto · não é prazo processual",
-        open: () => openSearchResult("agenda", "/agenda"),
+        detail: [activityDate(item.scheduledOn), item.taskTime, item.status === "done" ? "Concluída" : item.status === "cancelled" ? "Cancelada" : "Em aberto", item.contextLabel].filter(Boolean).join(" · "),
+        open: () => openActivity("task", item.id),
       })),
-      ...api.appointments.filter((item) => normalizeWorkspaceSearch(`${item.title} ${item.location ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
+      ...api.appointments.filter((item) => relationSearchKey(item.title, item.location, item.contextLabel).includes(normalizedQuery)).slice(0, 3).map((item) => ({
         id: `appointment-${item.id}`, kind: "Compromisso", title: item.title,
-        detail: item.location ?? (item.status === "cancelled" ? "Cancelado" : "Lembrete de trabalho"),
-        open: () => openSearchResult("agenda", "/agenda"),
+        detail: [activityDate(item.startsAt), item.status === "cancelled" ? "Cancelado" : "Agendado", item.contextLabel, item.location].filter(Boolean).join(" · "),
+        open: () => openActivity("appointment", item.id),
       })),
-      ...api.financialEntries.filter((item) => normalizeWorkspaceSearch(`${item.description} ${item.category ?? ""}`).includes(normalizedQuery)).slice(0, 3).map((item) => ({
+      ...api.financialEntries.filter((item) => links.financeKey(item).includes(normalizedQuery)).slice(0, 3).map((item) => ({
         id: `financial-${item.id}`, kind: item.kind === "income" ? "Receita" : "Despesa", title: item.description,
-        detail: item.category ? `Categoria: ${item.category}` : item.status === "paid" ? "Recebida/paga" : "Lançamento sem categoria",
-        open: () => openSearchResult("finance", "/financeiro"),
+        detail: links.financeLabel(item) || (item.category ? `Categoria: ${item.category}` : item.status === "paid" ? "Recebida/paga" : "Lançamento sem categoria"),
+        open: () => openEntry(item.id),
       })),
-    ].slice(0, 12);
+    ];
+    const kinds = { case: "Processo", client: "Cliente", matter: "Assunto", task: "Tarefa", appointment: "Compromisso", document: "Arquivo" };
+    const localIds = new Set(local.map(item => item.id));
+    const matches = [...local, ...remote.items
+      .filter(item => !localIds.has(item.type + "-" + item.id))
+      .map(item => ({
+        id: item.type + "-" + item.id, kind: item.type === "financial" ? item.entryKind === "income" ? "Receita" : "Despesa" : kinds[item.type], title: item.title,
+        detail: [item.type === "task" || item.type === "appointment" ? activityDate(item.activityAt) : null, item.detail, item.archived && "Arquivado"].filter(Boolean).join(" · "),
+        open: () => void openRecord(item),
+      }))];
+    const rank = (title: string) => {
+      const text = normalizeWorkspaceSearch(title);
+      return text === normalizedQuery ? 0 : text.startsWith(normalizedQuery) ? 1 : 2;
+    };
+    matches.sort((a, b) => rank(a.title) - rank(b.title));
     return <Screen eyebrow={dateLabel} title={`${greeting}, ${displayName}`} subtitle="O que precisa da sua atenção hoje." tourScreenId="today"
       headerAction={
         <TourAnchor id="today.new-task">
@@ -118,36 +177,58 @@ export default function TodayScreen() {
           </ScrollView>
           {width < 640 ? <Text style={[styles.small, todayStyles.shortcutHint]}>Deslize para ver mais</Text> : null}
         </View>
-        <View style={showMetricsRow ? todayStyles.metrics : styles.stack}>
+        {day.pending ? <TodayLoading showMetricsRow={showMetricsRow} showColumns={showColumns} /> : null}
+        {day.failed ? <Card><Text accessibilityLiveRegion="assertive" style={styles.error}>Não foi possível atualizar os indicadores do dia.</Text>
+          <ActionButton label="Atualizar indicadores" secondary onPress={day.retry} /></Card> : null}
+        {totals ? <View style={showMetricsRow ? todayStyles.metrics : styles.stack}>
           <TodayMetric inRow={showMetricsRow} label="Tarefas em aberto" value={String(openTaskCount)} icon="list-outline"
             description={openTaskCount ? formatOpenTaskCount(openTaskCount) : "Tudo em dia"} action="Abrir tarefas" onPress={openTasksView} />
-          <TodayMetric inRow={showMetricsRow} label="Compromissos hoje" value={String(todayAppointments.length)} icon="calendar-outline"
+          <TodayMetric inRow={showMetricsRow} label="Compromissos hoje" value={String(meetingCount)} icon="calendar-outline"
             description={todayAppointments.length ? "No fuso deste aparelho" : "Agenda livre"} action="Abrir agenda" onPress={openAgenda} />
-          <TodayMetric inRow={showMetricsRow} label="Previsto a receber" value={formatMoney(toReceive)} icon="wallet-outline"
+          <TodayMetric inRow={showMetricsRow} label="Previsto a receber" value={toReceive == null ? "Indisponível" : formatMoney(toReceive)} icon="wallet-outline"
             description={overdueIncomeCount === 0 ? "Valores previstos" : overdueIncomeCount === 1 ? "1 lançamento vencido" : `${overdueIncomeCount} lançamentos vencidos`}
             warning={overdueIncomeCount > 0} action="Ver financeiro" onPress={openFinance} />
-        </View>
+        </View> : null}
         <Card>
           <Heading>Buscar no escritório</Heading>
-          <Text style={styles.small}>Clientes, assuntos, processos, tarefas, compromissos e financeiro.</Text>
+          <Text style={styles.small}>Clientes, assuntos, processos, tarefas, compromissos, arquivos e financeiro.</Text>
           <View style={[todayStyles.search, workspaceSearchFocused && styles.focused]}>
             <Ionicons accessible={false} name="search-outline" size={18} color={colors.muted} />
             <AccessibleTextInput accessibilityLabel="Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros"
               placeholder="Nome, processo ou palavra-chave" placeholderTextColor={colors.muted}
               onFocus={() => setWorkspaceSearchFocused(true)} onBlur={() => setWorkspaceSearchFocused(false)}
-              value={workspaceSearch} onChangeText={setWorkspaceSearch} autoCorrect={false} autoComplete="off" returnKeyType="search" maxLength={120} style={[styles.input, styles.flexible, todayStyles.searchInput]} />
+              value={workspaceSearch} onChangeText={text => { opening.current++; setOpenIssue(""); setWorkspaceSearch(text); }} autoCorrect={false} autoComplete="off" returnKeyType="search" maxLength={120} style={[styles.input, styles.flexible, todayStyles.searchInput]} />
           </View>
           {workspaceSearch.trim().length > 0 && workspaceSearch.trim().length < 2 ? <Text style={styles.small}>Digite pelo menos duas letras.</Text> : null}
-          {normalizedQuery.length >= 2 && matches.length === 0 ? <Text style={styles.text}>Nenhum resultado nos registros carregados.</Text> : null}
+          {normalizedQuery.length >= 2 ? <View style={styles.tight}>
+            <ActionButton compact secondary label={includeArchived ? "Somente ativos" : "Incluir arquivados"}
+              onPress={() => setIncludeArchived(!includeArchived)} />
+            {remote.pending ? <Text accessibilityLiveRegion="polite" style={styles.small}>Buscando no acervo…</Text> : null}
+            {remote.failed ? <ActionButton compact secondary label="Busca parcial · tentar novamente" onPress={remote.retry} /> : null}
+            {openIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{openIssue}</Text> : null}
+          </View> : null}
+          {normalizedQuery.length >= 2 && !remote.pending && !remote.failed && matches.length === 0 ? <Text style={styles.text}>Nenhum resultado nos registros carregados.</Text> : null}
           {matches.map((match) => <View key={match.id} style={styles.tight}>
             <Text style={styles.eyebrow}>{match.kind}</Text>
             <Text style={styles.strong}>{match.title}</Text>
             {match.detail ? <Text style={styles.small}>{match.detail}</Text> : null}
             <ActionButton label={`Abrir ${match.kind.toLocaleLowerCase("pt-BR")}: ${match.title}`} secondary onPress={match.open} />
           </View>)}
-          {api.courtCasesNextCursor ? <Text style={styles.small}>Há mais processos para carregar. A busca inclui apenas os processos já carregados; abra Processos e use “Carregar mais processos” para ampliar a busca.</Text> : null}
+          {remote.loadMore ? <ActionButton secondary label="Mais resultados do acervo" disabled={remote.pending} onPress={remote.loadMore} /> : null}
+          {normalizedQuery.length >= 2 ? <Text style={styles.small}>Processos na visão {api.courtCaseScope === "all" ? "do escritório" : api.courtCaseScope === "mine" ? "Meus processos" : "Processos em que trabalho"}.</Text> : null}
         </Card>
-        <View style={showColumns ? styles.columns : styles.stack}>
+        {day.data?.pendingReviews?.length ? <Card style={styles.priority}>
+          <Heading>Publicações para conferir</Heading>
+          <Text style={styles.small}>DJEN · até três processos ativos com pendências salvas no escritório. Confira a fonte oficial para verificar prazos.</Text>
+          {day.data.pendingReviews.map(review => <View key={review.caseId} style={styles.tight}>
+            <Text style={styles.strong}>{review.title}</Text>
+            <Text style={styles.small}>Última consulta com estes dados em {new Date(review.lastSeenAt).toLocaleString("pt-BR")}</Text>
+            <ActionButton compact secondary label={review.count === 1 ? "Conferir 1 publicação" : `Conferir ${review.count} publicações`}
+              accessibilityHint={`Abre as publicações de ${review.title}.`}
+              onPress={() => router.push({ pathname: "/processo/[id]", params: { id: review.caseId, pending: "1" } })} />
+          </View>)}
+        </Card> : null}
+        {totals ? <View style={showColumns ? styles.columns : styles.stack}>
           <Card style={showColumns ? todayStyles.appointmentColumn : undefined}>
             <Heading>Compromissos de hoje</Heading>
             <Text style={styles.small}>Horários no fuso deste aparelho. Em audiências, confira a fonte oficial.</Text>
@@ -157,35 +238,33 @@ export default function TodayScreen() {
                 <View style={todayStyles.eventDot} />
                 <View style={[styles.flexible, styles.tight]}>
                   <Text style={styles.strong}>{appointment.title}</Text>
+                  <Text style={styles.small}>Término às {timeLabel.format(new Date(appointment.endsAt))}{appointment.timezone !== userTimeZone ? " · origem em " + appointment.timezone : ""}</Text>
+                  {appointment.contextLabel ? <Text style={styles.small}>{appointment.contextLabel}</Text> : null}
                   {appointment.location ? <Text style={styles.small}>{appointment.location}</Text> : null}
                 </View>
               </View>)}
-            {todayAppointments.length > 5 ? <TodayAction label="Ver todos os compromissos de hoje" onPress={openAgenda} /> : null}
+            {meetingCount > 5 ? <TodayAction label="Ver todos os compromissos de hoje" onPress={openAgenda} /> : null}
           </Card>
           <Card style={showColumns ? styles.flexible : undefined}>
             <Heading>Próximas tarefas</Heading>
             <Text style={styles.small}>Tarefas organizam o trabalho. Confira os prazos processuais na fonte oficial.</Text>
             {openTasks.length === 0 ? <TodayEmpty icon="checkmark-circle-outline" title="Tudo em dia" description="Nenhuma tarefa em aberto." /> : openTasks.map((task) => {
-              const linkedMatter = api.matters.find((matter) => matter.id === task.matterId);
-              const linkedMatterLabel = linkedMatter
-                ? `${linkedMatter.status === "archived" ? "Assunto arquivado" : "Assunto"}: ${linkedMatter.title}`
-                : "Sem assunto vinculado";
-              const overdue = Boolean(!task.deadlineSource && task.scheduledOn && task.scheduledOn < todayKey);
+              const context = [task.taskTime, task.contextLabel || (task.deadlineSource ? "Prazo confirmado · DJEN" : "Escritório")].filter(Boolean).join(" · ");
+              const overdue = Boolean(task.scheduledOn && task.scheduledOn < todayKey);
               const taskDate = task.scheduledOn ? isoDateToInput(task.scheduledOn) : null;
               const taskStatus = task.status === "in_progress" ? "Em andamento" : "A fazer";
               return <View key={task.id} style={todayStyles.taskRow}>
                 <Ionicons accessible={false} name={task.status === "in_progress" ? "time-outline" : "ellipse-outline"} size={19} color={colors.muted} />
                 <View style={[styles.flexible, styles.tight]}>
                   <Text style={styles.strong}>{task.title}</Text>
-                  <Text accessibilityLabel={`Assunto da tarefa ${task.title}: ${linkedMatter?.title ?? "Sem assunto vinculado"}${linkedMatter?.status === "archived" ? " (arquivado)" : ""}`} style={styles.small}>{linkedMatterLabel}</Text>
-                  <Text style={[styles.small, overdue && todayStyles.warning]}>{taskStatus} · {taskDate ? `${task.deadlineSource ? "Vencimento registrado" : overdue ? "Tarefa atrasada" : "Organizada para"} ${taskDate}` : "Sem data de organização"}</Text>
+                  <Text style={styles.small}>{context}</Text>
+                  <Text style={[styles.small, overdue && todayStyles.warning]}>{taskStatus} · {taskDate ? `${task.deadlineSource ? overdue ? "Vencimento registrado já passou · confira" : "Vencimento registrado" : overdue ? "Tarefa atrasada" : "Organizada para"} ${taskDate}` : "Sem data de organização"}</Text>
                 </View>
               </View>;
             })}
             {openTaskCount > 5 ? <TodayAction label={`Ver todas as ${openTaskCount} tarefas`} onPress={openTasksView} /> : null}
           </Card>
-        </View>
-        <Text accessibilityLabel="Quantidade de assuntos ativos" style={styles.small}>{activeMatterCount} {activeMatterCount === 1 ? "assunto ativo" : "assuntos ativos"} no escritório</Text>
+        </View> : null}
       </> : null}
     </Screen>;
   }
