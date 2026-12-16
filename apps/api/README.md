@@ -2,6 +2,29 @@
 
 Cloudflare Worker com Better Auth 1.7.25, plugin Expo e D1. Oferece liveness, rotas de autenticação, bootstrap one-shot do primeiro owner e uma fatia inicial para clientes, assuntos, casos, tarefas, compromissos, lançamentos financeiros e consultas de jurisprudência salvas. Auth e schema ainda não estão aprovados para dados reais nem produção; deploy continua bloqueado.
 
+## MCP privado do ChatGPT (piloto local)
+
+Há dois endpoints com finalidades diferentes:
+
+- `POST /mcp-test` oferece apenas `test_connection`, sem autenticação nem dados. Permanece desligado por padrão; para o ensaio local isolado, defina `MCP_TEST_ENABLED=true` somente em `apps/api/.dev.vars`.
+- `POST /mcp` é o servidor privado do escritório, protegido por OAuth. `MCP_OAUTH_ENABLED=false` permanece nos bindings padrão. Não habilite no Worker remoto, não use banco remoto e não conecte dados reais neste piloto.
+
+A implementação local inclui ferramentas de leitura e propostas de alteração, além da tela autenticada **Configurações → Pedidos do ChatGPT**. A interface permite aprovar, recusar ou revogar uma proposta ainda não consumida; o Worker revalida usuário, escritório, autorização e uso único antes de executar. A tela e a API passaram E2E local com dados sintéticos em desktop e celular. A aprovação do app é a barreira técnica para escrita; uma confirmação lembrada pelo ChatGPT não a substitui. O servidor não consegue inspecionar o texto da conversa para provar uma segunda confirmação no chat.
+
+**OAuth real e conexão na UI do ChatGPT ainda não foram validados.** A versão instalada do Workers OAuth Provider usa CIMD: o `client_id` precisa apontar para um documento de metadados HTTPS publicamente acessível, e o ChatGPT também precisa alcançar o emissor e os redirects OAuth. Este provider anuncia o issuer na raiz do domínio; o túnel testado até agora só comprovou `test_connection`, e não se confirmou se ele encaminha discovery, `/authorize`, `/oauth/token`, callback/refresh e `/mcp` com um issuer compatível. O primeiro passo seguro é provar esse percurso completo pelo túnel existente, somente com dados sintéticos. Se o túnel não oferecer um issuer HTTPS na raiz que o app controla, será necessário um Worker HTTPS isolado com D1 descartável ou adaptar a arquitetura para um provider que suporte issuer com caminho; não usar o Worker nem o banco de produção. DCR continua desabilitado.
+
+Para desenvolver a API e a tela de aprovação localmente, sem testar OAuth do ChatGPT:
+
+1. Aplique as migrations apenas no D1 local: `pnpm --filter @marcia/api db:migrate:local`.
+2. Copie `apps/api/.dev.vars.example` para `apps/api/.dev.vars` (ignorado pelo Git) e use valores fictícios exclusivos para `AUTH_SECRET`, `AUTH_BASE_URL=http://127.0.0.1:8787`, `WEB_ORIGIN` e demais configurações. Não reutilize senha, chave ou token de produção.
+3. Inicie a API com `pnpm --filter @marcia/api dev` e o app web conforme `apps/mobile/README.md`. Use somente o D1 local e uma conta de desenvolvimento sintética.
+4. Para verificar apenas o transporte do MCP sem dados, adicione `MCP_TEST_ENABLED=true` ao `.dev.vars` local e use `POST /mcp-test`. Isso não testa autenticação, acesso ao escritório nem ferramentas jurídicas.
+5. Mantenha `MCP_OAUTH_ENABLED` e as integrações judiciais desligadas durante os ensaios locais. Não exponha `.dev.vars`, tokens, identificadores de processos ou conteúdo de clientes em túnel, logs, prompts ou capturas.
+
+As ferramentas usam escopos independentes por domínio; `office:connect` sozinho não libera dados. `datajud:query` e `djen:query` são separados. Consultas judiciais são manuais e explícitas, reutilizam os gates e limites da API e não são chamadas pelos testes. Escritas usam proposta curta de uso único, ligada ao usuário, escritório e sessão; hard delete não é oferecido. Migration `0048_mcp_pending_mutations.sql` deve ser aplicada somente no D1 local para ensaiar esse fluxo. Ela ainda não foi aplicada remotamente.
+
+O Secure MCP Tunnel exige um `tunnel_id`, permissão `Tunnels Read + Use` e `tunnel-client` ativo. A criação/gestão do túnel e a chave de execução são configuradas na plataforma OpenAI, nunca no repositório. Fontes: [túneis MCP](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels), [plugin MCP personalizado](https://developers.openai.com/api/docs/guides/custom-mcp-server) e [anotações de ferramenta/elicitation](https://developers.openai.com/plugins/build/mcp-server). Este piloto local não é autorização para dados reais.
+
 ## API de domínio (fatia inicial)
 
 As rotas exigem sessão Better Auth válida e membership em `tenant_memberships`. O tenant é sempre derivado no servidor; contratos de entrada rejeitam campos extras, inclusive `tenantId`. Leituras e escritas são filtradas pelo tenant da sessão, vínculos usam FKs compostas e acessos ausentes/fora do tenant respondem `404`. Criações e mudanças de status gravam evento de auditoria na mesma operação D1.

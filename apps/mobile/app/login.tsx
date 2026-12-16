@@ -1,11 +1,42 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Redirect, useLocalSearchParams } from "expo-router";
+import { Platform } from "react-native";
 import { AuthButton, AuthFrame, AuthLink, AuthOpening, Field, StatusMessage } from "@/AuthUi";
 import { useAuth } from "@/auth";
+import { apiBaseUrl } from "@/auth-client";
+
+function safeAuthorizationContinuation(value: string | string[] | undefined): string | null {
+  if (typeof value !== "string" || !value || value.length > 4096 || !apiBaseUrl) return null;
+
+  try {
+    const target = new URL(value);
+    const api = new URL(apiBaseUrl);
+    if (
+      (target.protocol !== "https:" && target.protocol !== "http:")
+      || target.origin !== api.origin
+      || target.pathname !== "/authorize"
+      || target.username
+      || target.password
+      || target.hash
+    ) return null;
+    return target.toString();
+  } catch {
+    return null;
+  }
+}
+
+function safeMcpApprovalContinuation(value: string | string[] | undefined): string | null {
+  // Keep this as one exact in-app route; never turn `returnTo` into an open redirect.
+  return value === "/configuracoes?section=mcp-actions" ? value : null;
+}
 
 export default function LoginScreen() {
-  const params = useLocalSearchParams<{ passwordReset?: string | string[] }>();
+  const params = useLocalSearchParams<{ passwordReset?: string | string[]; continueTo?: string | string[]; returnTo?: string | string[] }>();
   const { apiConfigured, checkingSession, connectionIssue, serviceMaintenance, session, signIn, verifySecondFactor } = useAuth();
+  const authorizationContinuation = Platform.OS === "web" ? safeAuthorizationContinuation(params.continueTo) : null;
+  const mcpApprovalContinuation = Platform.OS === "web" ? safeMcpApprovalContinuation(params.returnTo) : null;
+  const continuation = authorizationContinuation ?? mcpApprovalContinuation;
+  const continuationStarted = useRef(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -13,6 +44,13 @@ export default function LoginScreen() {
   const [useBackupCode, setUseBackupCode] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || checkingSession || !session || !continuation || continuationStarted.current) return;
+    if (typeof window === "undefined") return;
+    continuationStarted.current = true;
+    window.location.replace(continuation);
+  }, [checkingSession, continuation, session]);
 
   async function submit() {
     setMessage("");
@@ -44,7 +82,10 @@ export default function LoginScreen() {
   }
 
   if (checkingSession) return <AuthOpening />;
-  if (session) return <Redirect href="/(tabs)" />;
+  if (session) {
+    if (Platform.OS === "web" && continuation) return <AuthOpening />;
+    return <Redirect href="/(tabs)" />;
+  }
 
   return (
     <AuthFrame title={twoFactorRequired ? "Confirmar acesso" : "Entrar"} subtitle={twoFactorRequired ? "Use o app autenticador ou um código de recuperação salvo anteriormente." : "Use o e-mail e a senha da sua conta do escritório."}>

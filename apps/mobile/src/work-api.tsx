@@ -67,10 +67,12 @@ import {
   IntegrationProviderSettingsSchema,
   IntegrationSettingsSchema,
   IntegrationSettingsUpdateSchema,
+  McpPendingActionDecisionResponseSchema,
+  McpPendingActionsResponseSchema,
   SocialContentDraftSchema,
   SocialContentDraftsResponseSchema,
 } from "@marcia/contracts";
-import type { z } from "zod";
+import { z } from "zod";
 
 export type ProfessionalOab = z.infer<typeof ProfessionalOabSchema>;
 type SessionInfo = { user: Record<string, unknown>; tenant: { id: string; role: string }; professionalOab?: ProfessionalOab | null };
@@ -112,6 +114,7 @@ export type HonorariumPlan = z.infer<typeof HonorariumPlanSchema>;
 export type FinancialEntryUpdate = Pick<FinancialItem, "description" | "amountCents" | "kind" | "dueOn" | "category" | "clientId" | "caseId" | "matterId">;
 export type LegalResearchItem = z.infer<typeof LegalResearchSchema>;
 export type SocialContentDraftItem = { id: string; platform: "instagram" | "facebook" | "tiktok"; topic: string; content: string; createdAt: string; updatedAt: string };
+export type McpPendingAction = z.infer<typeof McpPendingActionsResponseSchema>["items"][number];
 type MutationScope = { sessionId: string; tenantId: string };
 type ListResponse<T> = { items: T[] };
 function financialEntryListPath(filter: FinancialEntryFilter = {}, cursor?: string | null) {
@@ -206,6 +209,8 @@ type WorkContextValue = {
   updateSocialContentDraft: (id: string, input: Pick<SocialContentDraftItem, "platform" | "topic" | "content">, expectedUpdatedAt: string) => Promise<SocialContentDraftItem>;
   loadIntegrationSettings: () => Promise<IntegrationSettings>;
   loadCourtJobsOverview: () => Promise<z.infer<typeof CourtJobsOverviewSchema>>;
+  loadMcpPendingActions: () => Promise<McpPendingAction[]>;
+  decideMcpPendingAction: (proposalId: string, decision: "approve" | "deny" | "revoke") => Promise<void>;
   saveCourtPollingSettings: (settings: z.infer<typeof CourtPollingSettingsUpdateSchema>) => Promise<CourtPollingSettings>;
   loadMicrosoftDriveFiles: (parentId?: string | null, pageToken?: string | null) => Promise<z.infer<typeof CloudDriveFilesResponseSchema>>;
   loadGooglePickerSession: () => Promise<z.infer<typeof GooglePickerSessionSchema>>;
@@ -756,6 +761,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
         setFinancialEntries(page.items);
         setFinancialEntriesNextCursor(page.nextCursor ?? null);
         setFinancialEntriesIssue(null);
+        setFinancialRevision((value) => value + 1);
       }
     } catch (error) {
       if (isMutationScopeCurrent(scope)) {
@@ -1414,6 +1420,26 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     const result = await requestJson<unknown>("/api/court-jobs", { headers: await authCookieHeaders(session) });
     return CourtJobsOverviewSchema.parse(result);
   }, [session]);
+  const loadMcpPendingActions = useCallback(async () => {
+    const result = McpPendingActionsResponseSchema.safeParse(await requestJson<unknown>("/api/mcp/pending-actions", {
+      headers: await authCookieHeaders(session),
+    }));
+    if (!result.success) throw new WorkApiError(502, "A lista de confirmações do ChatGPT veio em formato inesperado.");
+    return result.data.items;
+  }, [session]);
+  const decideMcpPendingAction = useCallback(async (proposalId: string, decision: "approve" | "deny" | "revoke") => {
+    const safeId = z.string().uuid().parse(proposalId);
+    const result = await requestJson<unknown>(`/api/mcp/pending-actions/${encodeURIComponent(safeId)}/${decision}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...await authCookieHeaders(session) },
+      body: "{}",
+    });
+    const response = McpPendingActionDecisionResponseSchema.safeParse(result);
+    const expectedStatus = decision === "approve" ? "approved" : decision === "revoke" ? "revoked" : "denied";
+    if (!response.success || response.data.status !== expectedStatus) {
+      throw new WorkApiError(502, "Não foi possível confirmar a decisão do app. Atualize a lista antes de continuar.");
+    }
+  }, [session]);
   const saveCourtPollingSettings = useCallback(async (settings: z.infer<typeof CourtPollingSettingsUpdateSchema>) => {
     const result = await requestJson<unknown>("/api/court-polling-settings", {
       method: "PUT",
@@ -1768,7 +1794,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     createMatter, updateMatter, setMatterStatus, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus,
     createTask, updateTask, setTaskStatus, createAppointment, updateAppointment, cancelAppointment, createFinancialEntry, updateFinancialEntry, setFinancialStatus,
     createLegalResearch, updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft,
-    loadIntegrationSettings, loadCourtJobsOverview, saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile,
+    loadIntegrationSettings, loadCourtJobsOverview, loadMcpPendingActions, decideMcpPendingAction, saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile,
     saveIntegrationSettings, clearIntegrationSettings, startIntegrationConnection, disconnectIntegration, lookupDjenRecipients, discoverCourtCases, loadCourtCaseDiscoveries,
     resolveCourtCaseDiscovery, dismissCourtCaseDiscovery, loadCourtPublications,
     loadCourtMovements, syncCourtMovements, syncCourtPublications, saveCourtPublicationDeadline, setCourtPublicationReview, loadCourtCaseNotes,
@@ -1783,7 +1809,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     loadLegalResearches, loadMoreLegalResearches, loadSocialDrafts, socialContentDrafts, loading, currentIssue, refresh, createMatter, updateMatter, setMatterStatus,
     createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus, createTask, updateTask, setTaskStatus,
     createAppointment, updateAppointment, cancelAppointment, createFinancialEntry, updateFinancialEntry, setFinancialStatus, createLegalResearch,
-    updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft, loadIntegrationSettings, loadCourtJobsOverview,
+    updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft, loadIntegrationSettings, loadCourtJobsOverview, loadMcpPendingActions, decideMcpPendingAction,
     saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile, saveIntegrationSettings, clearIntegrationSettings,
     startIntegrationConnection, disconnectIntegration, lookupDjenRecipients, discoverCourtCases, loadCourtCaseDiscoveries, resolveCourtCaseDiscovery,
     dismissCourtCaseDiscovery, loadCourtPublications, loadCourtMovements, syncCourtMovements,

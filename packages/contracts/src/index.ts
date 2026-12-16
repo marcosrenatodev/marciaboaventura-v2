@@ -467,6 +467,7 @@ export const CourtMovementsResponseSchema = z.object({
   sourceUrl: z.string().url(),
   sync: CourtMovementSyncSchema,
   items: z.array(CourtMovementSchema).max(200),
+  hasMore: z.boolean().optional(),
 }).strict();
 
 export const CourtPublicationsResponseSchema = z.object({
@@ -928,6 +929,38 @@ export const SessionResponseSchema = z.object({
   professionalOab: ProfessionalOabSchema.nullable().optional(),
 }).strict();
 
+export const McpPendingActionPreviewSchema = z.object({
+  record: z.record(z.string(), z.unknown()).optional(),
+  proposed: z.record(z.string(), z.unknown()).optional(),
+  source: z.record(z.string(), z.unknown()).optional(),
+  links: z.array(z.object({
+    type: z.enum(["cliente", "assunto", "processo"]),
+    label: ShortTextSchema,
+  }).strict()).max(10).optional(),
+}).strict().refine((preview) => Object.values(preview).some((value) => value !== undefined), {
+  message: "preview_requires_presentable_fields",
+});
+
+export const McpPendingActionSchema = z.object({
+  proposalId: z.string().uuid(),
+  tenantId: OpaqueIdSchema,
+  tenantLabel: ShortTextSchema,
+  proposalKind: z.enum(["office", "deadline"]),
+  operation: z.string().trim().min(1).max(64),
+  preview: McpPendingActionPreviewSchema,
+  createdAt: TimestampSchema,
+  expiresAt: TimestampSchema,
+  status: z.enum(["pending", "approved"]),
+}).strict();
+
+export const McpPendingActionsResponseSchema = z.object({
+  items: z.array(McpPendingActionSchema).max(100),
+}).strict();
+
+export const McpPendingActionDecisionResponseSchema = z.object({
+  status: z.enum(["approved", "denied", "revoked"]),
+}).strict();
+
 export const GuidedTourStatusSchema = z.enum(["not_started", "in_progress", "skipped", "completed"]);
 export const GuidedTourScreenIdSchema = z.enum(["today", "cases", "calendar", "finance", "research", "files"]);
 export const GuidedTourProgressSchema = z.object({
@@ -1064,6 +1097,7 @@ export const WorkspaceSearchSchema = z.object({
   types: WorkspaceTypeSchema.array().min(1).max(7),
   caseClientId: OpaqueIdSchema.optional(),
   includeArchived: z.boolean(), archivedOnly: z.boolean().optional(), cursor: z.string().min(1).max(512).optional(),
+  limit: z.number().int().min(1).max(16).optional(),
 }).strict().refine(query => query.purpose === "find" || query.types.every(type => type === "client" || type === "matter" || type === "case"))
   .refine(query => !query.caseClientId || (query.purpose === "link" && query.types.length === 1 && query.types[0] === "case"));
 export const WorkspaceSearchPageSchema = z.object({
