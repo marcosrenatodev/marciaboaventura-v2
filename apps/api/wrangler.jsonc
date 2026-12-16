@@ -3,7 +3,7 @@
   "name": "marcia-api-local-scaffold",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-16",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   // Somente desenvolvimento local. Não há ambiente de staging/produção.
   "workers_dev": false,
   "preview_urls": false,
@@ -24,6 +24,13 @@
       "database_id": "LOCAL_ONLY_NOT_A_DEPLOYABLE_DATABASE_ID",
       "migrations_dir": "migrations",
       "remote": false
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      // Namespace de simulação local. Nunca reutilizar este ID em Cloudflare remoto.
+      "id": "00000000000000000000000000000048"
     }
   ],
   "r2_buckets": [
@@ -47,6 +54,8 @@
     "PASSWORD_RESET_ENABLED": "true",
     // Use "maintenance" to return 503 before any API request reaches D1/R2.
     "SERVICE_MODE": "normal",
-    "COURT_SCHEDULER_ENABLED": "true"
+    "COURT_SCHEDULER_ENABLED": "true",
+    "MCP_OAUTH_ENABLED": "false",
+    "MCP_TEST_ENABLED": "false"
   }
 }

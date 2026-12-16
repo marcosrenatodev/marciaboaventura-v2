@@ -1,3 +1,6 @@
+import { useFirstVisit } from "@/use-first-visit";
+import { BrowseToolbar } from "@/components/BrowseToolbar";
+import { normalizeWorkspaceSearch } from "@/search";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { useEffect, useRef, useState } from "react";
 import { Linking, Platform, Pressable, Share, StyleSheet, Text, View, useWindowDimensions } from "react-native";
@@ -22,6 +25,7 @@ export default function ContentScreen() {
   const router = useRouter();
   const { demoMode } = useAuth();
   const api = useWorkData();
+  const history = useFirstVisit(!demoMode && !!api.sessionInfo, api.loadSocialDrafts);
   const [platform, setPlatform] = useState<SocialContentDraftItem["platform"]>("instagram");
   const [topic, setTopic] = useState("");
   const [content, setContent] = useState("");
@@ -35,7 +39,11 @@ export default function ContentScreen() {
   const [allowExit, setAllowExit] = useState(false);
   const pendingNavigation = useRef<(() => void) | null>(null);
 
+  const [draftSearch, setDraftSearch] = useState("");
   const drafts = demoMode ? demoDrafts : api.socialContentDrafts;
+  const draftTerm = normalizeWorkspaceSearch(draftSearch);
+  const visibleDrafts = draftTerm ? drafts.filter(draft => normalizeWorkspaceSearch(
+    [draft.topic, draft.platform, draft.content].join(" ")).includes(draftTerm)) : drafts;
   const selectedDraft = drafts.find((item) => item.id === selectedDraftId) ?? null;
   const dirty = selectedDraft
     ? topic !== selectedDraft.topic || content !== selectedDraft.content || platform !== selectedDraft.platform
@@ -195,8 +203,16 @@ export default function ContentScreen() {
     <View style={wideLayout ? styles.sideColumn : styles.stack}>
     <Card>
       <Heading>Rascunhos do escritório</Heading>
-      {demoMode ? <Text style={styles.small}>Exemplos temporários desta demonstração; não são enviados à API.</Text> : null}
-      {drafts.length === 0 ? <Text style={styles.text}>Nenhum rascunho salvo.</Text> : drafts.map((draft) => <Pressable key={draft.id} accessibilityRole="button" accessibilityLabel={`Abrir rascunho: ${draft.topic}`}
+      {demoMode ? <Text style={styles.small}>Exemplos temporários desta demonstração.</Text> : null}
+      {drafts.length > 4 || draftSearch ? <BrowseToolbar label="Buscar rascunhos" placeholder="Tema, texto ou rede social"
+        clearLabel="Limpar busca de rascunhos" query={draftSearch} onQueryChange={setDraftSearch} /> : null}
+      {history.pending || (!demoMode && api.loading && !api.sessionInfo)
+        ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando rascunhos…</Text> : null}
+      {history.failed ? <View style={styles.tight}>
+        <Text accessibilityLiveRegion="assertive" style={styles.error}>Não foi possível carregar seus rascunhos.</Text>
+        <ActionButton secondary label="Tentar carregar rascunhos" onPress={history.retry} />
+      </View> : null}
+      {visibleDrafts.length === 0 && (demoMode || (!history.pending && !history.failed && api.sessionInfo)) ? <Text style={styles.text}>{draftTerm ? "Nenhum rascunho corresponde à busca." : "Nenhum rascunho salvo."}</Text> : visibleDrafts.map((draft) => <Pressable key={draft.id} accessibilityRole="button" accessibilityLabel={`Abrir rascunho: ${draft.topic}`}
         onPress={() => requestAction({ type: "open", draft })} style={({ pressed }) => [contentStyles.draftRow, selectedDraftId === draft.id && contentStyles.draftRowSelected, pressed && styles.pressed]}>
         <Text style={styles.strong}>{draft.topic}</Text>
         <Text style={styles.small}>{platforms.find((item) => item.id === draft.platform)?.label} · atualizado em {new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" }).format(new Date(draft.updatedAt))}</Text>

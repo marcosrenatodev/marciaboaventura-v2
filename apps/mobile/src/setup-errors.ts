@@ -18,7 +18,7 @@ export function setupFailureMessage(
   if (status === 503 && serviceMaintenance) return maintenanceMessage;
 
   if (errorCode === "invalid_setup_request") {
-    return "Confira os dados: a senha precisa ter de 12 a 128 caracteres e o código deve pertencer a esta API.";
+    return "Confira os dados: a senha precisa ter de 12 a 128 caracteres e o código deve ser o fornecido pela administração.";
   }
   if (errorCode === "owner_creation_failed") {
     return "Não foi possível criar ou confirmar a conta. Confira o e-mail e a senha; ao tentar novamente, use o mesmo e-mail.";
@@ -45,9 +45,9 @@ export function setupFailureMessage(
     return "Não foi possível validar os dados da configuração. Confira nome, e-mail, senha e código.";
   }
   if (status === 401 || status === 403) return "O código de configuração não foi aceito.";
-  if (status === 404) return "A configuração inicial não está disponível nesta API.";
+  if (status === 404) return "A configuração inicial não está disponível agora.";
   if (status === 503) {
-    return "A API não confirmou o resultado da configuração. Tente entrar com o mesmo e-mail; se não houver acesso, tente novamente mais tarde com esse mesmo endereço.";
+    return "Não foi possível confirmar o resultado da configuração. Tente entrar com o mesmo e-mail; se não houver acesso, tente novamente mais tarde com esse mesmo endereço.";
   }
   return "Não foi possível confirmar o resultado da configuração. Tente entrar com o mesmo e-mail; se não houver acesso, tente novamente mais tarde com esse mesmo endereço.";
 }

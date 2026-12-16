@@ -1,5 +1,5 @@
 import Ionicons from "@expo/vector-icons/Ionicons";
-import { useCallback, useEffect, useRef, useState, type PropsWithChildren } from "react";
+import { useCallback, useRef, useState, type PropsWithChildren } from "react";
 import { usePathname, useRouter, type Href } from "expo-router";
 import { Pressable, Text, View } from "react-native";
 import { useAuth } from "@/auth";
@@ -80,8 +80,6 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
   const completedScreenSeen = useRef(new Set<string>());
   const spotlightedScreenKeys = useRef(new Set<string>());
   const [screenSeenErrorKey, setScreenSeenErrorKey] = useState<string | null>(null);
-  const routedTourProgress = useRef<string | null>(null);
-  const pendingTourRoute = useRef<string | null>(null);
   const tenantId = api.sessionInfo?.tenant.id ?? null;
   const userId = typeof api.sessionInfo?.user.id === "string" ? api.sessionInfo.user.id : null;
   const accountKey = tenantId && userId ? `${tenantId}:${userId}` : null;
@@ -144,34 +142,21 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
     void persistScreenSeen(displayedStep.screenId, true);
   }, [displayedStep, persistScreenSeen]);
 
-  useEffect(() => {
-    if (progress?.status !== "in_progress" || !step || !progress.updatedAt || !accountKey) return;
-    const routeKey = `${accountKey}:${progress.stepIndex}:${progress.updatedAt}`;
-    const isOnStepRoute = pathname === step.route || (step.route === "/(tabs)" && pathname === "/");
-    if (routedTourProgress.current !== routeKey) {
-      routedTourProgress.current = routeKey;
-      pendingTourRoute.current = null;
-      if (!isOnStepRoute) {
-        pendingTourRoute.current = step.route;
-        router.replace(step.route as Href);
-      }
-      return;
+  // Restoring a tour must never replace a route opened from a case or a deep link.
+  // Move between screens only after an explicit tour command succeeds.
+  function openStep(index: number) {
+    const target = guidedTourSteps[index];
+    if (target && pathname !== target.route && !(target.route === "/(tabs)" && pathname === "/")) {
+      router.replace(target.route as Href);
     }
-
-    const expectedRoute = pendingTourRoute.current;
-    if (expectedRoute && (pathname === expectedRoute || (expectedRoute === "/(tabs)" && pathname === "/"))) {
-      pendingTourRoute.current = null;
-      return;
-    }
-
-    if (expectedRoute) pendingTourRoute.current = null;
-  }, [accountKey, pathname, progress?.status, progress?.stepIndex, progress?.updatedAt, router, step]);
+  }
 
   async function saveProgress(status: "in_progress" | "skipped" | "completed", stepIndex: number) {
     setSaving(true);
     setMessage("");
     try {
-      await api.saveGuidedTourProgress(status, stepIndex);
+      const saved = await api.saveGuidedTourProgress(status, stepIndex);
+      if (saved.status === "in_progress") openStep(saved.stepIndex);
       if (status !== "in_progress") setDismissedAt(null);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Não foi possível salvar esta etapa. Tente novamente.");
@@ -192,7 +177,8 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
       if (!saved) return;
     }
     try {
-      await api.replayGuidedTour();
+      const saved = await api.replayGuidedTour();
+      openStep(saved.stepIndex);
       setScreenGuide(null);
       setMessage("");
       setDismissedAt(null);
@@ -258,10 +244,7 @@ export function GuidedTourOverlay({ children }: PropsWithChildren) {
         if (progress?.status === "in_progress") {
           setScreenGuide(null);
           setDismissedAt(null);
-          if (step && !isOnTourStepRoute) {
-            pendingTourRoute.current = step.route;
-            router.replace(step.route as Href);
-          }
+          openStep(progress.stepIndex);
         } else if (currentStep) openScreenGuide(currentStep);
         else void openFullTour();
       }} onFocus={() => setHelpFocused(true)} onBlur={() => setHelpFocused(false)}

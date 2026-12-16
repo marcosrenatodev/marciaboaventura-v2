@@ -89,7 +89,7 @@ export function Screen({ title, subtitle, eyebrow, headerAction, scrollToTop, to
           {!desktop ? <BrandLogo size="tiny" /> : null}
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             {demo || !sessionInfo || issue ? <Text style={[styles.demoTitle, !demo && screenStyles.connectedTitle]}>{demo ? "Demonstração · dados inteiramente fictícios" : issue ? "Conexão com o escritório" : "Aguardando conexão segura com o escritório"}</Text> : null}
-            {demo || issue || !sessionInfo ? <Text accessibilityLiveRegion="polite" style={styles.demoText}>{demo ? "Exemplos fictícios · somente nesta sessão" : issue ?? "Aguardando confirmação da sessão na API."}</Text> : null}
+            {demo || issue || !sessionInfo ? <Text accessibilityLiveRegion="polite" style={styles.demoText}>{demo ? "Exemplos fictícios · somente nesta sessão" : issue ?? "Confirmando seu acesso…"}</Text> : null}
           </View>
           {desktop ? tourHelpAction : null}
           {session ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -117,7 +117,6 @@ export function Screen({ title, subtitle, eyebrow, headerAction, scrollToTop, to
             </View> : null}
           </View>
           {children}
-          <Text style={styles.small}>{demo ? "As mudanças ficam somente nesta sessão. Ao recarregar ou fechar o app, os exemplos recomeçam." : "Dados exibidos pela API do escritório. Se a conexão ou sessão falhar, os registros não serão apresentados como salvos."}</Text>
         </ScrollView>
       </KeyboardAvoidingView>
       </View>
@@ -136,6 +135,7 @@ const workspaceRailDestinations = [
   { id: "pesquisa", label: "Pesquisa", icon: "search-outline", href: "/pesquisa" },
   { id: "conteudo", label: "Conteúdo", icon: "megaphone-outline", href: "/conteudo" },
   { id: "conta", label: "Conta", icon: "shield-checkmark-outline", href: "/seguranca" },
+  { id: "configuracoes", label: "Configurações", icon: "settings-outline", href: "/configuracoes" },
 ] as const;
 
 function WorkspaceNavigationRail({ selected }: { selected: (typeof workspaceRailDestinations)[number]["id"] }) {
@@ -155,8 +155,8 @@ function WorkspaceNavigationRail({ selected }: { selected: (typeof workspaceRail
         selected={selected === destination.id} onPress={() => router.replace(destination.href as Href)} />)}
     </View>
     <View style={screenStyles.railAccount}>
-      <WorkspaceRailLink destination={workspaceRailDestinations[7]} selected={selected === "conta"}
-        onPress={() => router.replace(workspaceRailDestinations[7].href as Href)} />
+      {workspaceRailDestinations.slice(7).map(destination => <WorkspaceRailLink key={destination.id} destination={destination}
+        selected={selected === destination.id} onPress={() => router.replace(destination.href as Href)} />)}
       <Text numberOfLines={1} style={screenStyles.railProfile}>{session?.user.name ?? (demoMode ? "Demonstração local" : "Escritório")}</Text>
     </View>
   </View>;

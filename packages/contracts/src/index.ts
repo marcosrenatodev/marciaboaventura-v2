@@ -105,9 +105,17 @@ const CourtCaseNumberInputSchema = z.string().trim().max(80).nullable().optional
   })
   .transform((value) => typeof value === "string" ? formatCnjCaseNumber(value) : value);
 
+export const CourtCaseAssignmentSelectionSchema = z.object({
+  leadUserId: OpaqueIdSchema.nullable(),
+  collaboratorUserIds: z.array(OpaqueIdSchema).max(200).refine((ids) => new Set(ids).size === ids.length, "duplicate_collaborator"),
+}).strict().refine((value) => !value.leadUserId || !value.collaboratorUserIds.includes(value.leadUserId), {
+  path: ["collaboratorUserIds"], message: "lead_cannot_be_collaborator",
+});
+
 export const CourtCaseCreateSchema = z.object({
   matterId: OpaqueIdSchema.nullable().optional(),
   clientId: OpaqueIdSchema.nullable().optional(),
+  assignment: CourtCaseAssignmentSelectionSchema.optional(),
   courtName: ShortTextSchema,
   jurisdiction: z.string().trim().max(120).nullable().optional(),
   caseNumber: CourtCaseNumberInputSchema,
@@ -124,8 +132,29 @@ export const CourtCaseSchema = z.object({
   caseNumber: z.string().max(80).nullable(),
   label: z.string().max(160).nullable(),
   status: z.enum(["active", "archived"]),
+  myAssignmentRole: z.enum(["lead", "collaborator"]).nullable().optional(),
+  leadDisplayName: ShortTextSchema.nullable().optional(),
+  collaboratorCount: z.number().int().nonnegative().max(500).optional(),
   createdAt: TimestampSchema,
   updatedAt: TimestampSchema,
+}).strict();
+
+export const CourtCaseScopeSchema = z.enum(["mine", "working", "all"]);
+export const OfficeMemberSchema = z.object({
+  userId: OpaqueIdSchema,
+  displayName: ShortTextSchema,
+  membershipRole: z.enum(["owner", "member"]),
+}).strict();
+export const OfficeMembersResponseSchema = z.object({ items: z.array(OfficeMemberSchema).max(200) }).strict();
+export const CourtCaseAssignmentSchema = z.object({
+  caseId: OpaqueIdSchema,
+  leadUserId: OpaqueIdSchema.nullable(),
+  leadDisplayName: ShortTextSchema.nullable(),
+  collaborators: z.array(z.object({ userId: OpaqueIdSchema, displayName: ShortTextSchema }).strict()).max(200),
+  updatedAt: TimestampSchema,
+}).strict();
+export const CourtCaseAssignmentsUpdateSchema = CourtCaseAssignmentSelectionSchema.extend({
+  expectedUpdatedAt: TimestampSchema,
 }).strict();
 
 export const CourtCasePageSize = 50;
@@ -133,6 +162,7 @@ export const CourtCaseCursorSchema = z.object({
   version: z.literal(1),
   createdAt: TimestampSchema,
   caseId: OpaqueIdSchema,
+  scope: CourtCaseScopeSchema.optional(),
 }).strict();
 export const CourtCaseListResponseSchema = z.object({
   items: z.array(CourtCaseSchema).max(CourtCasePageSize),
@@ -173,6 +203,8 @@ export const DocumentFileSchema = z.object({
   tenantId: OpaqueIdSchema,
   matterId: OpaqueIdSchema.nullable(),
   caseId: OpaqueIdSchema.nullable(),
+  clientId: OpaqueIdSchema.nullable().optional(),
+  contextLabel: z.string().optional(),
   fileName: z.string().trim().min(1).max(180),
   mimeType: z.literal("application/pdf"),
   byteSize: z.number().int().positive().max(10 * 1024 * 1024),
@@ -183,6 +215,7 @@ export const DocumentFileSchema = z.object({
 
 export const DocumentsResponseSchema = z.object({
   items: z.array(DocumentFileSchema).max(100),
+  nextCursor: OpaqueIdSchema.nullable().optional(),
 }).strict();
 
 export const DocumentConsentVersion = "v2" as const;
@@ -239,7 +272,10 @@ export const CloudDriveFilesResponseSchema = z.object({
 export const CloudDriveImportSchema = z.object({
   fileId: z.string().trim().min(1).max(512),
   caseId: OpaqueIdSchema.nullable().optional(),
-}).strict();
+  clientId: OpaqueIdSchema.nullable().optional(),
+  matterId: OpaqueIdSchema.nullable().optional(),
+  displayName: z.string().trim().min(1).max(180).optional(),
+}).strict().refine(item => [item.clientId, item.caseId, item.matterId].filter(Boolean).length <= 1);
 
 export const GooglePickerSessionSchema = z.object({
   developerKey: z.string().trim().min(1).max(512),
@@ -431,6 +467,7 @@ export const CourtMovementsResponseSchema = z.object({
   sourceUrl: z.string().url(),
   sync: CourtMovementSyncSchema,
   items: z.array(CourtMovementSchema).max(200),
+  hasMore: z.boolean().optional(),
 }).strict();
 
 export const CourtPublicationsResponseSchema = z.object({
@@ -463,6 +500,21 @@ export const DjenDiscoveryRequestSchema = ProfessionalOabSchema.extend({
   return elapsed >= 0 && elapsed < 31 * 86_400_000;
 });
 
+export const DjenRecipientSchema = z.object({
+  name: z.string().min(1).max(160),
+  pole: z.string().regex(/^[A-Z]{1,3}$/).nullable(),
+}).strict();
+
+export const DjenRecipientLookupSchema = z.object({
+  caseNumber: z.string().max(32).refine(isValidCnjCaseNumber),
+  page: z.number().int().min(1).max(DjenDiscoveryPageLimit),
+}).strict();
+
+export const DjenRecipientLookupResponseSchema = z.object({
+  recipients: z.array(DjenRecipientSchema).max(250),
+  hasMore: z.boolean(),
+}).strict();
+
 export const DjenDiscoveryResponseSchema = z.object({
   source: z.literal("DJEN"),
   checkedAt: TimestampSchema,
@@ -480,6 +532,7 @@ export const DjenDiscoveryResponseSchema = z.object({
     tribunalCode: z.string().regex(/^[A-Z0-9]{2,12}$/),
     availableOn: DateOnlySchema,
     alreadyRegistered: z.boolean(),
+    recipients: z.array(DjenRecipientSchema).max(250).optional(),
   }).strict()).max(5),
 }).strict();
 
@@ -507,6 +560,7 @@ export const CourtCaseDiscoveryResolveSchema = z.object({
   newClientName: ShortTextSchema.optional(),
   matterId: OpaqueIdSchema.nullable().optional(),
   newMatterTitle: ShortTextSchema.optional(),
+  assignment: CourtCaseAssignmentSelectionSchema.optional(),
 }).strict().refine((value) => !(value.clientId && value.newClientName), {
   path: ["newClientName"], message: "choose_existing_or_new_client",
 }).refine((value) => !(value.matterId && value.newMatterTitle), {
@@ -530,33 +584,47 @@ export const CourtCaseDiscoveryResolveResponseSchema = z.object({
   matter: MatterSchema.nullable(),
 }).strict();
 
-export const TaskCreateSchema = z.object({
+const agendaContextFields = {
   matterId: OpaqueIdSchema.nullable().optional(),
-  title: ShortTextSchema,
+  clientId: OpaqueIdSchema.nullable().optional(),
+  caseId: OpaqueIdSchema.nullable().optional(),
+};
+const taskFields = {
+  ...agendaContextFields,
   notes: OptionalTextSchema.optional(),
   scheduledOn: DateOnlySchema.nullable().optional(),
+  taskTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable().optional(),
+};
+function validAgendaContext(value: { matterId?: string | null | undefined; caseId?: string | null | undefined; clientId?: string | null | undefined }) {
+  return [value.matterId, value.caseId, value.clientId].filter(Boolean).length <= 1;
+}
+
+export const TaskCreateSchema = z.object({
+  ...taskFields,
+  title: ShortTextSchema,
+  origin: CourtPublicationSchema.pick({ caseId: true, sourceHash: true }).optional(),
   status: z.enum(["todo", "in_progress", "done", "cancelled"]).optional(),
-}).strict();
+}).strict().refine(validAgendaContext)
+  .refine(value => !value.taskTime || !!value.scheduledOn);
 
 export const TaskUpdateSchema = z.object({
+  ...taskFields,
   expectedUpdatedAt: TimestampSchema,
   title: ShortTextSchema.optional(),
-  matterId: OpaqueIdSchema.nullable().optional(),
-  scheduledOn: DateOnlySchema.nullable().optional(),
-}).strict().refine((value) => value.title !== undefined || value.matterId !== undefined || value.scheduledOn !== undefined, {
-  path: ["expectedUpdatedAt"], message: "at_least_one_field_required",
-});
+}).strict().refine(validAgendaContext).refine(value => !value.taskTime || !!value.scheduledOn)
+  .refine(value => Object.entries(value).some(([key, field]) => key !== "expectedUpdatedAt" && field !== undefined), {
+    path: ["expectedUpdatedAt"], message: "at_least_one_field_required",
+  });
 
 export const AppointmentCreateSchema = z.object({
-  matterId: OpaqueIdSchema.nullable().optional(),
-  caseId: OpaqueIdSchema.nullable().optional(),
+  ...agendaContextFields,
   title: ShortTextSchema,
   startsAt: TimestampSchema,
   endsAt: TimestampSchema,
   timezone: z.string().max(64).trim().min(1),
   location: z.string().trim().max(500).nullable().optional(),
   notes: OptionalTextSchema.optional(),
-}).strict().refine((value) => Date.parse(value.endsAt) > Date.parse(value.startsAt), {
+}).strict().refine(validAgendaContext).refine((value) => Date.parse(value.endsAt) > Date.parse(value.startsAt), {
   path: ["endsAt"], message: "endsAt_must_follow_startsAt",
 });
 
@@ -565,6 +633,8 @@ export const AppointmentSchema = z.object({
   tenantId: OpaqueIdSchema,
   matterId: OpaqueIdSchema.nullable(),
   caseId: OpaqueIdSchema.nullable(),
+  clientId: OpaqueIdSchema.nullable(),
+  contextLabel: z.string().optional(),
   title: ShortTextSchema,
   startsAt: TimestampSchema,
   endsAt: TimestampSchema,
@@ -577,18 +647,21 @@ export const AppointmentSchema = z.object({
 }).strict();
 
 export const AppointmentUpdateSchema = z.object({
+  ...agendaContextFields,
   expectedUpdatedAt: TimestampSchema,
   title: ShortTextSchema.optional(),
   startsAt: TimestampSchema.optional(),
   endsAt: TimestampSchema.optional(),
   location: z.string().trim().max(500).nullable().optional(),
-}).strict().refine((value) => Object.keys(value).some((key) => key !== "expectedUpdatedAt"), {
+  notes: OptionalTextSchema.optional(),
+}).strict().refine(validAgendaContext).refine((value) => Object.keys(value).some((key) => key !== "expectedUpdatedAt"), {
   path: ["expectedUpdatedAt"], message: "at_least_one_field_required",
 });
 
 export const FinancialEntryCreateSchema = z.object({
   matterId: OpaqueIdSchema.nullable().optional(),
   caseId: OpaqueIdSchema.nullable().optional(),
+  clientId: OpaqueIdSchema.nullable().optional(),
   kind: z.enum(["income", "expense"]),
   description: ShortTextSchema,
   amountCents: z.number().int().positive().safe(),
@@ -604,6 +677,13 @@ export const FinancialEntrySchema = z.object({
   tenantId: OpaqueIdSchema,
   matterId: OpaqueIdSchema.nullable(),
   caseId: OpaqueIdSchema.nullable(),
+  clientId: OpaqueIdSchema.nullable().optional(),
+  planId: OpaqueIdSchema.nullable().optional(),
+  installmentNo: z.number().int().positive().nullable().optional(),
+  installmentCount: z.number().int().positive().max(36).nullable().optional(),
+  ownerOnly: z.boolean().optional(),
+  caseLabel: z.string().optional(),
+  clientName: z.string().optional(),
   kind: z.enum(["income", "expense"]),
   description: ShortTextSchema,
   amountCents: z.number().int().positive().safe(),
@@ -617,6 +697,32 @@ export const FinancialEntrySchema = z.object({
   updatedAt: TimestampSchema,
 }).strict();
 
+export const FinancialEntryPageSize = 50;
+export const FinancialEntryCursorSchema = z.object({
+  version: z.literal(1),
+  createdAt: TimestampSchema,
+  entryId: OpaqueIdSchema,
+  tenantId: OpaqueIdSchema,
+  role: z.enum(["owner", "member"]),
+  clientId: OpaqueIdSchema.nullable(),
+  caseId: OpaqueIdSchema.nullable(),
+}).strict();
+export const FinancialEntryListResponseSchema = z.object({
+  items: z.array(FinancialEntrySchema).max(FinancialEntryPageSize),
+  nextCursor: z.string().max(512).regex(/^[A-Za-z0-9_-]+$/).nullable().optional(),
+}).strict();
+
+export const FinancialSummarySchema = z.object({
+  clientId: OpaqueIdSchema.nullable(),
+  caseId: OpaqueIdSchema.nullable(),
+  plannedIncomeCents: z.number().int().nonnegative().safe(),
+  plannedExpenseCents: z.number().int().nonnegative().safe(),
+  receivedIncomeCents: z.number().int().nonnegative().safe(),
+  paidExpenseCents: z.number().int().nonnegative().safe(),
+  overdueCount: z.number().int().nonnegative(),
+  nextIncomeDueOn: DateOnlySchema.nullable(),
+}).strict();
+
 export const FinancialEntryUpdateSchema = z.object({
   expectedUpdatedAt: TimestampSchema,
   kind: z.enum(["income", "expense"]).optional(),
@@ -624,9 +730,61 @@ export const FinancialEntryUpdateSchema = z.object({
   amountCents: z.number().int().positive().safe().optional(),
   dueOn: DateOnlySchema.nullable().optional(),
   category: z.string().trim().max(80).nullable().optional(),
+  matterId: OpaqueIdSchema.nullable().optional(),
+  caseId: OpaqueIdSchema.nullable().optional(),
+  clientId: OpaqueIdSchema.nullable().optional(),
 }).strict().refine((value) => Object.keys(value).some((key) => key !== "expectedUpdatedAt"), {
   path: ["expectedUpdatedAt"], message: "at_least_one_field_required",
 });
+
+export const HonorariumPlanCreateSchema = z.object({
+  clientId: OpaqueIdSchema,
+  caseId: OpaqueIdSchema.nullable(),
+  description: ShortTextSchema,
+  totalCents: z.number().int().positive().safe(),
+  installmentCount: z.number().int().min(1).max(36),
+  firstDueOn: DateOnlySchema,
+  idempotencyKey: OpaqueIdSchema,
+}).strict().refine((value) => value.totalCents >= value.installmentCount, {
+  path: ["totalCents"], message: "installments_must_be_positive",
+});
+
+export const HonorariumInstallmentSchema = z.object({
+  id: OpaqueIdSchema,
+  installmentNo: z.number().int().positive(),
+  installmentCount: z.number().int().positive().max(36),
+  amountCents: z.number().int().positive().safe(),
+  dueOn: DateOnlySchema.nullable(),
+  status: z.enum(["planned", "paid", "cancelled"]),
+  occurredAt: TimestampSchema.nullable(),
+  updatedAt: TimestampSchema,
+}).strict();
+
+export const HonorariumPlanSchema = z.object({
+  id: OpaqueIdSchema,
+  clientId: OpaqueIdSchema,
+  clientName: ShortTextSchema,
+  caseId: OpaqueIdSchema.nullable(),
+  caseLabel: ShortTextSchema.nullable(),
+  description: ShortTextSchema,
+  totalCents: z.number().int().positive().safe(),
+  installmentCount: z.number().int().positive().max(36),
+  paidCount: z.number().int().nonnegative().max(36),
+  openCount: z.number().int().nonnegative().max(36),
+  overdueCount: z.number().int().nonnegative().max(36),
+  cancelledCount: z.number().int().nonnegative().max(36),
+  receivedCents: z.number().int().nonnegative().safe(),
+  receivableCents: z.number().int().nonnegative().safe(),
+  nextDueOn: DateOnlySchema.nullable(),
+  createdAt: TimestampSchema,
+  updatedAt: TimestampSchema,
+  installments: z.array(HonorariumInstallmentSchema).max(36),
+}).strict();
+export const HonorariumPlansResponseSchema = z.object({ items: z.array(HonorariumPlanSchema).max(100) }).strict();
+export const HonorariumInstallmentUpdateSchema = z.object({
+  expectedUpdatedAt: TimestampSchema,
+  dueOn: DateOnlySchema.nullable(),
+}).strict();
 
 export const ResearchCourtIdSchema = z.enum(["TJPR", "TJSC", "TJRS", "TRF4", "STJ", "STF"]);
 export const ResearchSourceCatalog = {
@@ -771,6 +929,38 @@ export const SessionResponseSchema = z.object({
   professionalOab: ProfessionalOabSchema.nullable().optional(),
 }).strict();
 
+export const McpPendingActionPreviewSchema = z.object({
+  record: z.record(z.string(), z.unknown()).optional(),
+  proposed: z.record(z.string(), z.unknown()).optional(),
+  source: z.record(z.string(), z.unknown()).optional(),
+  links: z.array(z.object({
+    type: z.enum(["cliente", "assunto", "processo"]),
+    label: ShortTextSchema,
+  }).strict()).max(10).optional(),
+}).strict().refine((preview) => Object.values(preview).some((value) => value !== undefined), {
+  message: "preview_requires_presentable_fields",
+});
+
+export const McpPendingActionSchema = z.object({
+  proposalId: z.string().uuid(),
+  tenantId: OpaqueIdSchema,
+  tenantLabel: ShortTextSchema,
+  proposalKind: z.enum(["office", "deadline"]),
+  operation: z.string().trim().min(1).max(64),
+  preview: McpPendingActionPreviewSchema,
+  createdAt: TimestampSchema,
+  expiresAt: TimestampSchema,
+  status: z.enum(["pending", "approved"]),
+}).strict();
+
+export const McpPendingActionsResponseSchema = z.object({
+  items: z.array(McpPendingActionSchema).max(100),
+}).strict();
+
+export const McpPendingActionDecisionResponseSchema = z.object({
+  status: z.enum(["approved", "denied", "revoked"]),
+}).strict();
+
 export const GuidedTourStatusSchema = z.enum(["not_started", "in_progress", "skipped", "completed"]);
 export const GuidedTourScreenIdSchema = z.enum(["today", "cases", "calendar", "finance", "research", "files"]);
 export const GuidedTourProgressSchema = z.object({
@@ -822,6 +1012,14 @@ export const TaskSchema = z
     status: z.enum(["todo", "in_progress", "done", "cancelled"]),
     // Data de trabalho informada pela pessoa, incluindo registros manuais vinculados ao DJEN.
     scheduledOn: DateOnlySchema.nullable(),
+    caseId: taskFields.caseId,
+    clientId: taskFields.clientId,
+    taskTime: taskFields.taskTime,
+    contextLabel: z.string().optional(),
+    origin: CourtPublicationSchema.pick({
+      caseId: true, sourceHash: true, tribunalCode: true, communicationType: true, availableOn: true,
+      certificateUrl: true, lastSeenAt: true, deadlineMention: true, deadlineSourceInactive: true, environment: true,
+    }).optional(),
     deadlineSource: DjenDeadlineSourceSchema.optional(),
     updatedAt: TimestampSchema,
   })
@@ -830,6 +1028,83 @@ export const TaskSchema = z
 export const TaskRecordSchema = TaskSchema.extend({
   notes: OptionalTextSchema,
   createdAt: TimestampSchema,
+}).strict();
+
+// Half-open intervals. Civil dates govern tasks, instants govern appointments.
+export const AgendaWindowRequestSchema = z.object({
+  mode: z.enum(["today", "calendar", "conflicts", "tasks", "appointments"]),
+  term: z.string().trim().min(1).max(120).refine(v => !v.includes("\0")).optional(),
+  openOnly: z.boolean().optional(),
+  from: DateOnlySchema, until: DateOnlySchema,
+  startsAt: TimestampSchema, endsAt: TimestampSchema,
+  exceptId: OpaqueIdSchema.optional(),
+  itemId: OpaqueIdSchema.optional(),
+  after: z.object({ task: OpaqueIdSchema.nullable(), appointment: OpaqueIdSchema.nullable() }).strict().optional(),
+}).strict().refine(v => {
+  const span = Date.parse(v.until) - Date.parse(v.from);
+  const elapsed = Date.parse(v.endsAt) - Date.parse(v.startsAt);
+  return span > 0 && span <= (v.mode === "calendar" ? 42 : 1) * 86400000 &&
+    elapsed > 0 && elapsed <= span + 86400000 && Math.abs(Date.parse(v.startsAt) - Date.parse(v.from)) <= 2 * 86400000 &&
+    (!v.itemId || ((v.mode === "tasks" || v.mode === "appointments") && !v.term && !v.openOnly && !v.after)) &&
+    (!v.exceptId || v.mode === "conflicts") && (!v.openOnly || v.mode === "tasks") &&
+    (!v.term || v.mode === "tasks" || v.mode === "appointments") &&
+    (!v.after || (v.mode === "calendar" && !!(v.after.task || v.after.appointment)) ||
+      (v.mode === "tasks" && !!v.after.task && !v.after.appointment) ||
+      (v.mode === "appointments" && !!v.after.appointment && !v.after.task));
+});
+
+export const AgendaWindowSchema = z.object({
+  pendingReviews: z.array(z.object({
+    caseId: OpaqueIdSchema, title: z.string(), count: z.number().int().positive(),
+    lastSeenAt: TimestampSchema,
+  }).strict()).max(3).optional(),
+  tasks: TaskRecordSchema.array().max(100),
+  appointments: AppointmentSchema.array().max(100),
+  next: z.object({ task: OpaqueIdSchema.nullable(), appointment: OpaqueIdSchema.nullable() }).strict().nullable(),
+  summary: z.object({
+    openTasks: z.number().int().nonnegative(), appointments: z.number().int().nonnegative(),
+    income: z.number().int().nonnegative().safe().nullable(), overdue: z.number().int().nonnegative(),
+  }).strict().nullable(),
+  checkedAt: TimestampSchema,
+}).strict();
+
+const ClientOverviewRecordSchema = z.object({
+  id: OpaqueIdSchema,
+  title: z.string(),
+  detail: z.string().nullable(),
+  date: z.union([DateOnlySchema, TimestampSchema]).nullable(),
+  archived: z.boolean(),
+}).strict();
+
+export const ClientOverviewGroupSchema = z.object({
+  items: ClientOverviewRecordSchema.array().max(20),
+  total: z.number().int().nonnegative(),
+  active: z.number().int().nonnegative(),
+}).strict();
+
+export const ClientOverviewSchema = z.object({
+  client: ClientSchema,
+  matters: ClientOverviewGroupSchema,
+  cases: ClientOverviewGroupSchema,
+  tasks: ClientOverviewGroupSchema,
+  appointments: ClientOverviewGroupSchema,
+}).strict();
+
+const WorkspaceTypeSchema = z.enum(["client", "matter", "case", "task", "appointment", "document", "financial"]);
+export const WorkspaceSearchSchema = z.object({
+  term: z.string().trim().min(2).max(120).refine(v => !v.includes("\0")),
+  purpose: z.enum(["find", "link"]), scope: CourtCaseScopeSchema,
+  types: WorkspaceTypeSchema.array().min(1).max(7),
+  caseClientId: OpaqueIdSchema.optional(),
+  includeArchived: z.boolean(), archivedOnly: z.boolean().optional(), cursor: z.string().min(1).max(512).optional(),
+  limit: z.number().int().min(1).max(16).optional(),
+}).strict().refine(query => query.purpose === "find" || query.types.every(type => type === "client" || type === "matter" || type === "case"))
+  .refine(query => !query.caseClientId || (query.purpose === "link" && query.types.length === 1 && query.types[0] === "case"));
+export const WorkspaceSearchPageSchema = z.object({
+  items: z.array(z.object({
+    type: WorkspaceTypeSchema, entryKind: z.enum(["income", "expense"]).optional(), activityAt: z.union([DateOnlySchema, TimestampSchema]).optional(), id: OpaqueIdSchema, title: z.string(), detail: z.string(), archived: z.boolean(),
+  }).strict()).max(16),
+  nextCursor: z.string().max(512).nullable(), checkedAt: TimestampSchema,
 }).strict();
 
 export const HumanReviewSchema = z.discriminatedUnion("status", [
@@ -899,11 +1174,16 @@ export type ClientCreate = z.infer<typeof ClientCreateSchema>;
 export type ClientUpdate = z.infer<typeof ClientUpdateSchema>;
 export type MatterClient = z.infer<typeof MatterClientSchema>;
 export type CourtCase = z.infer<typeof CourtCaseSchema>;
+export type CourtCaseScope = z.infer<typeof CourtCaseScopeSchema>;
+export type OfficeMember = z.infer<typeof OfficeMemberSchema>;
+export type CourtCaseAssignment = z.infer<typeof CourtCaseAssignmentSchema>;
+export type CourtCaseAssignmentsUpdate = z.infer<typeof CourtCaseAssignmentsUpdateSchema>;
 export type CourtCaseNote = z.infer<typeof CourtCaseNoteSchema>;
 export type Task = z.infer<typeof TaskSchema>;
 export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 export type Appointment = z.infer<typeof AppointmentSchema>;
 export type FinancialEntry = z.infer<typeof FinancialEntrySchema>;
+export type HonorariumPlan = z.infer<typeof HonorariumPlanSchema>;
 export type LegalResearch = z.infer<typeof LegalResearchSchema>;
 export type ResearchCourtId = z.infer<typeof ResearchCourtIdSchema>;
 export type SocialContentDraft = z.infer<typeof SocialContentDraftSchema>;

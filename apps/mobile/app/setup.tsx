@@ -47,7 +47,7 @@ export default function SetupScreen() {
 
   return (
     <AuthFrame title="Configuração inicial" subtitle="Crie a conta responsável pelo escritório. Esta etapa exige um código de configuração fornecido pela administração.">
-      {!apiConfigured && <StatusMessage>A API não está configurada. Nenhum dado será enviado. A configuração inicial fica indisponível por enquanto.</StatusMessage>}
+      {!apiConfigured && <StatusMessage>A conexão com o escritório está indisponível. Fale com quem administra o app.</StatusMessage>}
       {serviceMaintenance ? <StatusMessage>O sistema está em manutenção. Volte à tela inicial para verificar quando a configuração estiver disponível.</StatusMessage> : null}
       <Field label="Seu nome" value={name} onChangeText={setName} autoCapitalize="words" hint="Digite seu nome, com até 120 caracteres"
         feedback={{
@@ -59,7 +59,7 @@ export default function SetupScreen() {
       <Field label="Senha" value={password} onChangeText={setPassword} secureTextEntry textContentType="newPassword"
         hint="Escolha uma senha de 12 a 128 caracteres" feedback={passwordFeedback} />
       <Field label="Código de configuração" value={setupToken} onChangeText={setSetupToken} secureTextEntry
-        hint="Digite o código de uso inicial. A API confere o código ao enviar." feedback={codeFeedback} />
+        hint="Digite o código de uso inicial. O código será conferido ao enviar." feedback={codeFeedback} />
       {message ? <StatusMessage>{message}</StatusMessage> : null}
       <AuthButton label={busy ? "Configurando…" : "Criar conta responsável"} onPress={submit} disabled={busy || !apiConfigured || serviceMaintenance || !canSubmit} />
       <AuthLink href="/">Voltar</AuthLink>

@@ -17,6 +17,9 @@
   },
   "dependencies": {
     "@better-auth/expo": "1.7.25",
+    "@cloudflare/workers-oauth-provider": "1.4.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "agents": "0.36.1",
     "better-auth": "1.7.25",
     "zod": "4.6.7"
   }

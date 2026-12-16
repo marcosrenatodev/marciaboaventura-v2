@@ -1,3 +1,4 @@
+import { useStartTask } from "@/WorkspaceSearchNavigation";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { Fragment, useCallback, useEffect, useRef, useState, type PropsWithChildren, type ReactNode, type RefObject } from "react";
 import { Linking, Pressable, StyleSheet, Text, View, type ViewInstance } from "react-native";
@@ -56,13 +57,17 @@ function syncSummary(sync: Movements["sync"] | Publications["sync"]) {
   }
 }
 
-export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildren<{
+export function CourtCaseTimeline({ api, courtCase, children, originTaskId, pendingOnly = false }: PropsWithChildren<{
+  pendingOnly?: boolean;
+  originTaskId?: string;
   api: WorkData;
   courtCase: WorkData["courtCases"][number];
 }>) {
   const { loadCourtMovements, loadCourtPublications, loadCourtCaseNotes } = api;
+  const focused = Boolean(originTaskId || pendingOnly);
   const id = courtCase.id;
   const router = useRouter();
+  const startTask = useStartTask();
   const deadlineTrigger = useRef<ViewInstance>(null);
   const [deadlineDraft, setDeadlineDraft] = useState<Publication | null>(null);
   const [deadlineOpen, setDeadlineOpen] = useState(false);
@@ -106,6 +111,14 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
   }, []);
 
   const load = useCallback(async () => {
+    if (originTaskId || pendingOnly) {
+      const source = await loadCourtPublications(id, undefined, originTaskId, pendingOnly);
+      if (!mounted.current) return;
+      setPublications(source);
+      setExpanded(source.items.length ? "publication:" + source.items[0]!.sourceHash : null);
+      setHistoryLoaded(true);
+      return;
+    }
     const [movementResult, publicationResult, noteResult] = await Promise.allSettled([
       loadCourtMovements(id), loadCourtPublications(id), loadCourtCaseNotes(id),
     ]);
@@ -119,7 +132,7 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
     else failed.push("anotações");
     setLoadIssues(failed);
     setHistoryLoaded(true);
-  }, [id, loadCourtMovements, loadCourtPublications, loadCourtCaseNotes]);
+  }, [id, originTaskId, pendingOnly, loadCourtMovements, loadCourtPublications, loadCourtCaseNotes]);
 
   useEffect(() => {
     mounted.current = true;
@@ -192,7 +205,7 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
   const loadMore = () => {
     if (!cursor) return;
     void run("Carregando mais publicações…", async () => {
-      const next = await loadCourtPublications(id, cursor);
+      const next = await loadCourtPublications(id, cursor, undefined, pendingOnly);
       setPublications((current) => {
         if (!current || current.nextCursor !== cursor) return current;
         const seen = new Set(current.items.map((item) => item.sourceHash));
@@ -235,7 +248,9 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
   }
 
   return <Card>
-    <Heading>Linha do tempo do processo</Heading>
+    <Heading>{pendingOnly ? "Publicações para conferir" : originTaskId ? "Publicação de origem" : "Linha do tempo do processo"}</Heading>
+    {focused ? <ActionButton label="Ver histórico completo" secondary disabled={Boolean(busy || deadlineDraft)}
+      onPress={() => router.setParams({ task: undefined, pending: undefined })} /> : null}
     {deadlineDraft ? <CourtDeadlineDrawer publication={deadlineDraft} visible={deadlineOpen} active={active}
       returnFocusRef={deadlineTrigger} onClose={() => setDeadlineOpen(false)} onDiscard={clearDeadlineDraft}
       onSave={async (input) => {
@@ -250,13 +265,13 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
     {deadlineDraft && !deadlineOpen ? <ActionButton label="Continuar rascunho de prazo" secondary
       onPress={() => setDeadlineOpen(true)} /> : null}
     <View style={timelineStyles.actions}>
-      {owner && active && validNumber && (canQueryPublications || canQueryMovements) ? <ActionButton
+      {!focused && owner && active && validNumber && (canQueryPublications || canQueryMovements) ? <ActionButton
         label="Atualizar processo" accessibilityHint="Consulta as fontes habilitadas usando o número CNJ deste processo."
         disabled={Boolean(busy)} onPress={() => void sync()} /> : null}
-      {active ? <ActionButton label={showNote ? "Recolher anotação" : "Nova anotação"} secondary expanded={showNote}
+      {!focused && active ? <ActionButton label={showNote ? "Recolher anotação" : "Nova anotação"} secondary expanded={showNote}
         disabled={Boolean(busy)} onPress={() => setShowNote(!showNote)} /> : null}
     </View>
-    {!historyLoaded ? <SkeletonGroup label="Carregando histórico do processo" testID="court-timeline-skeleton">
+    {!historyLoaded && !issue ? <SkeletonGroup label="Carregando histórico do processo" testID="court-timeline-skeleton">
       {[0, 1, 2].map((item) => <View key={item} style={styles.tight}>
         <Skeleton width="42%" height={16} />
         <SkeletonLines count={2} />
@@ -282,11 +297,11 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
       <ActionButton label="Adicionar anotação ao histórico" disabled={Boolean(busy) || !body.trim()} onPress={() => void saveNote()} />
     </View> : null}
 
-    <View style={timelineStyles.actions} accessibilityLabel="Filtrar histórico">
+    {!focused ? <View style={timelineStyles.actions} accessibilityLabel="Filtrar histórico">
       {filters.map(({ key, label }) => <ActionButton key={key} compact secondary={filter !== key}
         label={label} accessibilityLabel={filter === key ? `${label}, filtro ativo` : label}
         onPress={() => { setFilter(key); setVisibleCount(pageSize); }} />)}
-    </View>
+    </View> : null}
     {visible.map((event, index) => {
       const newDay = index === 0 || visible[index - 1]?.day !== event.day;
       return <Fragment key={event.id}>
@@ -297,11 +312,13 @@ export function CourtCaseTimeline({ api, courtCase, children }: PropsWithChildre
           last={visible[index + 1]?.day !== event.day}
           toggle={() => setExpanded((current) => current === event.id ? null : event.id)}
           active={active} busy={timelineActionsBusy} openOfficial={openOfficial} reviewPublication={reviewPublication}
+          onTask={(origin) => startTask({ caseId: id, courtCase, origin })}
           onDeadline={openDeadline} deadlineTrigger={deadlineTrigger}
           onAgenda={(day) => router.push({ pathname: "/agenda", params: { day } })} />
       </Fragment>;
     })}
-    {!visible.length && !busy && !loadIssues.length ? <Text style={styles.small}>Nenhum evento salvo para este filtro.</Text> : null}
+    {historyLoaded && !visible.length && !busy && !loadIssues.length ? <Text style={styles.small}>{originTaskId
+      ? "A publicação desta atividade não está disponível no histórico salvo deste processo." : pendingOnly ? "Nenhuma publicação salva aguarda conferência neste processo." : "Nenhum evento salvo para este filtro."}</Text> : null}
     {visible.length < matching.length ? <ActionButton label="Mostrar mais eventos" secondary
       onPress={() => setVisibleCount((count) => count + pageSize)} />
       : canLoadPublications ? <ActionButton label="Carregar mais publicações salvas" secondary disabled={Boolean(busy)} onPress={loadMore} /> : null}
@@ -317,7 +334,7 @@ function SourceStatus({ name, enabled, sync }: { name: string; enabled: boolean;
   return <Text style={styles.small}><Text style={styles.strong}>{name}</Text> · {detail}{timestamp}</Text>;
 }
 
-function TimelineEventRow({ event, expanded, last, toggle, active, busy, openOfficial, reviewPublication, onDeadline, deadlineTrigger, onAgenda }: {
+function TimelineEventRow({ event, expanded, last, toggle, active, busy, openOfficial, reviewPublication, onTask, onDeadline, deadlineTrigger, onAgenda }: {
   event: TimelineEvent;
   expanded: boolean;
   last: boolean;
@@ -326,6 +343,7 @@ function TimelineEventRow({ event, expanded, last, toggle, active, busy, openOff
   busy: boolean;
   openOfficial: (url: string) => void;
   reviewPublication: (item: Publication) => Promise<void>;
+  onTask: (item: Publication) => void;
   onDeadline: (item: Publication) => void;
   deadlineTrigger: RefObject<ViewInstance | null>;
   onAgenda: (day: string) => void;
@@ -377,6 +395,8 @@ function TimelineEventRow({ event, expanded, last, toggle, active, busy, openOff
         {active ? <ActionButton label={reviewed ? "Voltar para pendentes de conferência" : "Marcar publicação como conferida"}
           secondary disabled={busy || (reviewed && !item.review.updatedAt)} onPress={() => void reviewPublication(item)} /> : null}
         <ActionButton label="Abrir certidão oficial" secondary onPress={() => openOfficial(item.certificateUrl)} />
+        {active && !item.deadlineSourceInactive ? <ActionButton label="Criar tarefa" secondary disabled={busy}
+          onPress={() => onTask(item)} /> : null}
         {active && item.environment === "production" && !item.deadlineSourceInactive
           && (!item.agendaDeadline || ["todo", "in_progress"].includes(item.agendaDeadline.status)) ? <ActionButton
           label={item.agendaDeadline ? "Editar prazo" : "Criar prazo"} ref={deadlineTrigger} disabled={busy}

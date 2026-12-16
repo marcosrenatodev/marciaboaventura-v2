@@ -4,7 +4,8 @@ import Ionicons from "@expo/vector-icons/Ionicons";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { colors, compactWidth, radii, space, styles } from "@/theme";
 
-export function BrowseToolbar({ query, onQueryChange, label, clearLabel, placeholder, children }: PropsWithChildren<{
+export function BrowseToolbar({ query, onQueryChange, label, clearLabel, placeholder, children, disabled = false }: PropsWithChildren<{
+  disabled?: boolean;
   query: string;
   onQueryChange: (value: string) => void;
   label: string;
@@ -18,11 +19,11 @@ export function BrowseToolbar({ query, onQueryChange, label, clearLabel, placeho
   return <View style={[toolbar.region, horizontal && toolbar.horizontal]}>
     <View style={[toolbar.search, horizontal && styles.flexible, focused && styles.focused]}>
       <Ionicons accessible={false} name="search-outline" size={18} color={colors.muted} />
-      <AccessibleTextInput accessibilityLabel={label} value={query} onChangeText={onQueryChange}
+      <AccessibleTextInput editable={!disabled} accessibilityLabel={label} value={query} onChangeText={onQueryChange}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         placeholder={placeholder} placeholderTextColor={colors.muted}
         autoCorrect={false} autoComplete="off" returnKeyType="search" maxLength={120} style={[styles.input, toolbar.input]} />
-      {query ? <Pressable accessibilityRole="button" accessibilityLabel={clearLabel}
+      {query ? <Pressable disabled={disabled} accessibilityRole="button" accessibilityLabel={clearLabel}
         onFocus={() => setClearFocused(true)} onBlur={() => setClearFocused(false)} onPress={() => onQueryChange("")}
         style={[toolbar.clear, clearFocused && styles.focused]}>
         <Ionicons accessible={false} name="close" size={18} color={colors.wine} />

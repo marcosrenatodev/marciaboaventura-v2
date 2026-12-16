@@ -45,7 +45,7 @@ export default function ResetPasswordScreen() {
 
   return (
     <AuthFrame title="Criar nova senha" subtitle="Escolha uma senha nova com pelo menos 12 caracteres. Se sua conta tiver proteção em duas etapas, ela continuará ativa.">
-      {!apiConfigured ? <StatusMessage>A API não está configurada. Fale com quem administra o app.</StatusMessage> : null}
+      {!apiConfigured ? <StatusMessage>A conexão com o escritório está indisponível. Fale com quem administra o app.</StatusMessage> : null}
       {serviceMaintenance ? <StatusMessage>O sistema está em manutenção. Tente novamente depois que a tela inicial indicar que voltou.</StatusMessage> : null}
       {linkError || !token ? <>
         <StatusMessage>Este link expirou, já foi usado ou está incompleto. Solicite outro link.</StatusMessage>

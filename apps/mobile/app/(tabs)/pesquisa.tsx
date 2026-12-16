@@ -1,3 +1,6 @@
+import { useFirstVisit } from "@/use-first-visit";
+import { BrowseToolbar } from "@/components/BrowseToolbar";
+import { normalizeWorkspaceSearch } from "@/search";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
 import { useState } from "react";
@@ -24,6 +27,8 @@ export default function ResearchScreen() {
   const wideSources = width >= 1240 && fontScale <= 1.2;
   const { demoMode } = useAuth();
   const api = useWorkData();
+  const history = useFirstVisit(!demoMode && !!api.sessionInfo, api.loadLegalResearches);
+  const [historySearch, setHistorySearch] = useState("");
   const [query, setQuery] = useState("");
   const [courtId, setCourtId] = useState<ResearchCourtId>("TJPR");
   const [message, setMessage] = useState("");
@@ -143,7 +148,10 @@ export default function ResearchScreen() {
     } finally { setResearchesSaving(false); }
   }
 
-  const visibleResearches = api.legalResearches.filter((item) => showArchived ? item.archivedAt !== null : item.archivedAt === null);
+  const savedSearches = api.legalResearches.filter(item => showArchived ? item.archivedAt !== null : item.archivedAt === null);
+  const historyTerm = normalizeWorkspaceSearch(historySearch);
+  const visibleResearches = historyTerm ? savedSearches.filter(item => item.id === editingResearchId ||
+    normalizeWorkspaceSearch(item.courtId + " " + item.query).includes(historyTerm)) : savedSearches;
 
   return <Screen eyebrow="Jurisprudência" title="Pesquisa jurídica" subtitle="Organize a busca e abra a fonte oficial do tribunal em poucos passos." tourScreenId="research">
     <Card>
@@ -182,7 +190,7 @@ export default function ResearchScreen() {
           <ActionButton gold compact icon="open-outline" label={`Abrir pesquisa oficial ${courtId}`} onPress={() => void openSource()} accessibilityHint="Abre o portal oficial. A pesquisa não é enviada automaticamente." />
         </TourAnchor></View>
       </View>
-      <ActionButton compact secondary icon="bookmark-outline" label={saving ? "Salvando busca…" : "Salvar busca no escritório"} onPress={() => void saveSearch()} disabled={saving} />
+      <ActionButton compact secondary icon="bookmark-outline" label={saving ? "Salvando busca…" : "Salvar busca no escritório"} onPress={() => void saveSearch()} disabled={saving || history.pending} />
       {message ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{message}</Text> : null}
     </Card>
 
@@ -193,14 +201,21 @@ export default function ResearchScreen() {
           onPress={() => void loadArchivedSearches(!showArchived)} disabled={researchesSaving || api.legalResearchesLoading} /> : null}
       </View>
       {demoMode ? <Text style={styles.text}>Entre no escritório para salvar e encontrar consultas em outros dispositivos.</Text> : null}
-      {!demoMode && api.loading && !api.sessionInfo ? <SkeletonGroup testID="research-first-load-skeleton" label="Carregando buscas salvas">
+      {!demoMode && (history.pending || (api.loading && !api.sessionInfo)) ? <SkeletonGroup testID="research-first-load-skeleton" label="Carregando buscas salvas">
         <Skeleton height={22} width="42%" /><SkeletonLines count={2} /><Skeleton height={52} radius="card" />
       </SkeletonGroup> : null}
       {!demoMode && api.loading && api.sessionInfo ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando buscas salvas…</Text> : null}
+      {history.failed ? <View style={styles.tight}>
+        <Text accessibilityLiveRegion="assertive" style={styles.error}>Não foi possível carregar o histórico de buscas.</Text>
+        <ActionButton secondary label="Tentar carregar histórico" onPress={history.retry} />
+      </View> : null}
       {!demoMode && api.issue ? <View style={styles.tight}><Text accessibilityLiveRegion="assertive" style={styles.text}>{api.issue}</Text><ActionButton label="Tentar novamente" secondary onPress={() => void api.refresh()} /></View> : null}
+      {!demoMode && (savedSearches.length > 4 || historySearch) ? <BrowseToolbar label="Filtrar consultas salvas"
+        placeholder="Termo ou tribunal" clearLabel="Limpar filtro de consultas" query={historySearch}
+        onQueryChange={setHistorySearch} disabled={Boolean(editingResearchId) || researchesSaving} /> : null}
       {!demoMode && (researchesSaving || api.legalResearchesLoading) && visibleResearches.length > 0 ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando consultas salvas…</Text> : null}
       {!demoMode && researchesSaving && visibleResearches.length === 0 ? <Text accessibilityLiveRegion="polite" style={styles.small}>Atualizando consultas…</Text> : null}
-      {!demoMode && !api.loading && !api.issue && !researchesSaving && visibleResearches.length === 0 ? <Text style={styles.text}>{showArchived ? "Nenhuma consulta arquivada." : "Nenhuma busca salva ainda."}</Text> : null}
+      {!demoMode && !history.pending && !history.failed && !api.loading && !api.issue && !researchesSaving && visibleResearches.length === 0 ? <Text style={styles.text}>{historyTerm ? "Nenhuma consulta corresponde ao filtro nesta lista." : showArchived ? "Nenhuma consulta arquivada." : "Nenhuma busca salva ainda."}</Text> : null}
       {!demoMode && visibleResearches.map((item) => <View key={item.id} style={researchStyles.savedSearch}>
           {item.archivedAt ? <Text style={styles.badge}>Arquivada · pode ser restaurada</Text> : null}
           <Text style={styles.strong}>{item.query}</Text>

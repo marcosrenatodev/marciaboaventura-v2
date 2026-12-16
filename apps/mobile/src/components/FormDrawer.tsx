@@ -1,12 +1,14 @@
-import { useContext, useEffect, useRef, useState, type PropsWithChildren, type ReactNode, type RefObject } from "react";
-import { AccessibilityInfo, Animated, Easing, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ViewInstance } from "react-native";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren, type ReactNode, type RefObject } from "react";
+import { AccessibilityInfo, Animated, Easing, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ScrollViewInstance, type ViewInstance } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { ServerWaitStatus } from "@/components/ServerWaitStatus";
+import { TourScrollContext, useTourAnchorRegistry, type TourMeasure, type TourRect } from "@/TourAnchors";
 import { colors, desktopWidth, headingFont, radii, shadows, space } from "@/theme";
 import { TourPortalContext } from "@/TourPortal";
 
-export function FormDrawer({ visible, title, onClose, returnFocusRef, initialFocusRef, testID, waitStatus, closeLabel = "Fechar painel", footer, children }: PropsWithChildren<{
+export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, initialFocusRef, testID, waitStatus, closeLabel = "Fechar painel", footer, children }: PropsWithChildren<{
   visible: boolean;
+  pageKey?: string;
   title: string;
   onClose: () => void;
   returnFocusRef?: RefObject<ViewInstance | null>;
@@ -23,9 +25,53 @@ export function FormDrawer({ visible, title, onClose, returnFocusRef, initialFoc
   const [closeFocused, setCloseFocused] = useState(false);
   const previousVisible = useRef(false);
   const visibleSince = useRef(0);
+  const scrollRef = useRef<ScrollViewInstance | null>(null);
+  const scrollOffset = useRef(0);
+  const contentHeight = useRef(0);
+  const viewportHeight = useRef(0);
+  const tourAnchors = useTourAnchorRegistry();
   const [progress] = useState(() => new Animated.Value(visible ? 1 : 0));
   const tourPortal = useContext(TourPortalContext);
   const registerTourPortal = tourPortal?.registerPortal;
+
+  const ensureTourTargetVisible = useCallback(async (measureTarget: TourMeasure, keyboardScreenY?: number) => {
+    const scrollView = scrollRef.current as (ScrollViewInstance & {
+      measureInWindow?: (callback: (x: number, y: number, width: number, height: number) => void) => void;
+    }) | null;
+    const target = await measureTarget();
+    if (!target || !scrollView?.measureInWindow || viewportHeight.current <= 0) return;
+    const viewport = await new Promise<TourRect | null>((resolve) => {
+      if (!scrollView.measureInWindow) {
+        resolve(null);
+        return;
+      }
+      scrollView.measureInWindow((x, y, width, height) => {
+        resolve([x, y, width, height].every(Number.isFinite) ? { x, y, width, height } : null);
+      });
+    });
+    if (!viewport) return;
+
+    const targetTop = target.y - viewport.y;
+    const targetBottom = targetTop + target.height;
+    const inset = 20;
+    const visibleBottom = keyboardScreenY === undefined
+      ? viewport.y + viewport.height
+      : Math.min(viewport.y + viewport.height, keyboardScreenY);
+    const safeBottom = visibleBottom - viewport.y - inset;
+    if (targetTop >= inset && targetBottom <= safeBottom) return;
+    const desiredTop = target.height > viewportHeight.current - inset * 2
+      ? inset
+      : targetTop < inset ? inset : safeBottom - target.height;
+    const delta = targetTop - desiredTop;
+    if (Math.abs(delta) < 1) return;
+
+    const maximumOffset = Math.max(0, contentHeight.current - viewport.height);
+    const nextOffset = Math.max(0, Math.min(maximumOffset, scrollOffset.current + delta));
+    if (Math.abs(nextOffset - scrollOffset.current) < 1) return;
+    scrollView.scrollTo({ y: nextOffset, animated: false });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  }, []);
+  const tourScrollContext = useMemo(() => ({ ensureVisible: ensureTourTargetVisible }), [ensureTourTargetVisible]);
 
   useEffect(() => {
     if (!registerTourPortal) return;
@@ -47,13 +93,16 @@ export function FormDrawer({ visible, title, onClose, returnFocusRef, initialFoc
         const frame = requestAnimationFrame(() => {
           setMounted(true);
           progress.setValue(1);
+          requestAnimationFrame(tourAnchors.notifyLayout);
         });
         return () => cancelAnimationFrame(frame);
       }
       progress.setValue(0);
       const frame = requestAnimationFrame(() => {
         setMounted(true);
-        Animated.timing(progress, { toValue: 1, duration: 500, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+        Animated.timing(progress, { toValue: 1, duration: 500, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start(({ finished }) => {
+          if (finished) tourAnchors.notifyLayout();
+        });
       });
       return () => cancelAnimationFrame(frame);
     }
@@ -71,7 +120,7 @@ export function FormDrawer({ visible, title, onClose, returnFocusRef, initialFoc
     const animation = Animated.timing(progress, { toValue: 0, duration: 300, easing: Easing.in(Easing.cubic), useNativeDriver: false });
     animation.start(({ finished }) => { if (finished) finishClose(); });
     return () => animation.stop();
-  }, [progress, reduceMotion, returnFocusRef, visible]);
+  }, [progress, reduceMotion, returnFocusRef, tourAnchors, visible]);
 
   const close = () => {
     if (!waitStatus) onClose();
@@ -100,7 +149,7 @@ export function FormDrawer({ visible, title, onClose, returnFocusRef, initialFoc
         style={[drawer.panel, desktop ? drawer.panelDesktop : drawer.panelMobile, { transform: [{ translateX: desktop ? translateX : 0 }, { translateY: desktop ? 0 : translateY }] }]}>
         <View style={drawer.header}>
           <Text accessibilityRole="header" style={drawer.title}>{title}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel={closeLabel}
+          <Pressable testID={`${testID}-close-button`} accessibilityRole="button" accessibilityLabel={closeLabel}
             accessibilityHint={waitStatus ? undefined : "O rascunho será mantido para você continuar depois."}
             onFocus={() => setCloseFocused(true)} onBlur={() => setCloseFocused(false)} disabled={Boolean(waitStatus)}
             onPress={close} style={[drawer.closeButton, closeFocused && drawer.closeFocused, waitStatus && drawer.closeDisabled]}>
@@ -108,9 +157,14 @@ export function FormDrawer({ visible, title, onClose, returnFocusRef, initialFoc
           </Pressable>
         </View>
         {waitStatus ? <ServerWaitStatus {...waitStatus} /> : null}
-        <ScrollView style={drawer.scroll} contentContainerStyle={drawer.content} keyboardShouldPersistTaps="handled">
+        <TourScrollContext.Provider value={tourScrollContext}>
+        <ScrollView key={pageKey} ref={scrollRef} style={drawer.scroll} contentContainerStyle={drawer.content} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
+          onLayout={(event) => { viewportHeight.current = event.nativeEvent.layout.height; tourAnchors.notifyLayout(); }}
+          onContentSizeChange={(_width, height) => { contentHeight.current = height; tourAnchors.notifyLayout(); }}
+          onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y; tourAnchors.notifyLayout(); }}>
           {children}
         </ScrollView>
+        </TourScrollContext.Provider>
         {footer ? <View testID={`${testID}-footer`} style={[drawer.footer, desktop && drawer.footerDesktop]}>{footer}</View> : null}
       </Animated.View>
       {visible && tourPortal?.layer ? <View pointerEvents="box-none" style={drawer.tourLayer}>{tourPortal.layer}</View> : null}

@@ -2,6 +2,8 @@
 
 ## Comece por aqui
 
+**Próxima execução** — [Rotina jurídica e gestão financeira do escritório](plano/15_ROTINA_JURIDICA_E_GESTAO_FINANCEIRA.md). Comece pelo exemplo de uso e pela ordem das entregas.
+
 1. [Ponto rápido de retomada para IA e pessoas](ai/CURRENT_STATE.md)
 2. [Plano mestre e execução detalhada](PLANO_EXECUCAO_MARCIA.md)
 3. [Produto, UX e roadmap](plano/01_PRODUTO_UX_ROADMAP.md)
