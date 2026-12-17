@@ -314,6 +314,10 @@ export default function MattersScreen() {
         value={caseNumber} onChangeText={(value) => { setCaseNumber(numberKind === "cnj" ? formatCnjCaseNumber(value) : value); setCaseIssue(""); }}
         editable={!savingCase} maxLength={80} style={[styles.input, invalidCnjNumber && { borderColor: colors.error }]} />
       {invalidCnjNumber ? <Text accessibilityLiveRegion="assertive" style={[styles.small, { color: colors.error }]}>O dígito verificador não confere. Revise os 20 dígitos antes de salvar.</Text> : null}
+      {api.canManageCourtAssignments ? <CourtCaseAssignmentPicker members={api.officeMembers}
+        value={caseAssignmentDraft ?? suggestedCaseAssignment} onChange={setCaseAssignmentDraft}
+        disabled={savingCase || savingCaseClient} loading={api.loading && !api.sessionInfo} issue={api.issue}
+        onRetry={() => void api.refresh()} /> : null}
       <Text style={styles.inputLabel}>Identificação curta <Text style={styles.small}>(opcional)</Text></Text>
       <AccessibleTextInput accessibilityLabel="Identificação curta, opcional" placeholder="Ex.: Revisional · Ana Paula" placeholderTextColor={colors.muted}
         value={caseLabel} onChangeText={(value) => { setCaseLabel(value); setCaseIssue(""); }} editable={!savingCase} maxLength={160} style={styles.input} />
@@ -364,10 +368,6 @@ export default function MattersScreen() {
           setCaseIssue("");
         }} />
       {api.matters.filter((matter) => matter.status !== "archived").length === 0 && !api.loading ? <Text style={styles.small}>Cadastre um assunto acima para vinculá-lo aqui.</Text> : null}
-      {api.canManageCourtAssignments ? <CourtCaseAssignmentPicker members={api.officeMembers}
-        value={caseAssignmentDraft ?? suggestedCaseAssignment} onChange={setCaseAssignmentDraft}
-        disabled={savingCase || savingCaseClient} loading={api.loading && !api.sessionInfo} issue={api.issue}
-        onRetry={() => void api.refresh()} /> : null}
       {caseIssue ? <Text accessibilityLiveRegion="assertive" role={Platform.OS === "web" ? "alert" : undefined} style={styles.error}>{caseIssue}</Text> : null}
       {confirmDiscardCase ? <View style={styles.tight}>
         <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingCaseId
@@ -423,6 +423,9 @@ export default function MattersScreen() {
             <ActionButton label={oabSearchOpen ? "Fechar busca por OAB" : "Encontrar processos por OAB"} icon="search-outline"
               expanded={oabSearchOpen} secondary compact onPress={() => setOabSearchOpen(!oabSearchOpen)} />
           ) : null}
+          {isCaseView && !isCaseFormOpen ? <ActionButton
+            label={api.courtCaseScope === "mine" ? "Ver todos os processos" : "Ver meus processos"}
+            secondary compact onPress={() => setCaseScope(api.courtCaseScope === "mine" ? "all" : "mine")} /> : null}
           {headerAction}
         </View>
       </View> : null}
@@ -503,7 +506,10 @@ export default function MattersScreen() {
       {isCaseView && api.courtCasesLoading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando processos desta visão…</Text> : null}
       {isCaseView && hasLoadedWorkspace && !api.courtCasesLoading && !api.courtCasesIssue && !remoteWaiting && filteredCases.length === 0 ? <Card><Heading>Sem processos</Heading><Text style={styles.text}>{query
         ? "Nenhum processo corresponde à busca."
-        : "Ainda não há processos cadastrados."}</Text></Card> : null}
+        : api.courtCaseScope === "mine" ? "Nenhum processo atribuído a você como responsável principal."
+          : api.courtCaseScope === "working" ? "Nenhum processo em que você seja responsável ou colaboradora."
+            : collectionStatus.courtCases === "archived" ? "Nenhum processo arquivado."
+              : "Nenhum processo ativo."}</Text></Card> : null}
       {!isClientView && !isCaseView && hasLoadedWorkspace && !remoteWaiting && filteredApi.length === 0 ? <Card><Heading>Sem assuntos</Heading><Text style={styles.text}>{query ? "Nenhum assunto corresponde à busca." : "Ainda não há assuntos cadastrados."}</Text></Card> : null}
       {!isClientView && !isCaseView && api.sessionInfo && filteredApi.map((matter) => <Card key={matter.id} style={processStyles.listCard}>
         <View style={[processStyles.collectionCardRow, compactCollection && processStyles.collectionCardRowMobile]}>

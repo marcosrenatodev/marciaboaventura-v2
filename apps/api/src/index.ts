@@ -3567,6 +3567,7 @@ async function privateMcpMutationPreview(env: Bindings, actor: OfficeMcpIdentity
   const originResult = await privateMcpPresentOrigin(env, actor.tenantId, proposedData.origin);
   if (!originResult.ok) return originResult;
   const proposed = { ...relationResult.fields, ...assignmentResult.fields };
+  if (input.operation === "case.create" && !proposedData.assignment) proposed["Responsável"] = "Sem responsável";
   let source = originResult.source;
   const links = [...relationResult.links, ...(originResult.link ? [originResult.link] : [])];
 
@@ -3882,7 +3883,9 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
     async prepareMutation(actor, input) {
       const parsed = officeMcpMutationInputSchema.safeParse(input);
       if (!parsed.success) return { ok: false, error: "invalid_operation" };
-      const mutation = parsed.data;
+      const mutation = parsed.data.operation === "case.create" && actor.role === "owner" && !parsed.data.data.assignment
+        ? { ...parsed.data, data: { ...parsed.data.data, assignment: { leadUserId: actor.userId, collaboratorUserIds: [] } } }
+        : parsed.data;
       const preview = await privateMcpMutationPreview(env, actor, mutation);
       if (!preview.ok) return preview;
       return createPrivateMcpProposal(env, actor, "office", mutation.operation, mutation, preview.preview, false);

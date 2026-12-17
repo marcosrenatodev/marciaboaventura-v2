@@ -307,7 +307,7 @@ test("Frente B: mede GETs após cadastro e edição de processo", async ({ page,
   await expect(page.getByRole("heading", { name: "Processos, assuntos e clientes", exact: true })).toBeVisible();
   await expect(page.getByText("Carregando dados do escritório…", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Carregando processos…", { exact: true })).toHaveCount(0);
-  await dismissScreenGuide(page);
+  await dismissScreenGuide(page, true);
   const requests = startCapture(page);
   const phase = process.env.MARCIA_E2E_NETWORK_PHASE ?? "current-visual";
   const caseLabel = "Processo sintético Frente B " + testInfo.project.name;
