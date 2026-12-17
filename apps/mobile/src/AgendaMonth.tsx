@@ -186,7 +186,7 @@ export function AgendaMonth({ tasks, appointments, enabled = true, loading, issu
         <ActionButton secondary label="Atualizar mês" onPress={window.retry} /></View> : null}
       {!window.pending && !window.failed && !initialLoading && !loading && !issue && selectedEvents.length === 0
         ? <Text style={styles.small}>Nada organizado para este dia. Tarefas sem data aparecem na aba Tarefas.</Text> : null}
-      {selectedEvents.map((event) => <View key={`${event.kind}:${event.id}`} style={calendarStyles.event}>
+      {selectedEvents.map((event) => <View key={`${event.kind}:${event.id}`} testID={`agenda-calendar-event-${event.kind}-${event.id}`} style={calendarStyles.event}>
         <Text style={styles.eyebrow}>{event.kind === "task" ? event.fromDjen ? "PRAZO CONFERIDO · DJEN" : "TAREFA" : "COMPROMISSO"}</Text>
         <Text style={styles.strong}>{event.title}</Text>
         {event.context ? <Text style={styles.small}>{event.context}</Text> : null}

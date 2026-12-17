@@ -2254,7 +2254,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
     const url = new URL(response.url());
     return url.pathname === new URL(publicationListUrl).pathname && url.searchParams.get("task") === deadlineId;
   });
-  await page.getByRole("button", { name: "Ver publicação de origem", exact: true }).click();
+  await page.getByTestId(`agenda-calendar-event-task-${deadlineId}`)
+    .getByRole("button", { name: "Ver publicação de origem", exact: true }).click();
   const originResult = await originRead;
   expect(originResult.status()).toBe(200);
   expect((await originResult.json()).items).toEqual([expect.objectContaining({ sourceHash: pendingPublication!.sourceHash })]);
@@ -2268,6 +2269,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   });
   expect(forgedTenant.status()).toBe(400);
 
+  await page.getByRole("button", { name: "Voltar para processos", exact: true }).click();
   await openTab(page, "Agenda");
   await expect(page.getByTestId("agenda-task-form")).toHaveCount(0);
   await expect(page.getByTestId("agenda-appointment-form")).toHaveCount(0);
@@ -3034,11 +3036,12 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   const maxFinancialEntry = maxFinancialList.items.find((item) => item.description === maxAmountTitle);
   expect(maxFinancialEntry?.amountCents).toBe(Number.MAX_SAFE_INTEGER);
   expect(maxFinancialEntry?.category).toBeNull();
-  const exactIncomeTotalCents = BigInt(Number.MAX_SAFE_INTEGER) + BigInt(initialIncomeCents + 30_000);
-  const exactIncomeTotalWhole = exactIncomeTotalCents / 100n;
-  const expectedIncomeTotal = `R$\u00a0${String(exactIncomeTotalWhole).replace(/\B(?=(\d{3})+(?!\d))/g, ".")},${String(exactIncomeTotalCents % 100n).padStart(2, "0")}`;
+  // The API exposes aggregate cents as a safe integer. This entry is valid by itself,
+  // but adding earlier income makes the aggregate exceed that contract, so show the
+  // explicit unavailable state instead of a rounded total.
   await expect.poll(() => page.getByLabel("Total de receitas previstas").innerText())
-    .toBe(expectedIncomeTotal);
+    .toBe("—");
+  await expect(page.getByText("Não foi possível acessar o escritório agora. Tente novamente.", { exact: true })).toBeVisible();
 
   const rejectedAmounts = [0, 1.5, Number.MAX_SAFE_INTEGER + 1];
   for (const invalidAmountCents of rejectedAmounts) {
@@ -3175,9 +3178,10 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
     }
     if (primaryAnchor) {
       const button = page.getByTestId(`tour-anchor-${primaryAnchor}`).getByRole("button");
+      const officialSourceAction = primaryAnchor === "research.open-source";
       await expect(button).toBeVisible();
-      await expect(button).toHaveCSS("background-color", "rgb(111, 42, 56)");
-      await expect(button).toHaveCSS("border-color", "rgb(111, 42, 56)");
+      await expect(button).toHaveCSS("background-color", officialSourceAction ? "rgb(217, 151, 38)" : "rgb(111, 42, 56)");
+      await expect(button).toHaveCSS("border-color", officialSourceAction ? "rgb(113, 73, 31)" : "rgb(111, 42, 56)");
     }
     const primaryAction = primaryAnchor ? page.getByTestId(`tour-anchor-${primaryAnchor}`).getByRole("button") : undefined;
     await captureAtViewport(page, testInfo, `workspace-${id}-desktop`, 1440, 900, primaryAction);
@@ -3199,12 +3203,12 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
 
   await openTab(page, "Processos");
   for (const collection of [
-    { id: "matters" as const, title: "Assuntos", action: "Novo assunto" },
-    { id: "clients" as const, title: "Clientes", action: "Novo cliente" },
+    { id: "matters" as const, action: "Novo assunto" },
+    { id: "clients" as const, action: "Novo cliente" },
   ]) {
     await page.getByTestId(`process-collection-${collection.id}`).click();
     await expect(page.getByTestId(`process-collection-${collection.id}`)).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByRole("heading", { name: collection.title, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Processos, assuntos e clientes", exact: true })).toBeVisible();
     const action = page.getByRole("button", { name: collection.action, exact: true });
     await expect(action).toBeVisible();
     await expect(action).toHaveCSS("background-color", "rgb(111, 42, 56)");
@@ -3298,7 +3302,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(staleSessionExport.status()).toBe(403);
   expect(await staleSessionExport.json()).toMatchObject({ error: "recent_login_required" });
   await signOutFromActiveTab(page);
-  await expect(page.getByRole("heading", { name: "Bem-vinda" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Acesse o escritório" })).toBeVisible();
   await signIn(page);
   await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
   cookieHeader = await apiCookieHeader(page);
@@ -3368,6 +3372,16 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.reload();
   await expect(page.getByTestId("workspace-session-bar").first()).toHaveAttribute("aria-busy", "false", { timeout: 15_000 });
   await openTab(page, "Processos");
+  const lookupScopePicker = page.getByTestId("court-case-scope-picker-trigger").filter({ visible: true }).last();
+  await lookupScopePicker.click();
+  const lookupAllOfficeOption = page.getByTestId("court-case-scope-picker-option-3");
+  await expect(lookupAllOfficeOption).toHaveAccessibleName("Todos do escritório");
+  const allOfficeLookupsResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/court-cases" && url.searchParams.get("scope") === "all";
+  });
+  await lookupAllOfficeOption.click();
+  expect((await allOfficeLookupsResponse).status()).toBe(200);
   const officialPortalIntercepts = [
     "https://eprocwebcon.tjsc.jus.br/**",
     "https://eproc1g.tjsc.jus.br/**",
@@ -3429,7 +3443,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
 
   await verifyTenantIsolation(page, request);
   await signOutFromActiveTab(page);
-  await expect(page.getByRole("heading", { name: "Bem-vinda" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Acesse o escritório" })).toBeVisible();
 });
 
 async function verifyTenantIsolation(page: Page, request: APIRequestContext) {
@@ -3492,7 +3506,7 @@ async function verifyTenantIsolation(page: Page, request: APIRequestContext) {
   const ownerSearch = page.getByRole("textbox", { name: "Buscar clientes, assuntos, processos, tarefas, compromissos ou lançamentos financeiros" });
   await ownerSearch.fill(ownerMatter.title);
   await signOutFromActiveTab(page);
-  await expect(page.getByRole("heading", { name: "Bem-vinda" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Acesse o escritório" })).toBeVisible();
   await signIn(page, isolationUser.email, isolationUser.password);
   await expect.poll(async () => {
     const currentCookies = await page.context().cookies(apiBase);

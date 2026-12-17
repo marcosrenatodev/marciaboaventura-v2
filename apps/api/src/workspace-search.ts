@@ -100,6 +100,7 @@ export async function workspaceSearch(db: D1Database, tenant: string, user: stri
   const input = WorkspaceSearchSchema.safeParse(body);
   if (!input.success) return null;
   const { cursor, ...query } = input.data;
+  const pageSize = query.limit ?? 16;
   const needle = searchNeedle(query.term);
   if (!needle) return null;
   const fingerprint = new Uint8Array(await crypto.subtle.digest("SHA-256",
@@ -127,10 +128,11 @@ export async function workspaceSearch(db: D1Database, tenant: string, user: stri
     FROM records WHERE (?4 IS NULL OR status=?4) AND instr(${foldedField("keywords", needle)}, ?5) > 0
   )
     SELECT *, priority || ':' || type || ':' || id AS position FROM matched
-    WHERE priority || ':' || type || ':' || id > ?6 ORDER BY priority,type,id LIMIT 17`)
-    .bind(tenant, user, query.scope, query.includeArchived && query.purpose === "find" ? query.archivedOnly ? "archived" : null : "active", needle, after, ...(query.types.includes("financial") ? [role] : query.caseClientId ? [query.caseClientId] : []))
+    WHERE priority || ':' || type || ':' || id > ?6 ORDER BY priority,type,id LIMIT ?${7 + (query.types.includes("financial") || query.caseClientId ? 1 : 0)}`)
+    .bind(tenant, user, query.scope, query.includeArchived && query.purpose === "find" ? query.archivedOnly ? "archived" : null : "active", needle, after,
+      ...(query.types.includes("financial") ? [role] : query.caseClientId ? [query.caseClientId] : []), pageSize + 1)
     .all<{ type: string; id: string; title: string; detail: string; status: string; activityAt: string | null; entryKind: string | null; position: string }>();
-  const items = results.slice(0, 16).map(({ type, id, title, detail, status, activityAt, entryKind }) => ({
+  const items = results.slice(0, pageSize).map(({ type, id, title, detail, status, activityAt, entryKind }) => ({
     type, id, title, detail, archived: status === "archived", ...(activityAt ? { activityAt } : {}), ...(entryKind ? { entryKind } : {}),
   }));
   const last = items.at(-1);

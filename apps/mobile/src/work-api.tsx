@@ -539,8 +539,8 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
   const [clients, setClients] = useState<ClientItem[]>([]);
   const [matters, setMatters] = useState<MatterItem[]>([]);
   const [courtCases, setCourtCases] = useState<z.infer<typeof CourtCaseSchema>[]>([]);
-  const [courtCaseScope, setCourtCaseScopeState] = useState<CourtCaseScope>("mine");
-  const courtCaseScopeRef = useRef<CourtCaseScope>("mine");
+  const [courtCaseScope, setCourtCaseScopeState] = useState<CourtCaseScope>("all");
+  const courtCaseScopeRef = useRef<CourtCaseScope>("all");
   const courtCaseListRequestId = useRef(0);
   const [officeMembers, setOfficeMembers] = useState<OfficeMember[]>([]);
   const [courtCasesLoading, setCourtCasesLoading] = useState(false);
@@ -578,7 +578,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     if (!session) {
       setSessionInfo(null); setGuidedTour(null); setGuidedTourReady(false); setGuidedTourScreenIds([]); setGuidedTourScreenProgressReady(false); setClients([]); setMatters([]); setCourtCases([]); setCourtCasesLoading(false); setCourtCasesNextCursor(null); setCourtCasesIssue(null); setTasks([]); setAppointments([]); setFinancialEntries([]); setFinancialEntriesLoading(false); setFinancialEntriesLoadingMore(false); setFinancialEntriesNextCursor(null); setFinancialEntriesIssue(null); setLegalResearches([]); setLegalResearchesLoading(false); setLegalResearchesNextCursor(null); setLegalResearchesStatus("active"); setSocialContentDrafts([]); setIssue(null); setLoading(false);
       financialEntryFilterRef.current = {}; financialEntryListRequestId.current += 1;
-      setCourtCaseScopeState("mine"); courtCaseScopeRef.current = "mine"; setOfficeMembers([]); setHonorariumPlans([]);
+      setCourtCaseScopeState("all"); courtCaseScopeRef.current = "all"; setOfficeMembers([]); setHonorariumPlans([]);
       loadedSessionId.current = undefined;
       requestedSessionId.current = undefined;
       setLoadedSessionKey(undefined);

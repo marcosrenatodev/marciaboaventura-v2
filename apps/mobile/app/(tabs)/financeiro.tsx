@@ -331,7 +331,7 @@ export default function FinanceScreen() {
     return () => { active = false; };
   }, [canManageFinance, demoMode, financeSessionReady, financeSessionTenantId, loadHonorariumPlans, scopedCaseId, scopedClientId, entryId]);
   useEffect(() => {
-    if (demoMode || !financeSessionReady) return;
+    if (demoMode || !financeSessionReady || (!entryId && !scopedClientId && !scopedCaseId)) return;
     void loadFinancialEntries({ clientId: scopedClientId, caseId: scopedCaseId, entryId });
   }, [demoMode, financeSessionReady, financeSessionTenantId, loadFinancialEntries, scopedCaseId, scopedClientId, entryId]);
   const financialSummaryKey = `${financeSessionTenantId ?? ""}:${scopedClientId ?? ""}:${scopedCaseId ?? ""}`;

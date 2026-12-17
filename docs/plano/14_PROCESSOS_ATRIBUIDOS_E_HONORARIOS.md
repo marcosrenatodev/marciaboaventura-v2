@@ -27,7 +27,7 @@ A Márcia consegue responder em poucos toques **quais processos conduzo, em quai
 
 ### Experiência
 
-1. Na coleção **Processos**, exibir o seletor **Meus processos** e **Processos em que trabalho**. Começar em **Meus processos**. Usar o filtro **Ativos / Arquivados** e a busca existentes dentro da visão selecionada. Disponibilizar **Todos do escritório** como opção secundária do acervo, com o escopo permitido pela sessão. Assim, casos antigos e sem atribuição continuam encontráveis.
+1. Na coleção **Processos**, exibir o seletor **Meus processos** e **Processos em que trabalho**. Começar em **Todos do escritório** e oferecer o atalho **Ver meus processos**. Usar o filtro **Ativos / Arquivados** e a busca existentes dentro da visão selecionada. Preservar o escopo permitido pela sessão. Assim, casos antigos e sem atribuição continuam encontráveis.
 2. **Meus processos** mostra casos em que a pessoa é responsável principal. **Processos em que trabalho** mostra a união dos casos em que ela é responsável ou colaboradora, com uma linha por processo. Um rótulo curto na linha explica o papel. A ficha mostra responsável principal e colaboradores.
 3. No cadastro e na ficha, usar o controle **Responsável e colaboradores**. A conta responsável do escritório pode atribuir ou remover vínculos de pessoas que pertencem ao escritório. Propor a pessoa que está cadastrando como responsável inicial quando ela puder ser selecionada, com o valor visível no formulário e alterável antes de salvar. Registros anteriores sem atribuição aparecem como **Sem responsável** no acervo. A triagem do DJEN passa pela mesma escolha humana.
 4. Ao trocar de visão, manter a busca e o filtro de status, reiniciar a paginação e anunciar o novo resultado. Usar uma mensagem breve para vazio real e a distinção já praticada na lista entre dados carregados e cobertura incompleta. Uma falha de salvamento mantém a edição e permite tentar novamente.
@@ -111,3 +111,7 @@ A Márcia consegue responder em poucos toques **quais processos conduzo, em quai
 - **Atribuição:** confirmar se faz sentido sugerir quem está cadastrando como responsável e quem deve poder trocar os vínculos.
 - **Cor:** guardar o vermelho para atraso. Uma parcela futura também conta como faltante, com estado neutro e texto.
 - **Financeiro da equipe:** a primeira proposta restringe os novos dados financeiros à conta responsável. Confirmar quem mais, se houver, precisa consultar valores ou registrar baixas.
+
+### Ajuste no cadastro e na lista
+
+Referência Clearpath: 06-processos-lista e 11-processos-cadastro. A lista abre em Todos do escritório e oferece atalho para a visão pessoal. O cadastro apresenta a responsabilidade junto ao número do processo. A prévia do MCP indica o responsável e sugere a conta conectada quando ela é responsável pelo escritório e a atribuição foi omitida. Uma atribuição explicitamente vazia permanece vazia. Comparação renderizada desktop e celular pendente.
