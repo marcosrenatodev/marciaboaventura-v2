@@ -4315,7 +4315,12 @@ async function privateMcpAuthorize(request: Request, env: Bindings, ctx: Executi
     const headers = new Headers(consent.headers);
     headers.set("Content-Type", "text/html; charset=utf-8");
     headers.set("Cache-Control", "no-store");
-    headers.set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'unsafe-inline'");
+    // Chrome checks form-action on the redirect after the consent form POST.
+    // The static client has exactly one registered callback.
+    const formAction = env.MCP_CHATGPT_STATIC_CLIENT_ENABLED === "true"
+      ? `'self' ${trustedChatGptOAuthClient.redirectUris[0]}`
+      : "'self'";
+    headers.set("Content-Security-Policy", `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action ${formAction}; style-src 'unsafe-inline'`);
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-Frame-Options", "DENY");
     headers.set("X-Content-Type-Options", "nosniff");
