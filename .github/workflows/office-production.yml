@@ -1,0 +1,87 @@
+name: Deploy office app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/api/**"
+      - "apps/mobile/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-*.yaml"
+      - ".node-version"
+      - ".github/workflows/office-production.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: office-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.OFFICE_AUTO_DEPLOY == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: office-production
+      url: https://app.marciaboaventura.adv.br
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check deployment configuration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_OFFICE_API_TOKEN }}
+          OFFICE_CONFIG: ${{ secrets.OFFICE_WRANGLER_CONFIG }}
+        run: |
+          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$OFFICE_CONFIG" ]]; then
+            echo "::error::Configure CLOUDFLARE_OFFICE_API_TOKEN and OFFICE_WRANGLER_CONFIG in office-production."
+            exit 1
+          fi
+          umask 077
+          printenv OFFICE_CONFIG > apps/api/wrangler.office-ci.jsonc
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const path = "apps/api/wrangler.office-ci.jsonc";
+          const config = JSON.parse(readFileSync(path, "utf8"));
+          if (config.name !== "marcia-escritorio-prod" ||
+              !config.d1_databases?.some((db) => db.binding === "DB" && db.database_name === "marcia-escritorio-app") ||
+              config.vars?.AUTH_BASE_URL !== "https://app.marciaboaventura.adv.br") {
+            throw new Error("Unexpected office production target");
+          }
+          config.assets.directory = "../../.local/office-ci-web";
+          writeFileSync(path, JSON.stringify(config));
+          NODE
+      - uses: pnpm/action-setup@d9184bf108216479bc5a137cc391f4d7b14c870b
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Export office web app
+        working-directory: apps/mobile
+        env:
+          EXPO_PUBLIC_API_URL: https://app.marciaboaventura.adv.br
+        run: pnpm run export:web --output-dir ../../.local/office-ci-web
+      - name: Publish office Worker
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_OFFICE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          config=wrangler.office-ci.jsonc
+          upload_log="$RUNNER_TEMP/office-upload.log"
+          pnpm exec wrangler versions upload --config "$config" --keep-vars --message "GitHub $GITHUB_SHA" > "$upload_log"
+          version=$(sed -nE 's/^Worker Version ID: ([0-9a-f-]{36})$/\1/p' "$upload_log")
+          if [[ ! "$version" =~ ^[0-9a-f-]{36}$ ]]; then
+            echo "::error::Wrangler did not report a Worker version."
+            exit 1
+          fi
+          printf 'Worker version for %s: %s\n' "$GITHUB_SHA" "$version" >> "$GITHUB_STEP_SUMMARY"
+          pnpm exec wrangler d1 time-travel info marcia-escritorio-app --config "$config" >> "$GITHUB_STEP_SUMMARY"
+          pnpm exec wrangler d1 migrations apply marcia-escritorio-app --remote --config "$config"
+          pnpm exec wrangler versions deploy "$version@100%" --config "$config" --yes
+          curl --fail --silent --show-error --max-time 15 https://app.marciaboaventura.adv.br/health > /dev/null
