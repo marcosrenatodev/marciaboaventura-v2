@@ -1,3 +1,4 @@
+import { officeMcpBulkRemovalSchema } from "./mcp-inputs";
 import { agendaFrom, foldedField, searchNeedle, workspaceSearch } from "./workspace-search";
 import { expo } from "@better-auth/expo";
 import { betterAuth } from "better-auth";
@@ -3206,7 +3207,7 @@ async function executePrivateMcpMutation(env: Bindings, actor: OfficeMcpIdentity
 
 async function createPrivateMcpProposal(
   env: Bindings, actor: OfficeMcpIdentity, kind: "office" | "deadline", operation: string,
-  payload: unknown, preview: unknown,
+  payload: unknown, preview: unknown, requiresAppApproval: boolean,
 ) {
   const now = new Date();
   const createdAt = now.toISOString();
@@ -3228,11 +3229,11 @@ async function createPrivateMcpProposal(
       .bind(actor.tenantId, actor.userId, actor.sessionId, createdAt).first<{ count: number }>();
     if (Number(outstanding?.count ?? 0) >= 20) return { ok: false, error: "too_many_pending_previews" };
     const result = await env.DB.prepare(`INSERT INTO mcp_mutation_proposals
-      (tenant_id, proposal_id, user_id, session_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at)
-      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+      (tenant_id, proposal_id, user_id, session_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at, requires_app_approval)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
       WHERE EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
         AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?9)`)
-      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, operation, payloadJson, previewJson, createdAt, expiresAt).run();
+      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, operation, payloadJson, previewJson, createdAt, expiresAt, requiresAppApproval ? 1 : 0).run();
     if (result.meta.changes !== 1) return { ok: false, error: "office_access_expired" };
     return {
       ok: true,
@@ -3240,9 +3241,12 @@ async function createPrivateMcpProposal(
       operation,
       preview: parsedPreview.data,
       expiresAt,
-      requiresExplicitConfirmation: true,
-      approvalUrl: approvalUrl.toString(),
-      approvalMessage: "Abra o app do escritório, revise esta proposta e aprove ou recuse. A confirmação no ChatGPT só executará a alteração depois da aprovação registrada no app.",
+      requiresExplicitConfirmation: requiresAppApproval,
+      requiresAppApproval,
+      ...(requiresAppApproval ? {
+        approvalUrl: approvalUrl.toString(),
+        approvalMessage: "Revise e aprove o pedido no escritório antes de executar.",
+      } : {}),
     };
   } catch {
     return { ok: false, error: "preview_unavailable" };
@@ -3253,11 +3257,11 @@ async function consumePrivateMcpProposal(env: Bindings, actor: OfficeMcpIdentity
   const usedAt = new Date().toISOString();
   try {
     const row = await env.DB.prepare(`SELECT operation, payload_json, approved_at, approved_by_user_id,
-        denied_at, used_at, expires_at
+        denied_at, used_at, expires_at, requires_app_approval
       FROM mcp_mutation_proposals
       WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4 AND proposal_kind = ?5`)
       .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind)
-      .first<{ operation: string; payload_json: string; approved_at: string | null; approved_by_user_id: string | null; denied_at: string | null; used_at: string | null; expires_at: string }>();
+      .first<{ operation: string; payload_json: string; approved_at: string | null; approved_by_user_id: string | null; denied_at: string | null; used_at: string | null; expires_at: string; requires_app_approval: number }>();
     if (!row) return { ok: false as const, error: "proposal_not_found_in_this_office" };
     const stateError = privateMcpProposalExecutionError(row, actor.userId, usedAt);
     if (stateError) return { ok: false as const, error: stateError };
@@ -3268,18 +3272,18 @@ async function consumePrivateMcpProposal(env: Bindings, actor: OfficeMcpIdentity
     const update = await env.DB.prepare(`UPDATE mcp_mutation_proposals
       SET used_at = ?1, payload_json = '{}', preview_json = '{}', execution_result_json = ?7
       WHERE tenant_id = ?2 AND proposal_id = ?3 AND user_id = ?4 AND session_id = ?5
-        AND proposal_kind = ?6 AND used_at IS NULL AND denied_at IS NULL AND approved_at IS NOT NULL
-        AND approved_by_user_id = ?4 AND expires_at > ?1
+        AND proposal_kind = ?6 AND used_at IS NULL AND denied_at IS NULL AND expires_at > ?1
+        AND (requires_app_approval = 0 OR (approved_at IS NOT NULL AND approved_by_user_id = ?4
+          AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?4 AND expiresAt > ?1)))
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?2 AND user_id = ?4)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?5 AND userId = ?4 AND expiresAt > ?1)
-        AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?4 AND expiresAt > ?1)`)
+        AND EXISTS (SELECT 1 FROM session WHERE id = ?5 AND userId = ?4 AND expiresAt > ?1)`)
       .bind(usedAt, actor.tenantId, proposalId, actor.userId, actor.sessionId, kind,
         JSON.stringify({ state: "running", operation: row.operation } satisfies PrivateMcpExecutionResult)).run();
     if (update.meta.changes !== 1) {
-      const current = await env.DB.prepare(`SELECT used_at, denied_at, approved_at, approved_by_user_id, expires_at
+      const current = await env.DB.prepare(`SELECT used_at, denied_at, approved_at, approved_by_user_id, expires_at, requires_app_approval
         FROM mcp_mutation_proposals WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4`)
         .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId)
-        .first<{ used_at: string | null; denied_at: string | null; approved_at: string | null; approved_by_user_id: string | null; expires_at: string }>();
+        .first<{ used_at: string | null; denied_at: string | null; approved_at: string | null; approved_by_user_id: string | null; expires_at: string; requires_app_approval: number }>();
       if (!current) return { ok: false as const, error: "office_access_expired" };
       const currentStateError = privateMcpProposalExecutionError(current, actor.userId, usedAt);
       if (currentStateError) return { ok: false as const, error: currentStateError };
@@ -3330,7 +3334,7 @@ async function privateMcpStoreExecutionResult(
       WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4 AND proposal_kind = ?5
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
         AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)
-        AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)`)
+        AND (requires_app_approval = 0 OR EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6))`)
       .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, now)
       .first<{ execution_result_json: string | null }>();
     return privateMcpStoredExecutionResult(row?.execution_result_json);
@@ -3348,10 +3352,10 @@ async function privateMcpReconcileConsumedProposal(
     const row = await env.DB.prepare(`SELECT operation, execution_result_json FROM mcp_mutation_proposals
       WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4
         AND proposal_kind = ?5 AND used_at IS NOT NULL AND denied_at IS NULL
-        AND approved_at IS NOT NULL AND approved_by_user_id = ?3
+        AND (requires_app_approval = 0 OR (approved_at IS NOT NULL AND approved_by_user_id = ?3
+          AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)))
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)
-        AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)`)
+        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)`)
       .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, now)
       .first<{ operation: string; execution_result_json: string | null }>();
     if (!row) return { ok: false, error: "proposal_replay_not_authorized" };
@@ -3878,9 +3882,28 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
     async prepareMutation(actor, input) {
       const parsed = officeMcpMutationInputSchema.safeParse(input);
       if (!parsed.success) return { ok: false, error: "invalid_operation" };
-      const preview = await privateMcpMutationPreview(env, actor, parsed.data);
+      const mutation = parsed.data;
+      const preview = await privateMcpMutationPreview(env, actor, mutation);
       if (!preview.ok) return preview;
-      return createPrivateMcpProposal(env, actor, "office", parsed.data.operation, parsed.data, preview.preview);
+      return createPrivateMcpProposal(env, actor, "office", mutation.operation, mutation, preview.preview, false);
+    },
+    async prepareBulkRemoval(actor, input) {
+      const parsed = officeMcpBulkRemovalSchema.safeParse(input);
+      if (!parsed.success) return { ok: false, error: "invalid_bulk_removal" };
+      const labels: string[] = [];
+      for (const item of parsed.data.items) {
+        const preview = await privateMcpMutationPreview(env, actor, item);
+        if (!preview.ok) return preview;
+        const record = preview.preview.record;
+        const label = record && Object.entries(record).find(([key, value]) =>
+          ["Nome", "Título", "Identificação", "Descrição", "Número do processo"].includes(key)
+            && typeof value === "string" && value.trim())?.[1];
+        if (typeof label !== "string") return { ok: false, error: "bulk_record_cannot_be_identified" };
+        labels.push(label);
+      }
+      return createPrivateMcpProposal(env, actor, "office", "bulk.remove", parsed.data, {
+        proposed: { "Total de registros": labels.length, Registros: labels },
+      }, true);
     },
     async confirmMutation(actor, proposalId) {
       const limited = await privateMcpRateLimit(env, actor);
@@ -3888,6 +3911,29 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
       const proposal = await consumePrivateMcpProposal(env, actor, proposalId, "office");
       if (!proposal.ok) return proposal.error === "proposal_already_used"
         ? privateMcpReconcileConsumedProposal(env, actor, proposalId, "office") : proposal;
+      if (proposal.operation === "bulk.remove") {
+        const batch = officeMcpBulkRemovalSchema.safeParse(proposal.payload);
+        const outcomes: Array<{ index: number; status: number | null }> = [];
+        if (batch.success) {
+          for (const [index, item] of batch.data.items.entries()) {
+            try {
+              const response = await executePrivateMcpMutation(env, actor, item, crypto.randomUUID());
+              outcomes.push({ index: index + 1, status: response.status });
+              if (!response.ok) break;
+            } catch {
+              outcomes.push({ index: index + 1, status: null });
+              break;
+            }
+          }
+        }
+        const completed = batch.success && outcomes.length === batch.data.items.length
+          && outcomes.every(({ status }) => status !== null && status >= 200 && status < 300);
+        const result: PrivateMcpExecutionResult = completed
+          ? { state: "completed", operation: proposal.operation, proof: "response", completedAt: new Date().toISOString() }
+          : { state: "uncertain", operation: proposal.operation, error: "bulk_incomplete_check_history_before_retry" };
+        await privateMcpStoreExecutionResult(env, actor, proposalId, "office", result);
+        return { ok: completed, outcomes, ...(completed ? {} : { error: result.state === "uncertain" ? result.error : undefined }) };
+      }
       const parsed = officeMcpMutationInputSchema.safeParse(proposal.payload);
       if (!parsed.success || parsed.data.operation !== proposal.operation) {
         const failed: PrivateMcpExecutionResult = { state: "failed", operation: proposal.operation, status: 409, error: "proposal_invalid" };
@@ -3948,9 +3994,7 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
         links: [{ type: "processo" as const, label: caseLabel }],
       };
       const proposalOperation = privateMcpDeadlineProposalOperation(payload.data.expectedUpdatedAt);
-      return createPrivateMcpProposal(env, actor, "deadline", proposalOperation, payload, {
-        ...preview,
-      });
+      return createPrivateMcpProposal(env, actor, "deadline", proposalOperation, payload, preview, false);
     },
     async confirmDeadline(actor, proposalId) {
       const limited = await privateMcpRateLimit(env, actor);
@@ -4044,29 +4088,42 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
           WHERE membership.user_id = ?1 ORDER BY membership.created_at, membership.tenant_id LIMIT 100`)
           .bind(appSession.user.id).all<{ tenant_id: string; role: "owner" | "member" }>(),
         env.DB.prepare(`SELECT proposal.proposal_id, proposal.tenant_id, proposal.proposal_kind,
-            proposal.operation, proposal.preview_json, proposal.created_at, proposal.expires_at, proposal.approved_at
+            proposal.operation, proposal.preview_json, proposal.created_at, proposal.expires_at, proposal.approved_at,
+            proposal.used_at, proposal.denied_at, json_extract(proposal.execution_result_json, '$.state') AS execution_state
           FROM mcp_mutation_proposals proposal
           JOIN tenant_memberships membership
             ON membership.tenant_id = proposal.tenant_id AND membership.user_id = proposal.user_id
           JOIN organizations organization ON organization.tenant_id = proposal.tenant_id
-          JOIN session grant_session ON grant_session.id = proposal.session_id
-            AND grant_session.userId = proposal.user_id AND grant_session.expiresAt > ?2
-          WHERE proposal.user_id = ?1 AND proposal.expires_at > ?2 AND proposal.used_at IS NULL
-            AND proposal.denied_at IS NULL
-            AND (proposal.approved_at IS NULL OR proposal.approved_by_user_id = proposal.user_id)
-          ORDER BY proposal.created_at ASC, proposal.proposal_id ASC LIMIT 100`)
-          .bind(appSession.user.id, new Date().toISOString()).all<{
+          WHERE proposal.user_id = ?1 AND (
+            (COALESCE(proposal.used_at, proposal.denied_at) >= ?3)
+            OR (proposal.requires_app_approval = 1 AND proposal.expires_at > ?2 AND proposal.used_at IS NULL AND proposal.denied_at IS NULL
+              AND (proposal.approved_at IS NULL OR proposal.approved_by_user_id = proposal.user_id)
+              AND EXISTS (SELECT 1 FROM session WHERE id = proposal.session_id
+                AND userId = proposal.user_id AND expiresAt > ?2)))
+          ORDER BY (COALESCE(proposal.used_at, proposal.denied_at) IS NOT NULL) ASC,
+            proposal.created_at DESC, proposal.proposal_id ASC LIMIT 100`)
+          .bind(appSession.user.id, new Date().toISOString(), new Date(Date.now() - 30 * 86_400_000).toISOString()).all<{
             proposal_id: string; tenant_id: string; proposal_kind: "office" | "deadline"; operation: string;
             preview_json: string; created_at: string; expires_at: string; approved_at: string | null;
+            used_at: string | null; denied_at: string | null; execution_state: string | null;
           }>(),
       ]);
       const labels = new Map(memberships.results.map((membership, index) => [
         membership.tenant_id,
         memberships.results.length === 1 ? "Seu escritório" : `Escritório ${index + 1}`,
       ]));
-      const items = rows.results.flatMap((row) => {
+      const items = rows.results.flatMap<z.infer<typeof McpPendingActionsResponseSchema>["items"][number]>((row) => {
         const tenantLabel = labels.get(row.tenant_id);
         if (!tenantLabel) return [];
+        const finishedAt = row.used_at ?? row.denied_at;
+        if (finishedAt) return [{
+          proposalId: row.proposal_id, tenantId: row.tenant_id, tenantLabel, proposalKind: row.proposal_kind,
+          operation: row.operation, preview: null, createdAt: row.created_at, expiresAt: row.expires_at,
+          finishedAt,
+          status: row.denied_at ? "denied" as const
+            : row.execution_state === "completed" ? "completed" as const
+            : row.execution_state === "failed" ? "failed" as const : "uncertain" as const,
+        }];
         let preview: unknown;
         try { preview = JSON.parse(row.preview_json) as unknown; }
         catch { return []; }
@@ -4137,7 +4194,7 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
       JOIN tenant_memberships membership
         ON membership.tenant_id = proposal.tenant_id AND membership.user_id = proposal.user_id
       JOIN organizations organization ON organization.tenant_id = proposal.tenant_id
-      WHERE proposal.proposal_id = ?1 AND proposal.user_id = ?2 LIMIT 1`)
+      WHERE proposal.proposal_id = ?1 AND proposal.user_id = ?2 AND proposal.requires_app_approval = 1 LIMIT 1`)
       .bind(proposalId, appSession.user.id)
       .first<{ tenant_id: string; session_id: string; expires_at: string; used_at: string | null; approved_at: string | null; denied_at: string | null }>();
     if (!proposal) return jsonResponse({ error: "proposal_not_found" }, 404, cors);

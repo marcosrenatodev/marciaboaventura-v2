@@ -1,3 +1,4 @@
+import { officeMcpBulkRemovalSchema, type OfficeMcpBulkRemoval } from "./mcp-inputs";
 import { OAuthProvider, type OAuthHelpers, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { McpServer, requireScopes } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
@@ -93,6 +94,7 @@ export type OfficeMcpServices = {
   listDeadlines(actor: OfficeMcpIdentity, limit: number): Promise<unknown>;
   refreshMovements(actor: OfficeMcpIdentity, caseId: string): Promise<unknown>;
   refreshPublications(actor: OfficeMcpIdentity, caseId: string): Promise<unknown>;
+  prepareBulkRemoval?(actor: OfficeMcpIdentity, input: OfficeMcpBulkRemoval): Promise<unknown>;
   prepareMutation(actor: OfficeMcpIdentity, input: OfficeMcpMutationInput): Promise<unknown>;
   confirmMutation(actor: OfficeMcpIdentity, proposalId: string, scope: "office:write"): Promise<unknown>;
   prepareDeadline(actor: OfficeMcpIdentity, input: OfficeMcpDeadlineInput): Promise<unknown>;
@@ -176,7 +178,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     name: "marcia-escritorio",
     version: "0.3.0",
   }, {
-    instructions: "Ajude a advogada a trabalhar com os registros do escritório. Diga sempre se os dados são registros salvos ou consulta externa e mostre origem e horário. Nunca invente dados nem trate publicação como prazo confirmado. Para qualquer alteração, mostre a prévia, abra approvalUrl e aguarde aprovação ou recusa registrada no app antes de chamar a ferramenta de confirmar. Como regra do assistente, chame confirmar somente depois de uma nova confirmação inequívoca da advogada no chat após a autorização no app; o servidor MCP não recebe nem verifica o texto da conversa, então essa etapa é uma instrução do modelo, não uma barreira técnica. A barreira verificável é a aprovação ativa no app pelo mesmo usuário. Arquivar/cancelar é reversível; não existe exclusão definitiva. Consultas a tribunal só podem ocorrer quando solicitadas expressamente.",
+    instructions: "Ajude a advogada com os registros do escritório. Diferencie dados salvos e consulta externa. Para alteração explícita e com dados suficientes, prepare e execute no mesmo turno se requiresAppApproval for false. Se for true, aguarde aprovação no escritório. Um pedido pode criar ou editar registros relacionados e deve informar o resultado de cada etapa. Se o pedido remover dois ou mais registros, ou usar seleção por filtro para remover, não divida em chamadas individuais. Use preparar_remocao_em_massa e aguarde aprovação no escritório. Arquivar e cancelar são reversíveis. Consultas a tribunais exigem solicitação expressa. Nunca deduza datas de prazo de uma publicação.",
   });
 
   server.registerTool("buscar_processos", {
@@ -331,7 +333,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
 
   server.registerTool("preparar_alteracao", {
     title: "Preparar alteração no escritório",
-    description: "Cria uma prévia sem gravar os dados. Suporta criar/editar clientes, assuntos, processos, tarefas, compromissos e lançamentos financeiros, além de arquivar/restaurar, cancelar ou mudar status. Apresente a prévia e o approvalUrl; a advogada precisa aprovar no app. Como instrução do assistente, aguarde uma nova mensagem de confirmação inequívoca no chat antes de chamar confirmar_alteracao. O servidor valida a aprovação no app, mas não consegue ler ou verificar o texto da conversa; a confirmação no chat não é uma barreira técnica. Nunca interprete 'excluir' como exclusão definitiva: ofereça arquivar ou cancelar.",
+    description: "Prepara uma alteração em um registro sem gravá-la. Se requiresAppApproval for false e os dados corresponderem ao pedido explícito, chame confirmar_alteracao no mesmo turno. Pode preparar o próximo registro relacionado após a confirmação do anterior. Ao criar processo, mostre o responsável principal da proposta, separado do cliente. O servidor sugere a conta conectada se ela puder atribuir e nenhum responsável for indicado. Se o usuário quiser deixar a definir, use leadUserId nulo e colaboradores vazios quando a conta tiver permissão. Se ele indicar outra pessoa e houver dúvida de identidade, pergunte antes de preparar. Nunca use sequências de chamadas individuais para remover dois ou mais registros nem para remoção por filtro.",
     inputSchema: officeMcpMutationInputSchema,
     ...scopeConfig(["office:write"]),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -341,9 +343,21 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     return mutationResult(await services.prepareMutation(actor, input));
   });
 
+  if (services.prepareBulkRemoval) server.registerTool("preparar_remocao_em_massa", {
+    title: "Preparar remoção em massa",
+    description: "Prepara o arquivamento ou cancelamento de dois a dez registros identificados. Mostre o total e a lista, abra approvalUrl e aguarde aprovação no escritório para chamar confirmar_alteracao. Se a seleção não couber, deixe o restante explícito e aguarde uma nova decisão.",
+    inputSchema: officeMcpBulkRemovalSchema,
+    ...scopeConfig(["office:write"]),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async (input) => {
+    const actor = await actorOrError(services, props);
+    if (!actor || !services.prepareBulkRemoval) return errorResult("Sem acesso ao escritório.");
+    return mutationResult(await services.prepareBulkRemoval(actor, input));
+  });
+
   server.registerTool("confirmar_alteracao", {
     title: "Confirmar alteração no escritório",
-    description: "Grava uma alteração preparada somente se o servidor confirmar que a proposta foi aprovada no app pelo mesmo usuário. Abra o approvalUrl recebido na prévia; sem a aprovação registrada no app, esta ferramenta será rejeitada. O servidor MCP não recebe nem verifica o texto da conversa: siga a instrução operacional de esperar uma nova confirmação inequívoca da advogada no chat, mas não trate isso como barreira técnica. Nunca chame no mesmo turno que preparou a proposta. O identificador é de uso único e expira em cinco minutos. Em repetição após resposta perdida, o servidor recupera uma auditoria correlacionada; sem prova, retorna resultado incerto e nunca reexecuta. Nesse caso confira ou pesquise o registro no app antes de preparar outra tentativa.",
+    description: "Executa uma alteração preparada. Para requiresAppApproval true, a aprovação no escritório é obrigatória. Para false, execute quando o usuário tiver pedido a alteração e os dados conferirem. A proposta é de uso único e expira em cinco minutos. Em resultado incerto, confira o registro antes de tentar novamente.",
     inputSchema: z.object({ proposalId: z.string().uuid() }).strict(),
     ...scopeConfig(["office:write"]),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -355,7 +369,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
 
   server.registerTool("preparar_confirmacao_de_prazo", {
     title: "Preparar prazo a partir de publicação",
-    description: "Prepara uma proposta para criar ou atualizar o prazo ligado a uma publicação DJEN de produção já salva (expectedUpdatedAt nulo cria; preenchido atualiza a versão revisada). A advogada informa/valida a data-base, a data final e o título. A data DJEN sozinha não é prazo. Abra o approvalUrl e aguarde aprovação no app; como regra do assistente, peça também confirmação inequívoca no chat antes de chamar a ferramenta de confirmação. O servidor só consegue verificar a aprovação do app, não o texto da conversa.",
+    description: "Prepara prazo vinculado a uma publicação salva. Peça à advogada que informe e confirme a data-base, o vencimento e o título antes de preparar. A data da publicação por si só não é prazo. Se requiresAppApproval for false, pode executar a proposta com as datas confirmadas no mesmo turno.",
     inputSchema: officeMcpDeadlineInputSchema,
     ...scopeConfig(["deadlines:write"]),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -367,7 +381,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
 
   server.registerTool("confirmar_prazo", {
     title: "Confirmar prazo",
-    description: "Grava ou atualiza o prazo na agenda somente se o servidor confirmar aprovação no app pelo mesmo usuário e a sessão de aprovação continuar ativa. Sem aprovação registrada no app, a chamada será rejeitada. O servidor não recebe nem verifica texto do chat; siga a instrução operacional de pedir uma confirmação inequívoca depois da aprovação no app, mas não considere essa etapa uma barreira técnica. Abra o approvalUrl e nunca chame no mesmo turno em que preparou o prazo. Em repetição após resposta perdida, a auditoria correlacionada pode recuperar a confirmação; sem prova o resultado será incerto e a proposta não será reexecutada. Confira o prazo no app antes de preparar outra tentativa.",
+    description: "Executa a proposta com datas já confirmadas pela advogada. Exige aprovação no escritório apenas para propostas que indicarem requiresAppApproval true. A proposta é de uso único; em resultado incerto confira a agenda antes de tentar novamente.",
     inputSchema: z.object({ proposalId: z.string().uuid() }).strict(),
     ...scopeConfig(["deadlines:write"]),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
