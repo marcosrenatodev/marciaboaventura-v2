@@ -947,10 +947,11 @@ export const McpPendingActionSchema = z.object({
   tenantLabel: ShortTextSchema,
   proposalKind: z.enum(["office", "deadline"]),
   operation: z.string().trim().min(1).max(64),
-  preview: McpPendingActionPreviewSchema,
+  preview: McpPendingActionPreviewSchema.nullable(),
   createdAt: TimestampSchema,
   expiresAt: TimestampSchema,
-  status: z.enum(["pending", "approved"]),
+  finishedAt: TimestampSchema.nullable().optional(),
+  status: z.enum(["pending", "approved", "completed", "denied", "failed", "uncertain"]),
 }).strict();
 
 export const McpPendingActionsResponseSchema = z.object({

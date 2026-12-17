@@ -39,6 +39,7 @@ export type PrivateMcpProposalState = {
   denied_at: string | null;
   used_at: string | null;
   expires_at: string;
+  requires_app_approval?: number;
 };
 
 export function privateMcpProposalExecutionError(
@@ -49,6 +50,7 @@ export function privateMcpProposalExecutionError(
   if (proposal.denied_at) return proposal.approved_at ? "proposal_approval_revoked_in_app" : "proposal_was_denied_in_app";
   if (proposal.used_at) return "proposal_already_used";
   if (proposal.expires_at <= now) return "proposal_expired_prepare_again";
+  if (proposal.requires_app_approval === 0) return null;
   if (!proposal.approved_at) return "app_approval_required_open_approval_url";
   if (proposal.approved_by_user_id !== actorUserId) return "proposal_approved_by_another_user";
   return null;
