@@ -15,7 +15,14 @@ export function GoogleCalendarSettings({ onBack, failed }: { onBack: () => void;
     try { setStatus(await googleCalendarRequest<CalendarStatus>()); }
     catch { setIssue("Não foi possível conferir a conexão com o Google Agenda."); }
   }, [googleCalendarRequest]);
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    let active = true;
+    void googleCalendarRequest<CalendarStatus>().then(
+      (result) => { if (active) setStatus(result); },
+      () => { if (active) setIssue("Não foi possível conferir a conexão com o Google Agenda."); },
+    );
+    return () => { active = false; };
+  }, [googleCalendarRequest]);
 
   const connect = async () => {
     setBusy(true);

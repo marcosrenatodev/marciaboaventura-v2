@@ -120,14 +120,11 @@ export default function AgendaScreen() {
 
   const { googleCalendarRequest } = api;
   useEffect(() => {
-    if (!isTaskFormOpen) setSendTaskToCalendar(false);
-    if (!isAppointmentFormOpen) setSendAppointmentToCalendar(false);
     if ((!isTaskFormOpen && !isAppointmentFormOpen) || demoMode || !api.sessionInfo) return;
     let active = true;
-    setCalendarConnected(false);
     void googleCalendarRequest<{ configured: boolean; email: string | null }>().then((status) => {
       if (active) setCalendarConnected(status.configured && Boolean(status.email));
-    }, () => {});
+    }, () => { if (active) setCalendarConnected(false); });
     return () => { active = false; };
   }, [api.sessionInfo, demoMode, googleCalendarRequest, isTaskFormOpen, isAppointmentFormOpen]);
 
@@ -178,7 +175,7 @@ export default function AgendaScreen() {
     setActiveView("tasks");
     setReturnSource(null);
     setTaskFormOpen(true);
-    setAppointmentFormOpen(false);
+    setAppointmentFormOpen(false); setSendAppointmentToCalendar(false);
     setPendingTaskDiscard(false);
     setTaskFormMessage("");
     setNoticeMessage("");
@@ -186,7 +183,7 @@ export default function AgendaScreen() {
   };
   const closeTaskForm = () => {
     setActiveView("tasks");
-    setTaskFormOpen(false);
+    setTaskFormOpen(false); setSendTaskToCalendar(false);
     setTaskPending(false);
     setPendingTaskDiscard(false);
     setTaskFormMessage("");
@@ -212,7 +209,7 @@ export default function AgendaScreen() {
     if (date) setAppointmentDate(isoDateToInput(date));
     setActiveView("calendar");
     setAppointmentFormOpen(true);
-    setTaskFormOpen(false);
+    setTaskFormOpen(false); setSendTaskToCalendar(false);
     setPendingAppointmentDiscard(false);
     setAppointmentFormMessage("");
     setReturnSource(null);
@@ -222,7 +219,7 @@ export default function AgendaScreen() {
   const closeAppointmentForm = () => {
     setActiveView("calendar");
     setAppointmentPending(false); setConflict(""); setCheckIssue(false);
-    setAppointmentFormOpen(false);
+    setAppointmentFormOpen(false); setSendAppointmentToCalendar(false);
     setPendingAppointmentDiscard(false);
     setAppointmentFormMessage("");
     if (quickAppointment) clearQuickAction();
@@ -243,11 +240,11 @@ export default function AgendaScreen() {
   const switchView = (view: AgendaView) => {
     setActiveView(view);
     if (view === "calendar") {
-      setTaskFormOpen(false);
+      setTaskFormOpen(false); setSendTaskToCalendar(false);
       setPendingTaskDiscard(false);
       clearQuickAction();
     } else {
-      setAppointmentFormOpen(false);
+      setAppointmentFormOpen(false); setSendAppointmentToCalendar(false);
       setPendingAppointmentDiscard(false);
     }
     setNoticeMessage("");
@@ -278,7 +275,7 @@ export default function AgendaScreen() {
       setActiveView("tasks");
       setReturnSource(taskSource); setTaskSource(null);
       setTitle(""); setTaskDate(""); setLink({ matterId: null }); setTaskTime(""); setNotes(""); setEditingTaskId(null); setEditingTaskVersion(null);
-      setTaskFormOpen(false); clearQuickAction();
+      setTaskFormOpen(false); setSendTaskToCalendar(false); clearQuickAction();
       const message = wasEditing ? "Alterações da tarefa salvas." : "Tarefa cadastrada.";
       setNoticeMessage(message);
       if (created && sendTaskToCalendar && calendarConnected && scheduledOn) {

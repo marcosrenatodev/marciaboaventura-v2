@@ -319,6 +319,10 @@ export default function MattersScreen() {
         value={caseNumber} onChangeText={(value) => { setCaseNumber(numberKind === "cnj" ? formatCnjCaseNumber(value) : value); setCaseIssue(""); }}
         editable={!savingCase} maxLength={80} style={[styles.input, invalidCnjNumber && { borderColor: colors.error }]} />
       {invalidCnjNumber ? <Text accessibilityLiveRegion="assertive" style={[styles.small, { color: colors.error }]}>O dígito verificador não confere. Revise os 20 dígitos antes de salvar.</Text> : null}
+      {api.canManageCourtAssignments ? <CourtCaseAssignmentPicker members={api.officeMembers}
+        value={caseAssignmentDraft ?? suggestedCaseAssignment} onChange={setCaseAssignmentDraft}
+        disabled={savingCase || savingCaseClient} loading={api.loading && !api.sessionInfo} issue={api.issue}
+        onRetry={() => void api.refresh()} /> : null}
       <Text style={styles.inputLabel}>Identificação curta <Text style={styles.small}>(opcional)</Text></Text>
       <AccessibleTextInput accessibilityLabel="Identificação curta, opcional" placeholder="Ex.: Revisional · Ana Paula" placeholderTextColor={colors.muted}
         value={caseLabel} onChangeText={(value) => { setCaseLabel(value); setCaseIssue(""); }} editable={!savingCase} maxLength={160} style={styles.input} />
@@ -374,10 +378,6 @@ export default function MattersScreen() {
         }} />
       {api.matters.filter((matter) => matter.status !== "archived").length === 0 && !api.loading ? <Text style={styles.small}>Cadastre um assunto acima para vinculá-lo aqui.</Text> : null}
       </View>
-      {api.canManageCourtAssignments ? <CourtCaseAssignmentPicker members={api.officeMembers}
-        value={caseAssignmentDraft ?? suggestedCaseAssignment} onChange={setCaseAssignmentDraft}
-        disabled={savingCase || savingCaseClient} loading={api.loading && !api.sessionInfo} issue={api.issue}
-        onRetry={() => void api.refresh()} /> : null}
       </View>
       </View>
       {caseIssue ? <Text accessibilityLiveRegion="assertive" role={Platform.OS === "web" ? "alert" : undefined} style={styles.error}>{caseIssue}</Text> : null}
