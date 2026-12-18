@@ -1,3 +1,4 @@
+import { PermanentDeleteAction } from "@/components/PermanentDeleteAction";
 import { useOfficeSearch, type OfficeMatch } from "@/use-office-search";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { RecordDocuments } from "@/components/RecordDocuments";
@@ -24,7 +25,7 @@ import { ActionButton, Card, ChoiceButton, Heading, Screen } from "@/components/
 import { matters } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData } from "@/work-api";
-import { bodyFont, colors, headingFont, radii, shadows, space, styles } from "@/theme";
+import { bodyFont, colors, desktopWidth, headingFont, radii, shadows, space, styles } from "@/theme";
 import { useLinkSearch } from "@/use-link-search";
 import { normalizeWorkspaceSearch } from "@/search";
 import { todayInSaoPaulo } from "@/financial-projection";
@@ -289,7 +290,11 @@ export default function MattersScreen() {
         <ActionButton label="Cancelar" secondary disabled={saving} onPress={() => setConfirmDiscardMatter(true)} />
         <ActionButton label={saving ? "Salvando…" : editingMatterId ? "Salvar alterações do assunto" : "Cadastrar assunto"} disabled={saving} onPress={saveMatter} />
       </View>;
+    const wideCaseForm = width >= desktopWidth;
     const caseForm = isCaseFormOpen ? <View testID="court-case-form" style={styles.stack}>
+      <View style={wideCaseForm ? styles.formColumns : styles.stack}>
+      <View style={[styles.formSection, wideCaseForm && styles.flexible]}>
+      <Heading compact>Identificação do processo</Heading>
       <CourtPicker courtName={courtName} jurisdiction={jurisdiction} triggerRef={courtPickerTrigger} disabled={savingCase}
         onPendingChange={setCourtSelectionPending} onSelect={(name, region) => {
         setCourtName(name);
@@ -317,6 +322,20 @@ export default function MattersScreen() {
       <Text style={styles.inputLabel}>Identificação curta <Text style={styles.small}>(opcional)</Text></Text>
       <AccessibleTextInput accessibilityLabel="Identificação curta, opcional" placeholder="Ex.: Revisional · Ana Paula" placeholderTextColor={colors.muted}
         value={caseLabel} onChangeText={(value) => { setCaseLabel(value); setCaseIssue(""); }} editable={!savingCase} maxLength={160} style={styles.input} />
+      </View>
+      <View style={[styles.stack, wideCaseForm && styles.flexible]}>
+      <View style={styles.formSection}>
+      <Heading compact>Cliente e assunto</Heading>
+      <ClientPicker testID="court-case-client-picker" label="Cliente (opcional)" emptyLabel="Sem cliente vinculado"
+        selectedId={selectedCaseClientId} options={api.clients.filter((client) => client.status !== "archived" || client.id === selectedCaseClientId)
+          .map((client) => ({ id: client.id, label: client.displayName, detail: client.status === "archived" ? "Cliente arquivado · vínculo existente" : undefined }))}
+        actionLabel="Cadastrar cliente" onAction={() => { setCreatingCaseClient(true); setCaseClientIssue(""); setCaseClientMessage(""); }}
+        disabled={savingCase || savingCaseClient || Boolean(api.matters.find((matter) => matter.id === selectedMatterId)?.client?.id)}
+        onSelect={(id) => {
+          setSelectedCaseClientId(id);
+          if (id && api.matters.find((matter) => matter.id === selectedMatterId)?.client?.id !== id) setSelectedMatterId(null);
+          setCaseIssue(""); setCaseClientMessage("");
+        }} />
       {!editingCaseId && numberKind === "cnj" && isValidCnjCaseNumber(caseNumber)
         && !api.matters.find((matter) => matter.id === selectedMatterId)?.client ? (
         <DjenRecipientPicker key={caseNumber} caseNumber={caseNumber} disabled={savingCase || savingCaseClient}
@@ -329,16 +348,6 @@ export default function MattersScreen() {
             setCaseClientMessage("");
           }} />
       ) : null}
-      <ClientPicker testID="court-case-client-picker" label="Cliente (opcional)" emptyLabel="Sem cliente vinculado"
-        selectedId={selectedCaseClientId} options={api.clients.filter((client) => client.status !== "archived" || client.id === selectedCaseClientId)
-          .map((client) => ({ id: client.id, label: client.displayName, detail: client.status === "archived" ? "Cliente arquivado · vínculo existente" : undefined }))}
-        actionLabel="Cadastrar cliente" onAction={() => { setCreatingCaseClient(true); setCaseClientIssue(""); setCaseClientMessage(""); }}
-        disabled={savingCase || savingCaseClient || Boolean(api.matters.find((matter) => matter.id === selectedMatterId)?.client?.id)}
-        onSelect={(id) => {
-          setSelectedCaseClientId(id);
-          if (id && api.matters.find((matter) => matter.id === selectedMatterId)?.client?.id !== id) setSelectedMatterId(null);
-          setCaseIssue(""); setCaseClientMessage("");
-        }} />
       {creatingCaseClient ? <Card><View style={styles.stack} testID="court-case-new-client-form">
         <Text style={styles.inputLabel}>Novo cliente</Text>
         <AccessibleTextInput testID="court-case-new-client-name" accessibilityLabel="Nome do novo cliente" placeholder="Nome do cliente"
@@ -364,10 +373,13 @@ export default function MattersScreen() {
           setCaseIssue("");
         }} />
       {api.matters.filter((matter) => matter.status !== "archived").length === 0 && !api.loading ? <Text style={styles.small}>Cadastre um assunto acima para vinculá-lo aqui.</Text> : null}
+      </View>
       {api.canManageCourtAssignments ? <CourtCaseAssignmentPicker members={api.officeMembers}
         value={caseAssignmentDraft ?? suggestedCaseAssignment} onChange={setCaseAssignmentDraft}
         disabled={savingCase || savingCaseClient} loading={api.loading && !api.sessionInfo} issue={api.issue}
         onRetry={() => void api.refresh()} /> : null}
+      </View>
+      </View>
       {caseIssue ? <Text accessibilityLiveRegion="assertive" role={Platform.OS === "web" ? "alert" : undefined} style={styles.error}>{caseIssue}</Text> : null}
       {confirmDiscardCase ? <View style={styles.tight}>
         <Text accessibilityLiveRegion="assertive" style={styles.small}>{editingCaseId
@@ -405,25 +417,32 @@ export default function MattersScreen() {
         if (view !== "courtCases") { clearQuickAction(); setOabSearchOpen(false); }
         setProcessesView(view);
       }} />
-      {isCaseView ? <RelationPicker fixed testID="court-case-scope-picker" label="Visão dos processos"
+      {isCaseView && !oabSearchOpen ? <RelationPicker fixed testID="court-case-scope-picker" label="Visão dos processos"
         emptyLabel={api.courtCaseScope === "working" ? "Processos em que trabalho" : api.courtCaseScope === "all" ? "Todos do escritório" : "Meus processos"}
         selectedId={api.courtCaseScope} options={[
           { id: "mine", label: "Meus processos", detail: "Responsável principal atual" },
           { id: "working", label: "Processos em que trabalho", detail: "Responsável ou colaboradora" },
           { id: "all", label: "Todos do escritório", detail: "Inclui processos ainda sem atribuição" },
         ]} onSelect={(scope) => setCaseScope(scope === "working" || scope === "all" ? scope : "mine")} /> : null}
-      {isCaseView && (courtCaseScopeIssue || api.courtCasesIssue) ? <View style={styles.tight}>
+      {isCaseView && !oabSearchOpen && (courtCaseScopeIssue || api.courtCasesIssue) ? <View style={styles.tight}>
         <Text accessibilityLiveRegion="assertive" style={styles.error}>{courtCaseScopeIssue || api.courtCasesIssue}</Text>
         <ActionButton label="Tentar carregar esta visão" secondary onPress={() => setCaseScope(api.courtCaseScope)} />
       </View> : null}
       {!isClientView ? <View style={[processStyles.collectionSummary, compactCollection && processStyles.collectionSummaryMobile]}>
-        <Text accessibilityLiveRegion="polite" style={styles.small}>{api.sessionInfo ? `${(isCaseView ? filteredCases.length : filteredApi.length) + extra.length} ${titleLabel.toLocaleLowerCase("pt-BR")}` : ""}</Text>
+        <Text accessibilityLiveRegion="polite" style={styles.small}>{!oabSearchOpen && api.sessionInfo ? `${(isCaseView ? filteredCases.length : filteredApi.length) + extra.length} ${titleLabel.toLocaleLowerCase("pt-BR")}` : ""}</Text>
         <View style={[styles.actionRow, compactCollection && processStyles.collectionActionsMobile]}>
           {isCaseView && !isCaseFormOpen && api.sessionInfo?.tenant.role === "owner" ? (
-            <ActionButton label={oabSearchOpen ? "Fechar busca por OAB" : "Encontrar processos por OAB"} icon="search-outline"
-              expanded={oabSearchOpen} secondary compact onPress={() => setOabSearchOpen(!oabSearchOpen)} />
+            <ActionButton label={oabSearchOpen ? "Voltar aos processos" : "Buscar processos por OAB"}
+              icon={oabSearchOpen ? "arrow-back-outline" : "search-outline"}
+              expanded={oabSearchOpen} secondary compact onPress={() => {
+                setOabSearchOpen(!oabSearchOpen);
+                setFormNavigationVersion((version) => version + 1);
+              }} />
           ) : null}
-          {headerAction}
+          {!oabSearchOpen && isCaseView && !isCaseFormOpen ? <ActionButton
+            label={api.courtCaseScope === "mine" ? "Ver todos os processos" : "Ver meus processos"}
+            secondary compact onPress={() => setCaseScope(api.courtCaseScope === "mine" ? "all" : "mine")} /> : null}
+          {!oabSearchOpen ? headerAction : null}
         </View>
       </View> : null}
       {isClientView ? <TourAnchor id="cases.return-to-matters">
@@ -442,9 +461,9 @@ export default function MattersScreen() {
           extraCount={isClientView ? extra.length : 0} remoteWaiting={remoteWaiting} results={isClientView ? remoteResults : null} visible={isClientView} api={api} query={searchQueries.clients} onQueryChange={(value) => setSearchQuery("clients", value)}
           statusFilter={collectionStatus.clients} onStatusFilterChange={(value) => setCollectionStatus((current) => ({ ...current, clients: value }))} />
       </View>
-      {!isClientView && isCaseView && caseMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{caseMessage}</Text> : null}
+      {!isClientView && isCaseView && !oabSearchOpen && caseMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{caseMessage}</Text> : null}
       {!isClientView && !isCaseView && matterMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{matterMessage}</Text> : null}
-      {!isClientView ? <BrowseToolbar query={query} onQueryChange={updateQuery}
+      {!isClientView && (!isCaseView || !oabSearchOpen) ? <BrowseToolbar query={query} onQueryChange={updateQuery}
         label={isCaseView ? "Buscar processos cadastrados" : "Buscar assuntos cadastrados"}
         clearLabel={isCaseView ? "Limpar busca de processos" : "Limpar busca de assuntos"}
         placeholder={isCaseView ? "Buscar por número, nome, tribunal ou assunto" : "Buscar por nome ou cliente"}>
@@ -454,9 +473,11 @@ export default function MattersScreen() {
           archivedCount={(isCaseView ? api.courtCases : api.matters).filter((item) => item.status === "archived").length}
           onSelect={(status) => setCollectionStatus((current) => ({ ...current, [isCaseView ? "courtCases" : "matters"]: status }))} />
       </BrowseToolbar> : null}
-      {!isClientView ? remoteResults : null}
-      {isCaseView && oabSearchOpen ? <View style={isCaseFormOpen ? { display: "none" } : undefined}>
-        <DjenDiscoveryPanel search={api.discoverCourtCases} selectionBlocked={hasCaseDraft}
+      {!isClientView && (!isCaseView || !oabSearchOpen) ? remoteResults : null}
+      {isCaseView && api.sessionInfo?.tenant.role === "owner" ? <View style={oabSearchOpen && !isCaseFormOpen ? undefined : { display: "none" }}>
+        <DjenDiscoveryPanel key={JSON.stringify([api.sessionInfo.tenant.id, loggedInUserId, api.sessionInfo.professionalOab])}
+          search={api.discoverCourtCases} visible={oabSearchOpen && !isCaseFormOpen}
+          draftCaseNumber={hasCaseDraft && numberKind === "cnj" && caseNumber.trim() ? caseNumber : null}
           profileOab={api.sessionInfo?.professionalOab ?? null} onOpenProfile={() => {
             setOabSearchOpen(false);
             router.push("/seguranca");
@@ -466,14 +487,14 @@ export default function MattersScreen() {
           loadPending={api.loadCourtCaseDiscoveries} resolve={api.resolveCourtCaseDiscovery} dismiss={api.dismissCourtCaseDiscovery}
           />
       </View> : null}
-      {isCaseView ? <FormDrawer visible={isCaseFormOpen} title={editingCaseId ? "Editar processo" : "Novo processo"} testID="court-case-dialog"
+      {isCaseView ? <FormDrawer size="wide" visible={isCaseFormOpen} title={editingCaseId ? "Editar processo" : "Novo processo"} testID="court-case-dialog"
         waitStatus={savingCase && !editingCaseId ? { title: "Cadastrando processo…", detail: "Aguarde a confirmação antes de fechar." } : undefined}
         returnFocusRef={caseFormTrigger} initialFocusRef={courtPickerTrigger} onClose={() => {
           if (savingCase || savingCaseClient) return;
           setCaseFormOpen(false); setCourtSelectionPending(false); setConfirmDiscardCase(false); clearQuickAction();
         }}
         footer={isCaseFormOpen ? caseFormFooter : undefined}>{caseForm}</FormDrawer> : null}
-      {!isClientView && !isCaseView ? <FormDrawer visible={matterFormOpen} title={editingMatterId ? "Editar assunto" : "Novo assunto"} testID="matter-dialog"
+      {!isClientView && !isCaseView ? <FormDrawer size="compact" visible={matterFormOpen} title={editingMatterId ? "Editar assunto" : "Novo assunto"} testID="matter-dialog"
         initialFocusRef={matterNameInput} returnFocusRef={matterFormTrigger}
         onClose={() => { setMatterFormOpen(false); setConfirmDiscardMatter(false); }} footer={matterFormOpen ? matterFormFooter : undefined}>
         {matterFormOpen ? <View testID="matter-form"><Card>
@@ -493,18 +514,21 @@ export default function MattersScreen() {
         </View> : null}
       </Card></View> : null}
       </FormDrawer> : null}
-      {initialWorkspaceLoad ? <SkeletonGroup label={"Carregando " + titleLabel.toLocaleLowerCase("pt-BR")} testID="process-collection-skeleton">
+      {!oabSearchOpen && initialWorkspaceLoad ? <SkeletonGroup label={"Carregando " + titleLabel.toLocaleLowerCase("pt-BR")} testID="process-collection-skeleton">
         {[0, 1, 2].map((item) => <View key={item} style={styles.card}>
           <Skeleton width="46%" height={20} />
           <SkeletonLines count={2} />
         </View>)}
       </SkeletonGroup> : null}
-      {!isClientView ? <ApiStatus loading={api.loading && hasLoadedWorkspace} issue={api.issue} empty={false} emptyText="" onRetry={() => void api.refresh()} /> : null}
-      {isCaseView && api.courtCasesLoading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando processos desta visão…</Text> : null}
-      {isCaseView && hasLoadedWorkspace && !api.courtCasesLoading && !api.courtCasesIssue && !remoteWaiting && filteredCases.length === 0 ? <Card><Heading>Sem processos</Heading><Text style={styles.text}>{query
+      {!oabSearchOpen && !isClientView ? <ApiStatus loading={api.loading && hasLoadedWorkspace} issue={api.issue} empty={false} emptyText="" onRetry={() => void api.refresh()} /> : null}
+      {isCaseView && !oabSearchOpen && api.courtCasesLoading ? <Text accessibilityLiveRegion="polite" style={styles.small}>Carregando processos desta visão…</Text> : null}
+      {isCaseView && !oabSearchOpen && hasLoadedWorkspace && !api.courtCasesLoading && !api.courtCasesIssue && !remoteWaiting && filteredCases.length === 0 ? <Card><Heading>Sem processos</Heading><Text style={styles.text}>{query
         ? "Nenhum processo corresponde à busca."
-        : "Ainda não há processos cadastrados."}</Text></Card> : null}
-      {!isClientView && !isCaseView && hasLoadedWorkspace && !remoteWaiting && filteredApi.length === 0 ? <Card><Heading>Sem assuntos</Heading><Text style={styles.text}>{query ? "Nenhum assunto corresponde à busca." : "Ainda não há assuntos cadastrados."}</Text></Card> : null}
+        : api.courtCaseScope === "mine" ? "Nenhum processo atribuído a você como responsável principal."
+          : api.courtCaseScope === "working" ? "Nenhum processo em que você seja responsável ou colaboradora."
+            : collectionStatus.courtCases === "archived" ? "Nenhum processo arquivado."
+              : "Nenhum processo ativo."}</Text></Card> : null}
+      {!oabSearchOpen && !isClientView && !isCaseView && hasLoadedWorkspace && !remoteWaiting && filteredApi.length === 0 ? <Card><Heading>Sem assuntos</Heading><Text style={styles.text}>{query ? "Nenhum assunto corresponde à busca." : "Ainda não há assuntos cadastrados."}</Text></Card> : null}
       {!isClientView && !isCaseView && api.sessionInfo && filteredApi.map((matter) => <Card key={matter.id} style={processStyles.listCard}>
         <View style={[processStyles.collectionCardRow, compactCollection && processStyles.collectionCardRowMobile]}>
           <View style={processStyles.caseIcon}><Ionicons accessible={false} name="briefcase-outline" size={18} color={colors.wine} /></View>
@@ -544,7 +568,7 @@ export default function MattersScreen() {
           <ActionButton label="Cancelar arquivamento do assunto" secondary disabled={statusSaving} onPress={() => setPendingArchive(null)} />
         </View> : null}
       </Card>)}
-      {isCaseView && api.sessionInfo && filteredCases.map((courtCase) => {
+      {isCaseView && !oabSearchOpen && api.sessionInfo && filteredCases.map((courtCase) => {
         const linkedMatter = api.matters.find((matter) => matter.id === courtCase.matterId);
         const caseTitle = courtCase.label || courtCase.caseNumber || courtCase.courtName;
         const court = findCourtRegistration(courtCase.courtName);
@@ -591,6 +615,10 @@ export default function MattersScreen() {
             : <CompactRowAction icon="archive-outline" label={`Arquivar processo: ${courtCase.label || courtCase.courtName}`} disabled={statusSaving} onPress={() => { setPendingArchive({ entity: "court-case", id: courtCase.id }); setStatusMessage(""); }} />}
             </View>
           </View>
+          {courtCase.status === "archived" && api.sessionInfo?.tenant.role === "owner" ? <PermanentDeleteAction
+            kind="processo" name={caseTitle} version={courtCase.updatedAt}
+            remove={(version) => api.permanentlyDeleteRecord("court-cases", courtCase.id, version)}
+            onDeleted={() => setStatusMessage("Processo excluído definitivamente.")} /> : null}
           {pendingArchive?.entity === "court-case" && pendingArchive.id === courtCase.id ? <View style={styles.tight}>
             <Text accessibilityLiveRegion="polite" style={styles.small}>O processo ficará arquivado e continuará disponível no histórico. Confirma?</Text>
             <ActionButton label={`Confirmar arquivamento do processo: ${courtCase.label || courtCase.courtName}`} disabled={statusSaving} onPress={() => {
@@ -602,13 +630,13 @@ export default function MattersScreen() {
           </View> : null}
         </Card>;
       })}
-      {isCaseView && api.sessionInfo && api.courtCasesNextCursor && !normalizedQuery ? <Card>
+      {isCaseView && !oabSearchOpen && api.sessionInfo && api.courtCasesNextCursor && !normalizedQuery ? <Card>
         <Text style={styles.small}>Você carregou {api.courtCases.length} processos. Há mais registros nesta lista.</Text>
         {api.courtCasesIssue ? <Text accessibilityLiveRegion="assertive" style={styles.small}>{api.courtCasesIssue}</Text> : null}
         <ActionButton label={api.courtCasesLoading ? "Carregando processos…" : api.courtCasesIssue ? "Tentar carregar mais processos" : "Carregar mais processos"}
           secondary disabled={api.courtCasesLoading} onPress={() => void api.loadMoreCourtCases()} />
       </Card> : null}
-      {!isClientView && statusMessage ? <Text accessibilityLiveRegion="polite" style={styles.small}>{statusMessage}</Text> : null}
+      {!oabSearchOpen && !isClientView && statusMessage ? <Text accessibilityLiveRegion="polite" style={styles.small}>{statusMessage}</Text> : null}
     </Screen>;
   }
   const filtered = matters.filter((matter) => normalizeWorkspaceSearch(`${matter.title} ${matter.label}`).includes(normalizeWorkspaceSearch(query)));

@@ -9,6 +9,7 @@
   },
   "scripts": {
     "dev": "vite --port 3000",
+    "dev:escritorio": "pnpm --filter @marcia/api db:migrate:local && pnpm --filter @marcia/api --filter @marcia/mobile --parallel run dev",
     "build": "vite build",
     "build:dev": "vite build --mode development",
     "lint": "eslint .",

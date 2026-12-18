@@ -266,7 +266,9 @@ export function CourtCaseTimeline({ api, courtCase, children, originTaskId, pend
       onPress={() => setDeadlineOpen(true)} /> : null}
     <View style={timelineStyles.actions}>
       {!focused && owner && active && validNumber && (canQueryPublications || canQueryMovements) ? <ActionButton
-        label="Atualizar processo" accessibilityHint="Consulta as fontes habilitadas usando o número CNJ deste processo."
+        label={canQueryPublications && canQueryMovements ? "Consultar DJEN e DataJud"
+          : canQueryPublications ? "Buscar publicações no DJEN" : "Buscar andamentos no DataJud"}
+        accessibilityHint="Consulta publicações no DJEN e/ou andamentos no DataJud para este processo salvo."
         disabled={Boolean(busy)} onPress={() => void sync()} /> : null}
       {!focused && active ? <ActionButton label={showNote ? "Recolher anotação" : "Nova anotação"} secondary expanded={showNote}
         disabled={Boolean(busy)} onPress={() => setShowNote(!showNote)} /> : null}

@@ -3,7 +3,6 @@ import { Text, View } from "react-native";
 import { DjenDiscoveryPageLimit, type DjenRecipientSchema } from "@marcia/contracts";
 import type { z } from "zod";
 import { ActionButton } from "@/components/Ui";
-import { RelationPicker } from "@/components/RelationPicker";
 import { styles } from "@/theme";
 import { useWorkData, type ClientItem } from "@/work-api";
 
@@ -13,6 +12,29 @@ function nameKey(name: string) {
   return name.normalize("NFC").trim().replace(/\s+/g, " ").toLocaleLowerCase("pt-BR");
 }
 
+const nameParticles = new Set(["a", "as", "da", "das", "de", "do", "dos", "e", "em", "na", "nas", "no", "nos"]);
+const nameAcronyms = new Set(["CEF", "CNJ", "EPP", "INSS", "LTDA", "ME", "OAB", "STF", "STJ", "TJPR", "TJRS", "TJSC", "TRF4"]);
+
+export function formatDjenRecipientName(name: string) {
+  const compact = name.normalize("NFC").trim().replace(/\s+/g, " ");
+  const letters = compact.replace(/[^\p{L}]/gu, "");
+  if (!letters || (letters !== letters.toLocaleUpperCase("pt-BR") && letters !== letters.toLocaleLowerCase("pt-BR"))) {
+    return compact;
+  }
+  let wordIndex = 0;
+  return compact.split(/([\s'’\-])/u).map((part) => {
+    if (!part || /^[\s'’\-]$/u.test(part)) return part;
+    wordIndex += 1;
+    if (/[./\d]/u.test(part)) return part;
+    const upper = part.toLocaleUpperCase("pt-BR");
+    if (nameAcronyms.has(upper)) return upper;
+    const lower = part.toLocaleLowerCase("pt-BR");
+    if (wordIndex > 1 && nameParticles.has(lower)) return lower;
+    const [first = "", ...rest] = Array.from(lower);
+    return first.toLocaleUpperCase("pt-BR") + rest.join("");
+  }).join("");
+}
+
 export function matchDjenClient(clients: ClientItem[], name: string) {
   const matches = clients.filter((client) => client.status === "active" && nameKey(client.displayName) === nameKey(name));
   return matches.length === 1 ? matches[0] : undefined;
@@ -20,9 +42,39 @@ export function matchDjenClient(clients: ClientItem[], name: string) {
 
 const poleLabels: Record<string, string> = { A: "Polo ativo", P: "Polo passivo", T: "Terceiro" };
 
-export function DjenRecipientPicker({ caseNumber, initialRecipients = [], disabled, onSelect }: {
+export function groupDjenRecipients(recipients: DjenRecipient[]) {
+  const options = new Map<string, { name: string; poles: Set<string> }>();
+  for (const item of recipients) {
+    const key = nameKey(item.name);
+    const option = options.get(key) ?? { name: item.name, poles: new Set<string>() };
+    if (item.pole) option.poles.add(poleLabels[item.pole] ?? `Polo ${item.pole}`);
+    options.set(key, option);
+  }
+  return [...options].map(([key, item]) => ({
+    key,
+    name: item.name,
+    displayName: formatDjenRecipientName(item.name),
+    poles: [...item.poles],
+  }));
+}
+
+export function DjenRecipientSuggestions({ recipients, disabled, onSelect }: {
+  recipients: DjenRecipient[];
+  disabled: boolean;
+  onSelect: (name: string) => void;
+}) {
+  const options = groupDjenRecipients(recipients);
+  if (!options.length) return null;
+  return <View style={styles.tight} testID="djen-recipient-picker">
+    <Text style={styles.inputLabel}>Sugestões de destinatários do DJEN</Text>
+    <Text style={styles.small}>Selecione um nome apenas se você representa essa pessoa.</Text>
+    {options.map((item) => <ActionButton key={item.key} compact secondary
+      label={[item.displayName, ...item.poles].join(" · ")} disabled={disabled} onPress={() => onSelect(item.displayName)} />)}
+  </View>;
+}
+
+export function DjenRecipientPicker({ caseNumber, disabled, onSelect }: {
   caseNumber: string;
-  initialRecipients?: DjenRecipient[];
   disabled: boolean;
   onSelect: (name: string) => void;
 }) {
@@ -33,13 +85,6 @@ export function DjenRecipientPicker({ caseNumber, initialRecipients = [], disabl
   const [hasMore, setHasMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState("");
-  const options = new Map<string, { name: string; poles: Set<string> }>();
-  for (const item of [...initialRecipients, ...recipients]) {
-    const key = nameKey(item.name);
-    const option = options.get(key) ?? { name: item.name, poles: new Set<string>() };
-    if (item.pole) option.poles.add(poleLabels[item.pole] ?? `Polo ${item.pole}`);
-    options.set(key, option);
-  }
 
   async function lookup() {
     if (inFlight.current || disabled) return;
@@ -59,18 +104,11 @@ export function DjenRecipientPicker({ caseNumber, initialRecipients = [], disabl
   }
 
   return <View style={styles.tight}>
-    {options.size ? <RelationPicker inline testID="djen-recipient-picker" label="Destinatários no DJEN"
-      emptyLabel="Escolher um nome como cliente" selectedId={null} disabled={disabled}
-      options={[...options.entries()].map(([id, item]) => ({ id, label: item.name, detail: [...item.poles].join(" · ") || undefined }))}
-      onSelect={(id) => {
-        const option = id ? options.get(id) : undefined;
-        if (option) onSelect(option.name);
-      }} /> : null}
+    <DjenRecipientSuggestions recipients={recipients} disabled={disabled || busy} onSelect={onSelect} />
     {page === 0 || (hasMore && page < DjenDiscoveryPageLimit) ? <ActionButton secondary compact
-      label={busy ? "Consultando DJEN…" : options.size ? "Buscar mais destinatários no DJEN" : "Buscar destinatários no DJEN"}
+      label={busy ? "Consultando DJEN…" : recipients.length ? "Buscar mais destinatários no DJEN" : "Buscar destinatários no DJEN"}
       disabled={disabled || busy} onPress={() => void lookup()} /> : null}
-    {options.size ? <Text style={styles.small}>Confira quem você representa antes de salvar. A lista pode incluir outras partes.</Text> : null}
-    {page > 0 && !options.size ? <Text accessibilityLiveRegion="polite" style={styles.small}>Nenhum destinatário com nome disponível nas publicações consultadas.</Text> : null}
+    {page > 0 && !recipients.length ? <Text accessibilityLiveRegion="polite" style={styles.small}>Nenhum destinatário com nome disponível nas publicações consultadas.</Text> : null}
     {hasMore && page === DjenDiscoveryPageLimit ? <Text style={styles.small}>Limite de páginas atingido. Confira as demais publicações no DJEN.</Text> : null}
     {issue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text> : null}
   </View>;

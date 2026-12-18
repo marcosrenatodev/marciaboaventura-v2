@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type Dispatch, type SetStateAction, type PropsWithChildren } from "react";
 import { useRouter } from "expo-router";
-import { useWorkData, type CourtCaseItem, type TaskItem } from "@/work-api";
+import type { CourtCaseItem, TaskItem } from "@/work-api";
 import { useAuth } from "@/auth";
 
 export type ProcessesScreenView = "matters" | "courtCases" | "clients";
@@ -43,8 +43,7 @@ const WorkspaceSearchNavigationContext = createContext<WorkspaceSearchNavigation
 
 export function WorkspaceSearchNavigationProvider({ children }: PropsWithChildren) {
   const { demoMode, session } = useAuth();
-  const { sessionInfo } = useWorkData();
-  const identity = demoMode ? "mode:demo" : session?.user.id ? `account:${session.session.id}:${sessionInfo?.tenant.id ?? ""}` : "mode:signed-out";
+  const identity = demoMode ? "mode:demo" : session?.user.id ? `account:${session.session.id}` : "mode:signed-out";
 
   return <WorkspaceSearchNavigationState key={identity ?? "anonymous"}>{children}</WorkspaceSearchNavigationState>;
 }

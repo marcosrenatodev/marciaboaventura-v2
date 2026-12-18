@@ -191,14 +191,15 @@ type WorkContextValue = {
   setMatterStatus: (id: string, status: "active" | "archived", expectedUpdatedAt: string) => Promise<void>;
   createClient: (input: Pick<ClientItem, "displayName" | "email" | "phone">) => Promise<ClientItem | null>;
   updateClient: (id: string, input: Pick<ClientItem, "displayName" | "email" | "phone">, expectedUpdatedAt: string) => Promise<void>;
+  permanentlyDeleteRecord: (resource: DeletableResource, id: string, expectedUpdatedAt: string) => Promise<void>;
   setClientStatus: (id: string, status: "active" | "archived", expectedUpdatedAt: string) => Promise<void>;
   createCourtCase: (input: Pick<CourtCaseItem, "matterId" | "clientId" | "courtName" | "jurisdiction" | "caseNumber" | "label"> & { assignment?: Pick<CourtCaseAssignmentsUpdate, "leadUserId" | "collaboratorUserIds"> }) => Promise<void>;
   updateCourtCase: (id: string, input: Pick<CourtCaseItem, "matterId" | "clientId" | "courtName" | "jurisdiction" | "caseNumber" | "label">, expectedUpdatedAt: string) => Promise<void>;
   setCourtCaseStatus: (id: string, status: "active" | "archived", expectedUpdatedAt: string) => Promise<void>;
-  createTask: (input: z.infer<typeof TaskCreateSchema>) => Promise<void>;
+  createTask: (input: z.infer<typeof TaskCreateSchema>) => Promise<{ id: string } | undefined>;
   updateTask: (id: string, input: z.infer<typeof TaskUpdateSchema>) => Promise<void>;
   setTaskStatus: (id: string, status: "todo" | "in_progress" | "done", expectedUpdatedAt: string) => Promise<void>;
-  createAppointment: (input: AppointmentInput) => Promise<void>;
+  createAppointment: (input: AppointmentInput) => Promise<{ id: string } | undefined>;
   updateAppointment: (id: string, input: AppointmentEdit, expectedUpdatedAt: string) => Promise<void>;
   cancelAppointment: (id: string, expectedUpdatedAt: string) => Promise<void>;
   createFinancialEntry: (entry: Pick<FinancialItem, "description" | "amountCents" | "kind" | "dueOn" | "category"> & Partial<Pick<FinancialItem, "clientId" | "caseId" | "matterId">>) => Promise<void>;
@@ -209,6 +210,7 @@ type WorkContextValue = {
   updateSocialContentDraft: (id: string, input: Pick<SocialContentDraftItem, "platform" | "topic" | "content">, expectedUpdatedAt: string) => Promise<SocialContentDraftItem>;
   loadIntegrationSettings: () => Promise<IntegrationSettings>;
   loadCourtJobsOverview: () => Promise<z.infer<typeof CourtJobsOverviewSchema>>;
+  googleCalendarRequest: <T>(action?: "connect" | "disconnect" | "events", body?: unknown) => Promise<T>;
   loadMcpPendingActions: () => Promise<McpPendingAction[]>;
   decideMcpPendingAction: (proposalId: string, decision: "approve" | "deny" | "revoke") => Promise<void>;
   saveCourtPollingSettings: (settings: z.infer<typeof CourtPollingSettingsUpdateSchema>) => Promise<CourtPollingSettings>;
@@ -241,11 +243,13 @@ type WorkContextValue = {
   exportOfficeData: () => Promise<string>;
 };
 
+type DeletableResource = "clients" | "court-cases" | "financial-entries";
+
 const WorkContext = createContext<WorkContextValue | null>(null);
 const requestInit = { credentials: "include" as const, headers: { Accept: "application/json" } };
 
 export class WorkApiError extends Error {
-  constructor(readonly status: number, message: string, readonly code?: string) {
+  constructor(readonly status: number, message: string, readonly code?: string, readonly retryAfterSeconds?: number) {
     super(message);
     this.name = "WorkApiError";
   }
@@ -380,12 +384,21 @@ async function readJsonResponse<T>(path: string, init?: RequestInit): Promise<T>
     if (path === "/api/court-polling-settings" && response.status === 503) {
       throw new WorkApiError(503, "Configure a integração pública DataJud no Worker antes de ativar as consultas automáticas.");
     }
+    if (init?.method === "DELETE" && response.status === 409) {
+      const failure = await response.clone().json().catch(() => null) as { error?: string } | null;
+      if (failure?.error === "record_delete_blocked") {
+        throw new WorkApiError(409, "O registro ainda tem vínculos ou histórico protegido, ou o estado atual não permite a exclusão. Confira a ficha antes de tentar novamente.");
+      }
+    }
     if (path === "/api/court-cases/discover-djen") {
       const failure = await response.json().catch(() => null) as { error?: string; retryAfterSeconds?: number } | null;
       if (failure?.error === "djen_discovery_disabled") throw new WorkApiError(response.status, "A busca por OAB ainda não está liberada neste ambiente. Você pode usar o portal oficial.");
-      if (failure?.error === "djen_discovery_invalid_query") throw new WorkApiError(response.status, "Confira a OAB, a UF e o período de até 31 dias.");
+      if (failure?.error === "djen_discovery_invalid_query") throw new WorkApiError(response.status, "Confira a OAB, a UF e o período de até 1 ano (365 dias).");
       if (failure?.error === "djen_triage_unavailable") throw new WorkApiError(response.status, "O DJEN respondeu, mas não foi possível guardar esta busca na fila. Aguarde antes de consultar novamente e confira a fonte oficial.");
-      if (failure?.error === "djen_rate_limited") throw new WorkApiError(response.status, `A fonte pediu uma pausa. Tente novamente em ${failure.retryAfterSeconds ?? 60} segundos.`);
+      if (failure?.error === "djen_rate_limited") {
+        const seconds = Number.isSafeInteger(failure.retryAfterSeconds) ? Math.max(1, failure.retryAfterSeconds!) : 60;
+        throw new WorkApiError(response.status, `A fonte pediu uma pausa de ${seconds} segundos.`, failure.error, seconds);
+      }
       throw new WorkApiError(response.status, "Não foi possível carregar esta página do DJEN. Confira a fonte oficial ou tente mais tarde.");
     }
     if (path.startsWith("/api/court-case-discoveries")) {
@@ -539,8 +552,8 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
   const [clients, setClients] = useState<ClientItem[]>([]);
   const [matters, setMatters] = useState<MatterItem[]>([]);
   const [courtCases, setCourtCases] = useState<z.infer<typeof CourtCaseSchema>[]>([]);
-  const [courtCaseScope, setCourtCaseScopeState] = useState<CourtCaseScope>("mine");
-  const courtCaseScopeRef = useRef<CourtCaseScope>("mine");
+  const [courtCaseScope, setCourtCaseScopeState] = useState<CourtCaseScope>("all");
+  const courtCaseScopeRef = useRef<CourtCaseScope>("all");
   const courtCaseListRequestId = useRef(0);
   const [officeMembers, setOfficeMembers] = useState<OfficeMember[]>([]);
   const [courtCasesLoading, setCourtCasesLoading] = useState(false);
@@ -578,7 +591,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     if (!session) {
       setSessionInfo(null); setGuidedTour(null); setGuidedTourReady(false); setGuidedTourScreenIds([]); setGuidedTourScreenProgressReady(false); setClients([]); setMatters([]); setCourtCases([]); setCourtCasesLoading(false); setCourtCasesNextCursor(null); setCourtCasesIssue(null); setTasks([]); setAppointments([]); setFinancialEntries([]); setFinancialEntriesLoading(false); setFinancialEntriesLoadingMore(false); setFinancialEntriesNextCursor(null); setFinancialEntriesIssue(null); setLegalResearches([]); setLegalResearchesLoading(false); setLegalResearchesNextCursor(null); setLegalResearchesStatus("active"); setSocialContentDrafts([]); setIssue(null); setLoading(false);
       financialEntryFilterRef.current = {}; financialEntryListRequestId.current += 1;
-      setCourtCaseScopeState("mine"); courtCaseScopeRef.current = "mine"; setOfficeMembers([]); setHonorariumPlans([]);
+      setCourtCaseScopeState("all"); courtCaseScopeRef.current = "all"; setOfficeMembers([]); setHonorariumPlans([]);
       loadedSessionId.current = undefined;
       requestedSessionId.current = undefined;
       setLoadedSessionKey(undefined);
@@ -941,6 +954,13 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     return result.item;
   }, [session]);
 
+  const googleCalendarRequest = useCallback(async <T,>(action?: "connect" | "disconnect" | "events", body?: unknown) => {
+    const headers = await authCookieHeaders(session);
+    return requestJson<T>("/api/google-calendar" + (action ? "/" + action : ""), action
+      ? { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) }
+      : { headers });
+  }, [session]);
+
   const searchOffice = useCallback(async (input: z.infer<typeof WorkspaceSearchSchema>, signal: AbortSignal) => {
     const scope = captureMutationScope();
     const result = WorkspaceSearchPageSchema.parse(await post("/api/workspace-search", WorkspaceSearchSchema.parse(input), signal));
@@ -1164,6 +1184,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     const item = TaskRecordSchema.parse(await post<unknown>("/api/tasks", input));
     if (!isMutationItemCurrent(item, scope)) return;
     setTasks((items) => upsertRecent(items, item, "createdAt"));
+    return { id: item.id };
   }, [captureMutationScope, isMutationItemCurrent, post]);
   const updateTask = useCallback(async (id: string, input: z.infer<typeof TaskUpdateSchema>) => {
     // A paged edit can originate outside the initial list. The API checks status and expectedUpdatedAt.
@@ -1183,6 +1204,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     const item = AppointmentSchema.parse(await post<unknown>("/api/appointments", { ...input, title: input.title.trim() }));
     if (!isMutationItemCurrent(item, scope)) return;
     setAppointments((items) => upsertRecent(items, item, "createdAt"));
+    return { id: item.id };
   }, [captureMutationScope, isMutationItemCurrent, post]);
   const updateAppointment = useCallback(async (id: string, input: AppointmentEdit, expectedUpdatedAt: string) => {
     const scope = captureMutationScope();
@@ -1292,6 +1314,20 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     setFinancialEntries((items) => matchesFinancialEntryFilter(item, financialEntryFilterRef.current)
       ? upsertRecent(items, item, "createdAt") : items.filter((currentItem) => currentItem.id !== item.id));
   }, [captureMutationScope, financialEntries, isMutationItemCurrent, patchItem]);
+  const permanentlyDeleteRecord = useCallback(async (resource: DeletableResource, id: string, expectedUpdatedAt: string) => {
+    const scope = captureMutationScope();
+    const result = await requestJson<{ deletedId: string }>(`/api/${resource}/${encodeURIComponent(id)}`, {
+      method: "DELETE", headers: { "Content-Type": "application/json", ...await authCookieHeaders(session) },
+      body: JSON.stringify({ expectedUpdatedAt }),
+    });
+    if (!isMutationScopeCurrent(scope) || result.deletedId !== id) throw new Error("Não foi possível confirmar a exclusão nesta sessão.");
+    if (resource === "clients") setClients((items) => items.filter((item) => item.id !== id));
+    if (resource === "court-cases") setCourtCases((items) => items.filter((item) => item.id !== id));
+    if (resource === "financial-entries") {
+      setFinancialEntries((items) => items.filter((item) => item.id !== id));
+      setFinancialRevision((value) => value + 1);
+    }
+  }, [captureMutationScope, isMutationScopeCurrent, session]);
   const setFinancialStatus = useCallback(async (id: string, status: "planned" | "paid" | "cancelled", expectedUpdatedAt: string) => {
     const scope = captureMutationScope();
     const result = await postVersionedAction(`/api/financial-entries/${encodeURIComponent(id)}/status`, { status, expectedUpdatedAt });
@@ -1791,10 +1827,10 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     loadLegalResearches, loadMoreLegalResearches,
     loadSocialDrafts, socialContentDrafts: currentSessionReady ? socialContentDrafts : [],
     loading, issue: currentIssue, refresh,
-    createMatter, updateMatter, setMatterStatus, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus,
+    createMatter, updateMatter, setMatterStatus, permanentlyDeleteRecord, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus,
     createTask, updateTask, setTaskStatus, createAppointment, updateAppointment, cancelAppointment, createFinancialEntry, updateFinancialEntry, setFinancialStatus,
     createLegalResearch, updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft,
-    loadIntegrationSettings, loadCourtJobsOverview, loadMcpPendingActions, decideMcpPendingAction, saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile,
+    loadIntegrationSettings, loadCourtJobsOverview, googleCalendarRequest, loadMcpPendingActions, decideMcpPendingAction, saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile,
     saveIntegrationSettings, clearIntegrationSettings, startIntegrationConnection, disconnectIntegration, lookupDjenRecipients, discoverCourtCases, loadCourtCaseDiscoveries,
     resolveCourtCaseDiscovery, dismissCourtCaseDiscovery, loadCourtPublications,
     loadCourtMovements, syncCourtMovements, syncCourtPublications, saveCourtPublicationDeadline, setCourtPublicationReview, loadCourtCaseNotes,
@@ -1807,9 +1843,9 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     updateHonorariumInstallment, financialEntriesLoading, financialEntriesLoadingMore, financialEntriesNextCursor, financialEntriesIssue,
     loadFinancialEntries, loadMoreFinancialEntries, loadFinancialSummary, legalResearches, legalResearchesLoading, legalResearchesNextCursor,
     loadLegalResearches, loadMoreLegalResearches, loadSocialDrafts, socialContentDrafts, loading, currentIssue, refresh, createMatter, updateMatter, setMatterStatus,
-    createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus, createTask, updateTask, setTaskStatus,
+    permanentlyDeleteRecord, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus, createTask, updateTask, setTaskStatus,
     createAppointment, updateAppointment, cancelAppointment, createFinancialEntry, updateFinancialEntry, setFinancialStatus, createLegalResearch,
-    updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft, loadIntegrationSettings, loadCourtJobsOverview, loadMcpPendingActions, decideMcpPendingAction,
+    updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft, loadIntegrationSettings, loadCourtJobsOverview, googleCalendarRequest, loadMcpPendingActions, decideMcpPendingAction,
     saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile, saveIntegrationSettings, clearIntegrationSettings,
     startIntegrationConnection, disconnectIntegration, lookupDjenRecipients, discoverCourtCases, loadCourtCaseDiscoveries, resolveCourtCaseDiscovery,
     dismissCourtCaseDiscovery, loadCourtPublications, loadCourtMovements, syncCourtMovements,

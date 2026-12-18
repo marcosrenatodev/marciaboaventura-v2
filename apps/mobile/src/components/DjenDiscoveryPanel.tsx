@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
-import { Linking, Platform, Pressable, Text, View, useWindowDimensions, type TextInputInstance } from "react-native";
-import { DjenDiscoveryPageLimit, DjenDiscoveryRequestSchema, DjenDiscoveryResponseSchema } from "@marcia/contracts";
+import { useEffect, useRef, useState } from "react";
+import { Platform, Pressable, Text, View, useWindowDimensions, type TextInputInstance } from "react-native";
+import { DjenDiscoveryPageLimit, DjenDiscoveryPeriodLimitDays, DjenDiscoveryRequestSchema, DjenDiscoveryResponseSchema } from "@marcia/contracts";
 import type { z } from "zod";
-import type { ClientItem, CourtCaseAssignment, CourtCaseDiscovery, CourtCaseDiscoveryResolution, MatterItem, OfficeMember, ProfessionalOab } from "@/work-api";
+import { WorkApiError, type ClientItem, type CourtCaseAssignment, type CourtCaseDiscovery, type CourtCaseDiscoveryResolution, type MatterItem, type OfficeMember, type ProfessionalOab } from "@/work-api";
 import { CourtCaseDiscoveryQueue, type CourtCaseDiscoveryTarget } from "@/components/CourtCaseDiscoveryQueue";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { ActionButton, Card, ChoiceButton, Heading } from "@/components/Ui";
@@ -12,9 +12,8 @@ import { dateInputToIso, isoDateToInput } from "@/zoned-time";
 
 type Query = z.infer<typeof DjenDiscoveryRequestSchema>;
 type Page = z.infer<typeof DjenDiscoveryResponseSchema>;
-type Candidate = Page["items"][number];
+type Candidate = Page["items"][number] & { checkedAt: string };
 type FieldErrors = Partial<Record<"oabNumber" | "oabState" | "startDate" | "endDate", string>>;
-const portal = "https://comunica.pje.jus.br/";
 const states = [
   ["AC", "Acre"], ["AL", "Alagoas"], ["AP", "Amapá"], ["AM", "Amazonas"], ["BA", "Bahia"],
   ["CE", "Ceará"], ["DF", "Distrito Federal"], ["ES", "Espírito Santo"], ["GO", "Goiás"], ["MA", "Maranhão"],
@@ -48,15 +47,16 @@ function validateFields(oabNumber: string, oabState: string, startDate: string, 
   if (!start) errors.startDate = "Informe uma data inicial válida.";
   if (!end) errors.endDate = "Informe uma data final válida.";
   if (start && end && end < start) errors.endDate = "A data final precisa ser igual ou posterior à inicial";
-  if (start && end && end >= start && (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000 + 1 > 31) {
-    errors.endDate = "Escolha um período de até 31 dias";
+  if (start && end && end >= start && (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000 + 1 > DjenDiscoveryPeriodLimitDays) {
+    errors.endDate = "Escolha um período de até 1 ano (365 dias)";
   }
   return errors;
 }
 
-export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpenProfile, clients, matters, officeMembers, currentUserId, loadAssignments, loadPending, resolve, dismiss }: {
+export function DjenDiscoveryPanel({ search, visible, draftCaseNumber, profileOab, onOpenProfile, clients, matters, officeMembers, currentUserId, loadAssignments, loadPending, resolve, dismiss }: {
   search: (query: Query) => Promise<Page>;
-  selectionBlocked: boolean;
+  visible: boolean;
+  draftCaseNumber: string | null;
   profileOab: ProfessionalOab | null;
   onOpenProfile: () => void;
   clients: ClientItem[];
@@ -83,7 +83,13 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
   const [busy, setBusy] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [issue, setIssue] = useState("");
-  const inFlight = useRef(false);
+  const inFlight = useRef<AbortController | null>(null);
+  const [stopped, setStopped] = useState(false);
+  const [cooldownUntil, setCooldownUntil] = useState(0);
+  useEffect(() => {
+    if (!visible) inFlight.current?.abort();
+    return () => inFlight.current?.abort();
+  }, [visible]);
   const { width } = useWindowDimensions();
   const numberInput = useRef<TextInputInstance>(null);
   const stateInput = useRef<TextInputInstance>(null);
@@ -96,7 +102,7 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
     for (const item of page.items) {
       const previous = candidates.get(item.caseNumber);
       const latest = !previous || item.availableOn > previous.availableOn ? item : previous;
-      candidates.set(item.caseNumber, { ...latest, recipients: [...(previous?.recipients ?? []), ...(item.recipients ?? [])] });
+      candidates.set(item.caseNumber, { ...latest, checkedAt: page.checkedAt, recipients: [...(previous?.recipients ?? []), ...(item.recipients ?? [])] });
     }
   }
   const selectedState = states.find(([code]) => code === oabState);
@@ -110,6 +116,9 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
     caseNumber: item.caseNumber,
     tribunalCode: item.tribunalCode,
     availableOn: item.availableOn,
+    checkedAt: item.checkedAt,
+    caseClass: item.caseClass,
+    courtUnit: item.courtUnit,
     status: item.discoveryStatus,
     updatedAt: item.discoveryUpdatedAt,
     existingCaseId: item.existingCaseId,
@@ -148,6 +157,7 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
   }
 
   function choosePeriod(mode: "last30" | "custom") {
+    if (busy) return;
     setPeriodMode(mode);
     if (mode === "last30") {
       setStartDate(isoDateToInput(dateDaysAgo(29)));
@@ -180,25 +190,52 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
       setIssue("Não foi possível validar a consulta. Confira os campos destacados.");
       return;
     }
-    inFlight.current = true;
+    const controller = new AbortController();
+    inFlight.current = controller;
     setBusy(true);
+    setStopped(false);
     setIssue("");
     setFieldErrors({});
+    let nextPage = page;
+    let notBefore = cooldownUntil;
     try {
-      const result = await search(parsed.data);
-      if (result.page !== page) throw new Error("O DJEN não confirmou a página solicitada.");
-      setPages((current) => page === 1 ? [result] : [...current, result]);
-      setFiltersOpen(false);
+      while (!controller.signal.aborted) {
+        const delay = Math.max(0, notBefore - Date.now());
+        if (delay) await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            controller.signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, delay);
+          controller.signal.addEventListener("abort", finish, { once: true });
+        });
+        if (controller.signal.aborted) break;
+        const result = await search({ ...parsed.data, page: nextPage });
+        if (result.page !== nextPage) throw new Error("O DJEN não confirmou a página solicitada.");
+        // A resposta já foi persistida na fila. Preserve-a mesmo se a usuária parar a busca.
+        setPages((current) => result.page === 1 ? [result] : [...current, result]);
+        setFiltersOpen(false);
+        notBefore = Date.now() + 10_500;
+        setCooldownUntil(notBefore);
+        if (!result.hasMore || nextPage === DjenDiscoveryPageLimit) break;
+        nextPage += 1;
+      }
     } catch (error) {
-      setIssue(error instanceof Error ? error.message : "Não foi possível consultar o DJEN.");
+      if (error instanceof WorkApiError && error.retryAfterSeconds) {
+        setCooldownUntil(Date.now() + error.retryAfterSeconds * 1000);
+      }
+      if (!controller.signal.aborted) setIssue(error instanceof Error ? error.message : "Não foi possível consultar o DJEN.");
     } finally {
-      inFlight.current = false;
+      if (controller.signal.aborted) setStopped(true);
+      inFlight.current = null;
       setBusy(false);
     }
   }
 
   return <Card testID="djen-discovery-panel">
-    <Heading>Consultar DJEN por OAB</Heading>
+    <Heading>Buscar processos por OAB</Heading>
+    <Text style={styles.small}>Consulta publicações do DJEN no período e agrupa os resultados por processo.</Text>
     {!latest ? <>
       {!filtersOpen ? <View style={styles.actionRow}>
         <Text style={styles.strong}>{profileOab && oabNumber === profileOab.oabNumber && oabState === profileOab.oabState
@@ -266,7 +303,7 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
               testID="djen-period-custom" onPress={() => choosePeriod("custom")} />
           </View>
         </View>
-        {periodMode === "custom" ? <View style={width < 480 ? styles.stack : discoveryStyles.dateColumns}>
+        {periodMode === "custom" ? <View style={styles.stack}>
           <DateField inputRef={startInput} testID="djen-start-date" label="Data inicial" value={startDate}
             onChangeText={(value) => { setStartDate(value); setPeriodMode("custom"); setFieldErrors((current) => ({ ...current, startDate: undefined, endDate: undefined })); }}
             disabled={busy} error={fieldErrors.startDate} />
@@ -276,7 +313,7 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
         </View>
         : <Text style={styles.small}>{startDate} a {endDate}</Text>}
       </>}
-      <ActionButton testID="djen-search-button" label={busy ? "Consultando…" : "Buscar publicações no DJEN"} disabled={busy}
+      <ActionButton testID="djen-search-button" label={busy ? "Consultando DJEN…" : "Buscar processos no DJEN"} disabled={busy}
         accessibilityHint="Envia o número da OAB, a UF e o período ao DJEN. Entradas inválidas não são consultadas."
         onPress={() => void load(1)} />
     </> : <>
@@ -290,21 +327,23 @@ export function DjenDiscoveryPanel({ search, selectionBlocked, profileOab, onOpe
       {!candidates.size ? <Text style={styles.small}>Nenhum processo elegível nas páginas consultadas.</Text> : null}
       <ActionButton label="Alterar busca por OAB" secondary compact disabled={busy} onPress={() => { setPages([]); setIssue(""); setFiltersOpen(true); }} />
     </>}
+    {busy ? <View style={styles.tight}>
+      <Text accessibilityLiveRegion="polite" style={styles.small}>{latest
+        ? "A busca continua automaticamente, respeitando o intervalo do DJEN."
+        : "Consultando publicações no DJEN…"}</Text>
+      <View style={styles.actionRow}><ActionButton label="Parar consulta" secondary compact onPress={() => inFlight.current?.abort()} /></View>
+    </View> : null}
     {!latest && issue ? <Text accessibilityLiveRegion="assertive" role="alert" style={styles.error}>{issue}</Text> : null}
-    <CourtCaseDiscoveryQueue searchItems={discoveryTargets} clients={clients} matters={matters}
+    <CourtCaseDiscoveryQueue searchItems={discoveryTargets} draftCaseNumber={draftCaseNumber} clients={clients} matters={matters}
       officeMembers={officeMembers} currentUserId={currentUserId} loadAssignments={loadAssignments}
-      blocked={selectionBlocked || busy} loadPending={loadPending} resolve={resolve} dismiss={dismiss} />
+      loadPending={loadPending} resolve={resolve} dismiss={dismiss} />
     {latest ? <View style={styles.tight}>
-      {latest.hasMore && latest.page < DjenDiscoveryPageLimit ? <View style={styles.actionRow}>
-        <ActionButton label={busy ? "Consultando…" : issue ? "Tentar carregar a página novamente" : "Carregar próxima página"}
-          secondary compact disabled={busy} onPress={() => void load(latest.page + 1)} />
+      {!busy && latest.hasMore && latest.page < DjenDiscoveryPageLimit && (issue || stopped) ? <View style={styles.actionRow}>
+        <ActionButton label="Retomar busca" secondary compact onPress={() => void load(latest.page + 1)} />
       </View> : null}
       {latest.hasMore && latest.page === DjenDiscoveryPageLimit ? <Text style={styles.small}>Limite de páginas atingido. Divida o período em buscas menores ou confira no portal.</Text> : null}
       {issue ? <Text accessibilityLiveRegion="assertive" role="alert" style={styles.error}>{issue}</Text> : null}
     </View> : null}
-    <View style={styles.actionRow}><ActionButton label="Abrir portal oficial do DJEN" secondary compact onPress={() => {
-      void Linking.openURL(portal).catch(() => setIssue("Não foi possível abrir o portal do DJEN."));
-    }} /></View>
   </Card>;
 }
 
@@ -314,5 +353,4 @@ const discoveryStyles = {
   ufOptionActive: { borderColor: colors.goldDark, backgroundColor: colors.goldWash },
   ufOptionText: { color: colors.goldDark, fontWeight: "700" as const },
   periodChoices: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
-  dateColumns: { flexDirection: "row" as const, gap: 12 },
 };

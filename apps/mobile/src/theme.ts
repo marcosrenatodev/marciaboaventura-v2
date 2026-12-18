@@ -14,6 +14,8 @@ export const headingFont = "Fraunces";
 export const bodyFont = "InstrumentSans";
 export const desktopWidth = 1024;
 export const compactWidth = 640;
+export const formModalWidths = { compact: 540, standard: 720, wide: 930, workspace: 1280 };
+export const formWorkspaceWidth = 1280;
 export const space = { xxs: 4, xs: 8, sm: 12, md: 16, lg: 20, xl: 24, xxl: 32 };
 export const radii = { control: 10, button: 12, card: 16, panel: 20, sheet: 28, pill: 999 };
 export const shadows = {
@@ -23,6 +25,23 @@ export const shadows = {
   tour: { shadowColor: colors.cardShadow, shadowOpacity: 0.22, shadowRadius: 18, shadowOffset: { width: 0, height: 6 }, elevation: 12 },
   spotlight: { shadowColor: colors.goldDark, shadowOpacity: 0.5, shadowRadius: 9, elevation: 8 },
 };
+
+export const monthGrid = StyleSheet.create({
+  grid: { gap: space.xxs, width: "100%", maxWidth: 420, alignSelf: "center" },
+  row: { flexDirection: "row", gap: space.xxs },
+  weekday: { flex: 1, minWidth: 0, textAlign: "center", color: colors.muted, fontSize: 12, fontWeight: "700" },
+  day: { flex: 1, minWidth: 0, minHeight: 48, alignItems: "center", justifyContent: "center",
+    borderRadius: radii.control, borderWidth: 2, borderColor: "transparent", backgroundColor: colors.canvas },
+  selected: { backgroundColor: colors.wine, borderColor: colors.wine },
+  number: { color: colors.ink, fontSize: 14, fontWeight: "600" },
+  outside: { color: colors.muted },
+  selectedNumber: { color: colors.primaryForeground },
+  navigation: { flexDirection: "row", alignItems: "center", gap: space.xs },
+  title: { flex: 1, minWidth: 0, textAlign: "center" },
+  arrowButton: { width: 48, minHeight: 48, alignItems: "center", justifyContent: "center",
+    borderRadius: radii.control, borderWidth: 2, borderColor: "transparent", backgroundColor: colors.wineWash },
+  arrow: { color: colors.wine, fontSize: 28, lineHeight: 34 },
+});
 
 export const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.canvas },
@@ -57,6 +76,8 @@ export const styles = StyleSheet.create({
   segmentLabel: { color: colors.ink, fontFamily: bodyFont, fontSize: 14, fontWeight: "700", textAlign: "center" },
   segmentLabelSelected: { color: colors.goldDark },
   flexible: { flex: 1, minWidth: 0 },
+  formColumns: { flexDirection: "row", alignItems: "flex-start", gap: space.md },
+  formSection: { backgroundColor: colors.paper, borderWidth: 1, borderColor: colors.line, borderRadius: radii.card, padding: space.md, gap: space.sm },
   columns: { flexDirection: "row", alignItems: "flex-start", gap: 24 },
   mainColumn: { flex: 1.5, minWidth: 0, gap: 24 },
   sideColumn: { flex: 1, minWidth: 0, gap: 24 },

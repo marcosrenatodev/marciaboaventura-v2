@@ -366,9 +366,15 @@ function projectDjenDiscoveryItem(
   const caseNumber = processNumber && isValidCnjCaseNumber(processNumber) ? normalizedProcessNumber(processNumber) : null;
   const availableOn = aliasedDate(item, ["data_disponibilizacao", "dataDisponibilizacao"], 64);
   const tribunalCode = nonEmptyString(item, "siglaTribunal", 12);
+  const courtUnit = nonEmptyString(item, "nomeOrgao", 250);
+  const caseClass = nonEmptyString(item, "nomeClasse", 250);
   if (!caseNumber || !availableOn || availableOn < query.startDate || availableOn > query.endDate
     || !tribunalCode || !/^[A-Z0-9]{2,12}$/.test(tribunalCode)) return null;
-  return { caseNumber, tribunalCode, availableOn, recipients: publicRecipients(item) };
+  return {
+    caseNumber, tribunalCode, availableOn, recipients: publicRecipients(item),
+    ...(caseClass ? { caseClass } : {}),
+    ...(courtUnit ? { courtUnit } : {}),
+  };
 }
 
 export function djenCertificateUrl(sourceHash: string, environment: DjenEnvironment): string {

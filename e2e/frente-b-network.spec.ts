@@ -307,7 +307,7 @@ test("Frente B: mede GETs após cadastro e edição de processo", async ({ page,
   await expect(page.getByRole("heading", { name: "Processos, assuntos e clientes", exact: true })).toBeVisible();
   await expect(page.getByText("Carregando dados do escritório…", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Carregando processos…", { exact: true })).toHaveCount(0);
-  await dismissScreenGuide(page);
+  await dismissScreenGuide(page, true);
   const requests = startCapture(page);
   const phase = process.env.MARCIA_E2E_NETWORK_PHASE ?? "current-visual";
   const caseLabel = "Processo sintético Frente B " + testInfo.project.name;
@@ -578,7 +578,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await expect(initialCourtPicker).toHaveAccessibleName("Selecionar tribunal");
   await expect(courtOptions).toHaveCount(0);
   await page.getByTestId("court-case-dialog").getByRole("button").first().click();
-  await page.getByRole("button", { name: "Encontrar processos por OAB" }).click();
+  await page.getByRole("button", { name: "Buscar processos por OAB" }).click();
   await page.getByTestId("djen-search-button").click();
   await expect(page.getByText("Informe o número da OAB", { exact: true })).toBeVisible();
   await expect(page.getByText("Selecione a UF da inscrição", { exact: true })).toBeVisible();
@@ -624,10 +624,10 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-oab-periodo-invertido-sem-consulta");
 
   await page.getByTestId("djen-start-date").fill("01/01/2026");
-  await page.getByTestId("djen-end-date").fill("01/02/2026");
+  await page.getByTestId("djen-end-date").fill("01/01/2027");
   await page.getByTestId("djen-search-button").click();
-  await expect(page.getByText("Escolha um período de até 31 dias", { exact: true })).toBeVisible();
-  await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-oab-periodo-maior-que-31-dias-sem-consulta");
+  await expect(page.getByText("Escolha um período de até 1 ano (365 dias)", { exact: true })).toBeVisible();
+  await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-oab-periodo-maior-que-365-dias-sem-consulta");
 
   let capturedDiscoveryBody: Record<string, unknown> | undefined;
   await page.route("**/api/court-cases/discover-djen", async (route) => {
@@ -658,22 +658,22 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
 
   await page.getByRole("button", { name: "Alterar busca por OAB" }).click();
   await page.getByTestId("djen-start-date").fill("01/01/2026");
-  await page.getByTestId("djen-end-date").fill("31/01/2026");
+  await page.getByTestId("djen-end-date").fill("31/12/2026");
   const djenSearchStartDate = await page.getByTestId("djen-start-date").inputValue();
   const djenSearchEndDate = await page.getByTestId("djen-end-date").inputValue();
   const boundaryResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases/discover-djen");
   await page.getByTestId("djen-search-button").click();
   expect((await boundaryResponse).status()).toBe(200);
   await expect(page.getByText(/processo encontrado nas páginas consultadas/u)).toBeVisible();
-  await expect(page.getByText("Escolha um período de até 31 dias", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Escolha um período de até 1 ano (365 dias)", { exact: true })).toHaveCount(0);
   await expect(page.getByText("A data final precisa ser igual ou posterior à inicial", { exact: true })).toHaveCount(0);
   if (!capturedDiscoveryBody) throw new Error("A fixture do DJEN não recebeu o corpo esperado.");
   expect(capturedDiscoveryBody).toMatchObject({ oabNumber: "123456", oabState: "PR" });
   expect(capturedDiscoveryBody?.startDate).toBe("2026-01-01");
-  expect(capturedDiscoveryBody?.endDate).toBe("2026-01-31");
+  expect(capturedDiscoveryBody?.endDate).toBe("2026-12-31");
   expect(capturedDiscoveryBody?.startDate).toBe(new Date(`${djenSearchStartDate.split("/").reverse().join("-")}T12:00:00`).toISOString().slice(0, 10));
   expect(capturedDiscoveryBody?.endDate).toBe(new Date(`${djenSearchEndDate.split("/").reverse().join("-")}T12:00:00`).toISOString().slice(0, 10));
-  await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-oab-limite-inclusivo-31-dias-fixture-sintetica");
+  await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-oab-limite-inclusivo-365-dias-fixture-sintetica");
   await saveEvidence(page, testInfo, "current-visual-oab-resultados-sinteticos");
   await page.unroute("**/api/court-cases/discover-djen");
   await page.getByRole("button", { name: "Alterar busca por OAB" }).click();
@@ -699,7 +699,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
   if (previousViewport) await page.setViewportSize(previousViewport);
   await finishNetworkScenario(page, testInfo, requests, scenarios, "processos-oab-periodo-personalizado-sem-consulta");
-  await page.getByRole("button", { name: "Fechar busca por OAB" }).click();
+  await page.getByRole("button", { name: "Voltar aos processos" }).click();
 
   const mappedCaseLabel = `Processo sintético ficha ${suffix}`;
   await page.getByTestId("tour-anchor-cases.new-process").getByRole("button", { name: "Novo processo" }).click();
@@ -760,7 +760,7 @@ test("Frente B: mapeia requisições de rotas e ações conectadas com fixtures 
   await expect(page.getByRole("heading", { name: "Linha do tempo do processo" })).toBeVisible();
   await expect(page.getByTestId("court-timeline-skeleton")).toBeVisible();
   await saveEvidence(page, testInfo, "current-visual-ficha-linha-do-tempo-carregando");
-  await expect(page.getByRole("button", { name: "Atualizar processo" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Consultar DJEN e DataJud|Buscar publicações no DJEN|Buscar andamentos no DataJud/u })).toHaveCount(0);
   await expect(page.getByText("Distribuição inicial · movimento sintético")).toBeVisible();
   await expect(page.getByRole("button", { name: "Comunicado sintético de prazo" })).toBeVisible();
   await expect(page.getByRole("button", { name: /Anotação sintética do escritório/u })).toBeVisible();
@@ -1016,7 +1016,7 @@ test("DJEN exibe o ato citado e conserva os detalhes após reabrir a ficha", asy
   const casePath = "/processo/" + item.id;
   await page.goto(casePath);
   await dismissScreenGuide(page);
-  const refresh = page.getByRole("button", { name: "Atualizar processo" });
+  const refresh = page.getByRole("button", { name: /Consultar DJEN e DataJud|Buscar publicações no DJEN|Buscar andamentos no DataJud/u });
   const sync = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/publications/sync"));
   await refresh.click();
   expect((await sync).status()).toBe(200);
@@ -1082,7 +1082,7 @@ test("OAB do perfil preenche a busca e permite uma inscrição temporária", asy
 
   await page.goto("/processos");
   await dismissScreenGuide(page);
-  await page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }).click();
+  await page.getByRole("button", { name: "Buscar processos por OAB", exact: true }).click();
   await expect(page.getByText("Minha OAB · PR 84621 · Últimos 30 dias")).toBeVisible();
   await expect(page.getByTestId("djen-oab-number")).toHaveCount(0);
   await page.getByRole("button", { name: "Alterar filtros", exact: true }).click();
@@ -1127,20 +1127,20 @@ test("Triagem OAB retoma pendências e vincula um cliente sem criar assunto", as
   page.on("request", (outgoing) => {
     if (new URL(outgoing.url()).pathname === "/api/court-cases/discover-djen") searchCount += 1;
   });
-  const openSearch = page.getByRole("button", { name: "Encontrar processos por OAB", exact: true });
+  const openSearch = page.getByRole("button", { name: "Buscar processos por OAB", exact: true });
   await openSearch.click();
   await page.getByTestId("djen-oab-number").fill(testInfo.project.name === "desktop-chromium" ? "555551" : "666661");
   await page.getByTestId("djen-oab-state").fill("Paraná");
   await page.getByRole("option", { name: "PR · Paraná", exact: true }).click();
   executeSyntheticD1Sql("DELETE FROM court_query_rate_limits WHERE id = 1");
   const searchResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases/discover-djen");
-  await page.getByRole("button", { name: "Buscar publicações no DJEN" }).click();
+  await page.getByRole("button", { name: "Buscar processos no DJEN" }).click();
   const response = await searchResponse;
   expect(response.status()).toBe(200);
   const { items } = await response.json() as { items: Array<{ discoveryId: string; caseNumber: string }> };
   expect(items).toHaveLength(2);
   await expect(page.getByText("2 processos encontrados nas páginas consultadas", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Fechar busca por OAB" }).click();
+  await page.getByRole("button", { name: "Voltar aos processos" }).click();
   await openSearch.click();
   await page.getByTestId("oab-discovery-load-pending").click();
   const [link, discard] = items;

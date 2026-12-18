@@ -1,3 +1,4 @@
+import { PermanentDeleteAction } from "@/components/PermanentDeleteAction";
 import { BrowseToolbar } from "@/components/BrowseToolbar";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { FinanceLinkFields, type FinanceCaseOption } from "@/components/FinanceLinkFields";
@@ -13,7 +14,7 @@ import { DateField } from "@/components/DateField";
 import { amountToReceive, financialEntries, formatMoney } from "@/demo";
 import { useAuth } from "@/auth";
 import { useWorkData, type FinancialSummary } from "@/work-api";
-import { colors, styles } from "@/theme";
+import { colors, desktopWidth, styles } from "@/theme";
 import { dateInputToIso, isoDateToInput } from "@/zoned-time";
 import { formatCentsInput, parseMoneyInput } from "@/money";
 import { projectHonorariumInstallments, todayInSaoPaulo } from "@/financial-projection";
@@ -331,7 +332,7 @@ export default function FinanceScreen() {
     return () => { active = false; };
   }, [canManageFinance, demoMode, financeSessionReady, financeSessionTenantId, loadHonorariumPlans, scopedCaseId, scopedClientId, entryId]);
   useEffect(() => {
-    if (demoMode || !financeSessionReady) return;
+    if (demoMode || !financeSessionReady || (!entryId && !scopedClientId && !scopedCaseId)) return;
     void loadFinancialEntries({ clientId: scopedClientId, caseId: scopedCaseId, entryId });
   }, [demoMode, financeSessionReady, financeSessionTenantId, loadFinancialEntries, scopedCaseId, scopedClientId, entryId]);
   const financialSummaryKey = `${financeSessionTenantId ?? ""}:${scopedClientId ?? ""}:${scopedCaseId ?? ""}`;
@@ -404,6 +405,7 @@ export default function FinanceScreen() {
       setPlanPreview(null); setPlanIdempotencyKey(null);
     };
     const invalidatePlanPreview = () => { setPlanPreview(null); setPlanIdempotencyKey(null); setFormIssue(""); };
+    const wideEntryForm = width >= desktopWidth;
     const entryForm = isFormOpen ? <View testID="finance-entry-form"><Card>
         {formIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{formIssue}</Text> : null}
         {planPreview ? <View testID="honorarium-plan-preview" style={styles.tight}>
@@ -418,7 +420,9 @@ export default function FinanceScreen() {
             </View>)}
           </View>
           <Text style={styles.small}>Confira as datas e os valores. A confirmação cria receitas previstas; não registra recebimento.</Text>
-        </View> : <>
+        </View> : <View style={wideEntryForm ? styles.formColumns : styles.stack}>
+          <View style={[styles.tight, wideEntryForm && styles.flexible]}>
+          <Heading compact>Dados do lançamento</Heading>
           <Text style={styles.inputLabel}>Vai entrar ou sair dinheiro?</Text>
           <View style={width < 480 ? styles.stack : styles.columns}>
             <ActionButton label={kind === "income" ? "Receita selecionada" : "Receita"} secondary disabled={saving || Boolean(editingEntryId)} onPress={() => setKind("income")} />
@@ -445,6 +449,9 @@ export default function FinanceScreen() {
               editable={!saving} keyboardType="decimal-pad" maxLength={17} style={[styles.input, amountIssue ? { borderColor: colors.error } : null]} />
             {amountIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{amountIssue}</Text> : null}
           </TourAnchor>
+          </View>
+          <View style={[styles.tight, wideEntryForm && styles.flexible]}>
+          <Heading compact>Vínculos e vencimentos</Heading>
           {api.canManageFinance ? <>
             <FinanceLinkFields clients={activeClients} courtCases={financeCases} clientId={linkedClientId} caseId={linkedCaseId}
               onClientChange={selectLinkedClient} onCaseChange={selectLinkedCase} requireClientForCase={entryMode === "honorarium_plan"}
@@ -476,7 +483,8 @@ export default function FinanceScreen() {
               value={category} onChangeText={(value) => { setCategory(value); setFormDraftActive(true); }} editable={!saving} maxLength={80} style={styles.input} />
             <Text style={styles.small}>O valor será convertido para centavos inteiros (BRL). Lançamentos avulsos podem ficar sem vínculo.</Text>
           </>}
-        </>}
+          </View>
+        </View>}
         {confirmDiscard ? <View style={styles.tight}>
           <Text accessibilityLiveRegion="assertive" style={styles.small}>Descartar este rascunho? As alterações ainda não salvas serão apagadas.</Text>
         </View> : null}
@@ -551,7 +559,7 @@ export default function FinanceScreen() {
             : <Text style={styles.small}>Nenhum lançamento vencido.</Text> : null}
         <Text style={styles.small}>{scopeLabel ? "Totais limitados ao filtro aplicado." : "Totais de todo o escritório."} Excluem lançamentos recebidos, pagos ou cancelados. Sem integração bancária ou conciliação.</Text>
       </View> : null}
-      <FormDrawer visible={isFormOpen} title={editingEntryId ? "Editar lançamento" : "Novo lançamento"} testID="finance-entry-dialog"
+      <FormDrawer size="wide" visible={isFormOpen} title={editingEntryId ? "Editar lançamento" : "Novo lançamento"} testID="finance-entry-dialog"
         waitStatus={saving ? { title: "Salvando lançamento…", detail: "Aguarde a confirmação." } : undefined}
         initialFocusRef={descriptionInput} returnFocusRef={entryFormTrigger} onClose={closeForm}
         footer={isFormOpen ? entryFormFooter : undefined}>{entryForm}</FormDrawer>
@@ -629,6 +637,10 @@ export default function FinanceScreen() {
           {entryMessages[entry.id] ? <Text accessibilityLiveRegion="polite" style={styles.small}>{entryMessages[entry.id]}</Text> : null}
           {entry.status !== "paid" && entry.status !== "cancelled" ? <Text style={styles.small}>{dueLabel(entry.dueOn, today)}</Text> : null}
           {entry.planId ? <Text style={styles.small}>Parcela de plano de honorários · use as ações do plano para confirmar ou corrigir.</Text> : null}
+          {!entry.planId && api.canManageFinance ? <PermanentDeleteAction
+            kind="lançamento" name={entry.description} version={entry.updatedAt}
+            remove={(version) => api.permanentlyDeleteRecord("financial-entries", entry.id, version)}
+            onDeleted={() => setNoticeMessage("Lançamento excluído definitivamente.")} /> : null}
           {entry.status === "planned" && !entry.planId ? <View style={financeStyles.actions}>
             <ActionButton label="Editar" accessibilityLabel={`Editar lançamento: ${entry.description}`} compact secondary disabled={saving || Boolean(entry.planId)} onPress={() => {
               if (editingEntryId === entry.id) { openForm(); return; }

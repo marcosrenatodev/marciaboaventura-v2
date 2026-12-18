@@ -3,10 +3,10 @@ import { AccessibilityInfo, Animated, Easing, KeyboardAvoidingView, Modal, Platf
 import { SafeAreaView } from "react-native-safe-area-context";
 import { ServerWaitStatus } from "@/components/ServerWaitStatus";
 import { TourScrollContext, useTourAnchorRegistry, type TourMeasure, type TourRect } from "@/TourAnchors";
-import { colors, desktopWidth, headingFont, radii, shadows, space } from "@/theme";
+import { colors, desktopWidth, formModalWidths, formWorkspaceWidth, headingFont, radii, shadows, space } from "@/theme";
 import { TourPortalContext } from "@/TourPortal";
 
-export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, initialFocusRef, testID, waitStatus, closeLabel = "Fechar painel", footer, children }: PropsWithChildren<{
+export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, initialFocusRef, testID, waitStatus, closeLabel = "Fechar painel", footer, size = "standard", sidebar, children }: PropsWithChildren<{
   visible: boolean;
   pageKey?: string;
   title: string;
@@ -18,8 +18,11 @@ export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, i
   waitStatus?: { title: string; detail: string };
   /** Actions rendered outside the scrolling fields, above the device safe area. */
   footer?: ReactNode;
+  size?: keyof typeof formModalWidths;
+  sidebar?: ReactNode;
 }>) {
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
+  const [measurements, setMeasurements] = useState({ content: 0, header: 0, footer: 0 });
   const [mounted, setMounted] = useState(visible);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [closeFocused, setCloseFocused] = useState(false);
@@ -127,9 +130,17 @@ export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, i
   };
 
   const desktop = width >= desktopWidth;
-  const panelWidth = Math.min(width, 520) + space.xs;
-  const translateX = progress.interpolate({ inputRange: [0, 1], outputRange: [panelWidth, 0] });
-  const translateY = progress.interpolate({ inputRange: [0, 1], outputRange: [360, 0] });
+  const showSidebar = size === "workspace" && width >= formWorkspaceWidth;
+  const panelWidth = Math.min(width - 2 * space.xl, formModalWidths[size === "workspace" && !showSidebar ? "wide" : size]);
+  const maximumHeight = Math.max(0, height - 2 * space.xl);
+  const measuredHeight = measurements.content + measurements.header + (footer ? measurements.footer : 0)
+    + 2 * space.md + 2 * space.sm + 2;
+  const panelHeight = showSidebar || !measurements.content || !measurements.header
+    ? maximumHeight : Math.min(maximumHeight, Math.max(260, measuredHeight));
+  const translateY = progress.interpolate({ inputRange: [0, 1], outputRange: [desktop ? space.lg : 360, 0] });
+  const measure = (key: keyof typeof measurements, value: number) => {
+    setMeasurements((current) => current[key] === value ? current : { ...current, [key]: value });
+  };
   const scrimOpacity = progress.interpolate({ inputRange: [0, 1], outputRange: [0, 1] });
 
   return <Modal visible={mounted} transparent animationType="none" onRequestClose={close}
@@ -137,35 +148,39 @@ export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, i
       requestAnimationFrame(() => initialFocusRef.current?.focus?.());
     } : undefined}>
     <KeyboardAvoidingView style={drawer.keyboardRegion} behavior={Platform.OS === "ios" ? "padding" : Platform.OS === "android" ? "height" : undefined}>
-    <SafeAreaView edges={["top", "bottom", "left", "right"]} style={drawer.scrim}>
-      <Animated.View pointerEvents="none" style={[drawer.scrimColor, { opacity: scrimOpacity }]} />
-      <Pressable accessibilityRole="button" accessibilityLabel="Fechar painel de formulário" disabled={Boolean(waitStatus)} onPress={() => {
-        // On narrow screens the slide-in can mount beneath the pointer-up from the action that opened it.
-        // Ignore that opening gesture while preserving outside-tap dismissal after the transition.
+    <SafeAreaView edges={["top", "bottom", "left", "right"]} style={[drawer.scrim, desktop ? drawer.scrimDesktop : drawer.scrimMobile]}>
+      {desktop ? <Animated.View pointerEvents="none" style={[drawer.scrimColor, { opacity: scrimOpacity }]} /> : null}
+      {desktop ? <Pressable accessibilityRole="button" accessibilityLabel="Fechar painel de formulário" disabled={Boolean(waitStatus)} onPress={() => {
+        // Ignore the gesture that opened the form during the entrance transition.
         if (performance.now() - visibleSince.current < 450) return;
         close();
-      }} style={drawer.backdrop} />
+      }} style={drawer.backdrop} /> : null}
       <Animated.View accessibilityRole={Platform.OS === "web" ? "dialog" : undefined} accessibilityViewIsModal accessibilityLabel={title} testID={mounted ? testID : undefined}
-        style={[drawer.panel, desktop ? drawer.panelDesktop : drawer.panelMobile, { transform: [{ translateX: desktop ? translateX : 0 }, { translateY: desktop ? 0 : translateY }] }]}>
-        <View style={drawer.header}>
-          <Text accessibilityRole="header" style={drawer.title}>{title}</Text>
-          <Pressable testID={`${testID}-close-button`} accessibilityRole="button" accessibilityLabel={closeLabel}
-            accessibilityHint={waitStatus ? undefined : "O rascunho será mantido para você continuar depois."}
-            onFocus={() => setCloseFocused(true)} onBlur={() => setCloseFocused(false)} disabled={Boolean(waitStatus)}
-            onPress={close} style={[drawer.closeButton, closeFocused && drawer.closeFocused, waitStatus && drawer.closeDisabled]}>
-            <Text aria-hidden style={drawer.closeIcon}>×</Text>
-          </Pressable>
+        style={[drawer.panel, desktop ? [drawer.panelDesktop, { width: panelWidth, height: panelHeight, opacity: progress }] : drawer.panelMobile, { transform: [{ translateY }] }]}>
+        {showSidebar ? <ScrollView testID={`${testID}-sidebar`} style={drawer.sidebar} contentContainerStyle={drawer.sidebarContent} keyboardShouldPersistTaps="handled">{sidebar}</ScrollView> : null}
+        <View style={drawer.main}>
+          <View style={drawer.headerRegion} onLayout={(event) => measure("header", event.nativeEvent.layout.height)}>
+            <View style={drawer.header}>
+              <Text accessibilityRole="header" style={drawer.title}>{title}</Text>
+              <Pressable testID={`${testID}-close-button`} accessibilityRole="button" accessibilityLabel={closeLabel}
+                accessibilityHint={waitStatus ? undefined : "O rascunho será mantido para você continuar depois."}
+                onFocus={() => setCloseFocused(true)} onBlur={() => setCloseFocused(false)} disabled={Boolean(waitStatus)}
+                onPress={close} style={[drawer.closeButton, closeFocused && drawer.closeFocused, waitStatus && drawer.closeDisabled]}>
+                <Text aria-hidden style={drawer.closeIcon}>×</Text>
+              </Pressable>
+            </View>
+            {waitStatus ? <ServerWaitStatus {...waitStatus} /> : null}
+          </View>
+          <TourScrollContext.Provider value={tourScrollContext}>
+            <ScrollView key={pageKey} ref={scrollRef} style={drawer.scroll} contentContainerStyle={drawer.content} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
+              onLayout={(event) => { viewportHeight.current = event.nativeEvent.layout.height; tourAnchors.notifyLayout(); }}
+              onContentSizeChange={(_width, height) => { contentHeight.current = height; if (desktop) measure("content", height); tourAnchors.notifyLayout(); }}
+              onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y; tourAnchors.notifyLayout(); }}>
+              {children}
+            </ScrollView>
+          </TourScrollContext.Provider>
+          {footer ? <View testID={`${testID}-footer`} style={[drawer.footer, desktop && drawer.footerDesktop]} onLayout={(event) => measure("footer", event.nativeEvent.layout.height)}>{footer}</View> : null}
         </View>
-        {waitStatus ? <ServerWaitStatus {...waitStatus} /> : null}
-        <TourScrollContext.Provider value={tourScrollContext}>
-        <ScrollView key={pageKey} ref={scrollRef} style={drawer.scroll} contentContainerStyle={drawer.content} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
-          onLayout={(event) => { viewportHeight.current = event.nativeEvent.layout.height; tourAnchors.notifyLayout(); }}
-          onContentSizeChange={(_width, height) => { contentHeight.current = height; tourAnchors.notifyLayout(); }}
-          onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y; tourAnchors.notifyLayout(); }}>
-          {children}
-        </ScrollView>
-        </TourScrollContext.Provider>
-        {footer ? <View testID={`${testID}-footer`} style={[drawer.footer, desktop && drawer.footerDesktop]}>{footer}</View> : null}
       </Animated.View>
       {visible && tourPortal?.layer ? <View pointerEvents="box-none" style={drawer.tourLayer}>{tourPortal.layer}</View> : null}
     </SafeAreaView>
@@ -174,13 +189,19 @@ export function FormDrawer({ visible, pageKey, title, onClose, returnFocusRef, i
 }
 
 const drawer = StyleSheet.create({
-  scrim: { flex: 1, backgroundColor: "transparent", justifyContent: "flex-end", alignItems: "stretch" },
+  scrim: { flex: 1 },
+  scrimDesktop: { justifyContent: "center", alignItems: "center", padding: space.xl },
+  scrimMobile: { backgroundColor: colors.canvas },
   keyboardRegion: { flex: 1 },
   scrimColor: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.overlay },
   backdrop: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
-  panel: { backgroundColor: colors.canvas, borderColor: colors.line, paddingHorizontal: space.lg, paddingTop: space.md, gap: space.sm, ...shadows.raised },
-  panelDesktop: { alignSelf: "flex-end", width: 512, maxWidth: "100%", flex: 1, margin: space.xs, borderWidth: 1, borderRadius: radii.panel },
-  panelMobile: { width: "100%", height: "94%", maxHeight: "94%", borderTopWidth: 1, borderTopLeftRadius: radii.panel, borderTopRightRadius: radii.panel, paddingBottom: space.sm },
+  panel: { backgroundColor: colors.canvas, flexDirection: "row", paddingHorizontal: space.lg, paddingVertical: space.md, gap: space.lg },
+  panelDesktop: { maxWidth: "100%", maxHeight: "100%", flexShrink: 1, borderWidth: 1, borderColor: colors.line, borderRadius: radii.panel, ...shadows.raised },
+  panelMobile: { flex: 1, width: "100%", paddingHorizontal: space.md, paddingVertical: space.xs },
+  main: { flex: 1, minWidth: 0, minHeight: 0, gap: space.sm },
+  sidebar: { width: 270, flexGrow: 0, borderRightWidth: 1, borderRightColor: colors.line },
+  sidebarContent: { paddingRight: space.md, gap: space.sm },
+  headerRegion: { gap: space.sm, flexShrink: 0 },
   header: { minHeight: 52, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm },
   title: { flex: 1, color: colors.ink, fontFamily: headingFont, fontSize: 22 },
   closeButton: { width: 48, height: 48, borderRadius: radii.control, borderWidth: 2, borderColor: "transparent",

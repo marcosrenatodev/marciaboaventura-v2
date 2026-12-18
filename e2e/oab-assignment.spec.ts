@@ -123,7 +123,7 @@ test("triagem por OAB sugere a responsável da sessão sem inferir o cliente pel
   expect(matchingClient.status()).toBe(201);
 
   await openTab(page, "Processos");
-  await (await activeVisible(page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }), "a ação de busca por OAB")).click();
+  await (await activeVisible(page.getByRole("button", { name: "Buscar processos por OAB", exact: true }), "a ação de busca por OAB")).click();
   await page.getByLabel("Número da OAB", { exact: true }).fill(syntheticOab);
   await page.getByLabel("UF da inscrição. Busque por sigla ou nome do estado.").fill("PR");
   await page.getByTestId("djen-uf-PR").click();
@@ -140,8 +140,9 @@ test("triagem por OAB sugere a responsável da sessão sem inferir o cliente pel
   await (await activeVisible(page.getByTestId(`oab-discovery-open-${target!.discoveryId}`), "a ação de organizar o processo encontrado")).click();
   const dialog = await waitForActiveVisible(page.getByTestId("oab-discovery-organize-dialog"), "o formulário de organização do processo");
 
-  const recipientPicker = dialog.getByTestId("djen-recipient-picker-trigger");
-  await expect(recipientPicker).toHaveAccessibleName("Destinatários no DJEN: Escolher um nome como cliente");
+  const recipientPicker = dialog.getByTestId("djen-recipient-picker");
+  await expect(recipientPicker.getByRole("button", { name: SYNTHETIC_CLIENT_NAME, exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Buscar destinatários no DJEN" })).toHaveCount(0);
   const clientPicker = dialog.getByTestId(`oab-discovery-client-${target!.discoveryId}-trigger`);
   await expect(clientPicker).toHaveAccessibleName("Cliente (opcional): Sem cliente por enquanto");
   const assignmentPicker = dialog.getByTestId(`oab-discovery-assignment-${target!.discoveryId}-lead-trigger`);

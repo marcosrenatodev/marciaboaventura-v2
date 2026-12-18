@@ -200,3 +200,32 @@ A Luna executa diretamente e usa dados sintéticos. Rode `pnpm --filter @marcia/
 1. Primeiro execute uma chamada OAuth ponta a ponta no ChatGPT com conta e base sintéticas, em endereço HTTPS acessível ao cliente. Comprove descoberta, consentimento, chamada e desconexão. Guarde os resultados sem dados sensíveis. Se o acesso da Márcia depender da conta ou do workspace, verifique nele antes de preparar a ativação.
 2. Compare o túnel de desenvolvimento com um Worker HTTPS autenticado na Cloudflare para operação contínua. Para o Worker, confira onde ficam emissor e callback, validação de tokens, leitura D1, limites de CPU e requisições do plano Free e custo de eventuais bindings adicionais. O Worker evita depender de um computador local ligado. Documente como desligar o MCP e revogar o acesso independentemente do app.
 3. Antes de liberar dados do escritório, registre quais campos podem aparecer numa conversa, quem pode autorizar o compartilhamento e como funcionam retenção e logs na configuração efetivamente usada. Faça a revisão com Márcia. Se houver pedido de publicação, siga `Agents.md` para commit, push, CI, confirmação do SHA e acompanhamento da versão.
+
+## Histórico de ações e aprovação de exclusões em massa
+
+Decisão do usuário: a aprovação adicional no app é reservada a pedidos para remover dois ou mais registros, ou remover uma seleção por filtro sem quantidade confirmada. Como o app preserva o histórico, remover significa arquivar ou cancelar conforme a entidade. A regra se aplica pelo efeito da operação, inclusive quando ela vem junto de outras alterações. A interface deve apresentar a lista e a contagem antes de aprovar uma remoção em massa.
+
+- Um pedido pode criar ou editar vários registros, inclusive entidades diferentes. Criar um processo para um cliente e cadastrar os lançamentos associados pode executar sem aprovação adicional. Informar quais etapas concluíram ou falharam.
+- Arquivar ou cancelar um registro identificado pode executar sem aprovação adicional. Exclusão definitiva continua indisponível.
+- Preservar escopos OAuth, papéis, isolamento por escritório, validação de dados, idempotência, histórico e conferência humana das datas de prazo. O servidor classifica a operação de remoção e seus efeitos. O plugin não deve fragmentar uma remoção em massa em chamadas individuais.
+- Em Configurações → Pedidos do ChatGPT, exibir ações concluídas, falhas e exclusões em massa pendentes. Mostrar o resultado de cada etapa e dados mínimos para identificar a ação.
+- Validar com dados fictícios o exemplo de processo e lançamentos, cancelamento individual, remoção múltipla e por filtro, autorização negada e repetição após falha. Validar no MCP e na tela do escritório.
+
+## Google Agenda
+
+A Márcia conecta sua conta em Configurações → Integrações → Google Agenda. Usar OAuth próprio para o Agenda, com credencial Web configurada no servidor, callback exato, consentimento explícito e autorização com o menor escopo compatível. No Google Cloud, habilitar Google Calendar API e cadastrar o callback. A conta que administra o projeto Google Cloud precisa autorizar essa configuração.
+
+1. Reaproveitar os mecanismos de OAuth e de armazenamento cifrado do app. Ter escopos e revogação separados da integração Drive. Mostrar a conta e o calendário de destino na configuração.
+2. Em tarefas com data e em compromissos, oferecer a opção desmarcada Adicionar ao Google Agenda. Uma tarefa sem horário vira evento de dia inteiro. Uma tarefa com horário precisa de duração explícita ou padrão visível. Compromissos usam seus horários e o fuso do escritório.
+3. Salvar primeiro no escritório. Enviar somente título escolhido e datas necessárias ao calendário. Guardar o vínculo com o evento e uma chave estável de idempotência. Se o calendário falhar, mostrar opção de tentar novamente sem duplicar.
+4. Expor pelo MCP quando aplicável, com escolha explícita do usuário e indicação de sucesso no calendário separada do cadastro local. Tratar envio a calendário por ação individual como efeito explicitamente solicitado. O envio ao Google Agenda exige escolha explícita, inclusive quando há mais de um evento no pedido.
+5. Validar OAuth e cenários de evento em calendário fictício, incluindo desconexão, token expirado, falha parcial, retry, evento de dia inteiro e horário com fuso. Conferir a permissão contra a referência oficial antes de ativar: https://developers.google.com/workspace/calendar/api/v3/reference/events/insert.
+
+A implementação local introduz a migração 0049. Propostas já existentes mantêm a exigência de aprovação. Novas operações sobre um registro são preparadas e executadas pelo MCP sem ida ao app, com consumo único e auditoria. A ferramenta de remoção em massa aceita entre dois e dez registros explicitamente identificados por proposta, exige aprovação e interrompe o lote ao encontrar falha. O resultado parcial deve ser conferido antes de repetir a operação. A busca por filtro ainda precisa selecionar e identificar os alvos antes da proposta. O histórico mostra o estado recente sem guardar a prévia como histórico permanente. Publicado em produção no commit `3aa1d6b`, versão do Worker `005fdeaf-093d-43d9-82c6-1bb6cb9f7d7d`, com migração 0049 aplicada e health HTTP 200. Os PRs 22 e 23 incluíram a aprovação do MCP e as demais mudanças locais solicitadas. Artefatos e ponto de recuperação em `.local/release-mcp-policy/`.
+
+Implementação local do Google Agenda: migração 0050, conexão pessoal por escritório, OAuth PKCE com retorno na API, token de renovação cifrado, criação opcional após salvar e nova tentativa sem duplicar no calendário principal. A tela de configuração abre a conexão no navegador; a Agenda também expõe o envio no app quando a conta está conectada. O MCP aceita a escolha explícita em tarefas com data e compromissos. Ainda faltam o cliente OAuth no Google Cloud, a verificação ponta a ponta com uma conta de teste e a publicação desta integração.
+
+
+## Exclusão definitiva
+
+A exclusão definitiva de cliente, processo e lançamento avulso é uma ação individual da conta responsável na interface do app. O MCP oferece apenas as operações de ciclo de vida descritas no catálogo, como arquivo, restauração e cancelamento. A consulta de processos por inscrição OAB e a triagem de seus resultados também pertencem à interface do app. As consultas de publicações e andamentos expostas no MCP operam por processo salvo.

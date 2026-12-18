@@ -1,3 +1,5 @@
+import { handleGoogleCalendar } from "./google-calendar";
+import { officeMcpBulkRemovalSchema } from "./mcp-inputs";
 import { agendaFrom, foldedField, searchNeedle, workspaceSearch } from "./workspace-search";
 import { expo } from "@better-auth/expo";
 import { betterAuth } from "better-auth";
@@ -169,6 +171,8 @@ type Bindings = Env & {
   SERVICE_MODE?: string;
   MARCIA_E2E_AUTH_FIXTURES?: string;
   MARCIA_E2E_AUTH_CONTROL_SECRET?: string;
+  GOOGLE_CALENDAR_CLIENT_ID?: string;
+  GOOGLE_CALENDAR_CLIENT_SECRET?: string;
   MCP_TEST_ENABLED?: string;
   MCP_OAUTH_ENABLED?: string;
   MCP_RESOURCE_URL?: string;
@@ -3206,7 +3210,7 @@ async function executePrivateMcpMutation(env: Bindings, actor: OfficeMcpIdentity
 
 async function createPrivateMcpProposal(
   env: Bindings, actor: OfficeMcpIdentity, kind: "office" | "deadline", operation: string,
-  payload: unknown, preview: unknown,
+  payload: unknown, preview: unknown, requiresAppApproval: boolean,
 ) {
   const now = new Date();
   const createdAt = now.toISOString();
@@ -3228,11 +3232,11 @@ async function createPrivateMcpProposal(
       .bind(actor.tenantId, actor.userId, actor.sessionId, createdAt).first<{ count: number }>();
     if (Number(outstanding?.count ?? 0) >= 20) return { ok: false, error: "too_many_pending_previews" };
     const result = await env.DB.prepare(`INSERT INTO mcp_mutation_proposals
-      (tenant_id, proposal_id, user_id, session_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at)
-      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+      (tenant_id, proposal_id, user_id, session_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at, requires_app_approval)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
       WHERE EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
         AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?9)`)
-      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, operation, payloadJson, previewJson, createdAt, expiresAt).run();
+      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, operation, payloadJson, previewJson, createdAt, expiresAt, requiresAppApproval ? 1 : 0).run();
     if (result.meta.changes !== 1) return { ok: false, error: "office_access_expired" };
     return {
       ok: true,
@@ -3240,9 +3244,12 @@ async function createPrivateMcpProposal(
       operation,
       preview: parsedPreview.data,
       expiresAt,
-      requiresExplicitConfirmation: true,
-      approvalUrl: approvalUrl.toString(),
-      approvalMessage: "Abra o app do escritório, revise esta proposta e aprove ou recuse. A confirmação no ChatGPT só executará a alteração depois da aprovação registrada no app.",
+      requiresExplicitConfirmation: requiresAppApproval,
+      requiresAppApproval,
+      ...(requiresAppApproval ? {
+        approvalUrl: approvalUrl.toString(),
+        approvalMessage: "Revise e aprove o pedido no escritório antes de executar.",
+      } : {}),
     };
   } catch {
     return { ok: false, error: "preview_unavailable" };
@@ -3253,11 +3260,11 @@ async function consumePrivateMcpProposal(env: Bindings, actor: OfficeMcpIdentity
   const usedAt = new Date().toISOString();
   try {
     const row = await env.DB.prepare(`SELECT operation, payload_json, approved_at, approved_by_user_id,
-        denied_at, used_at, expires_at
+        denied_at, used_at, expires_at, requires_app_approval
       FROM mcp_mutation_proposals
       WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4 AND proposal_kind = ?5`)
       .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind)
-      .first<{ operation: string; payload_json: string; approved_at: string | null; approved_by_user_id: string | null; denied_at: string | null; used_at: string | null; expires_at: string }>();
+      .first<{ operation: string; payload_json: string; approved_at: string | null; approved_by_user_id: string | null; denied_at: string | null; used_at: string | null; expires_at: string; requires_app_approval: number }>();
     if (!row) return { ok: false as const, error: "proposal_not_found_in_this_office" };
     const stateError = privateMcpProposalExecutionError(row, actor.userId, usedAt);
     if (stateError) return { ok: false as const, error: stateError };
@@ -3268,18 +3275,18 @@ async function consumePrivateMcpProposal(env: Bindings, actor: OfficeMcpIdentity
     const update = await env.DB.prepare(`UPDATE mcp_mutation_proposals
       SET used_at = ?1, payload_json = '{}', preview_json = '{}', execution_result_json = ?7
       WHERE tenant_id = ?2 AND proposal_id = ?3 AND user_id = ?4 AND session_id = ?5
-        AND proposal_kind = ?6 AND used_at IS NULL AND denied_at IS NULL AND approved_at IS NOT NULL
-        AND approved_by_user_id = ?4 AND expires_at > ?1
+        AND proposal_kind = ?6 AND used_at IS NULL AND denied_at IS NULL AND expires_at > ?1
+        AND (requires_app_approval = 0 OR (approved_at IS NOT NULL AND approved_by_user_id = ?4
+          AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?4 AND expiresAt > ?1)))
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?2 AND user_id = ?4)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?5 AND userId = ?4 AND expiresAt > ?1)
-        AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?4 AND expiresAt > ?1)`)
+        AND EXISTS (SELECT 1 FROM session WHERE id = ?5 AND userId = ?4 AND expiresAt > ?1)`)
       .bind(usedAt, actor.tenantId, proposalId, actor.userId, actor.sessionId, kind,
         JSON.stringify({ state: "running", operation: row.operation } satisfies PrivateMcpExecutionResult)).run();
     if (update.meta.changes !== 1) {
-      const current = await env.DB.prepare(`SELECT used_at, denied_at, approved_at, approved_by_user_id, expires_at
+      const current = await env.DB.prepare(`SELECT used_at, denied_at, approved_at, approved_by_user_id, expires_at, requires_app_approval
         FROM mcp_mutation_proposals WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4`)
         .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId)
-        .first<{ used_at: string | null; denied_at: string | null; approved_at: string | null; approved_by_user_id: string | null; expires_at: string }>();
+        .first<{ used_at: string | null; denied_at: string | null; approved_at: string | null; approved_by_user_id: string | null; expires_at: string; requires_app_approval: number }>();
       if (!current) return { ok: false as const, error: "office_access_expired" };
       const currentStateError = privateMcpProposalExecutionError(current, actor.userId, usedAt);
       if (currentStateError) return { ok: false as const, error: currentStateError };
@@ -3330,7 +3337,7 @@ async function privateMcpStoreExecutionResult(
       WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4 AND proposal_kind = ?5
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
         AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)
-        AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)`)
+        AND (requires_app_approval = 0 OR EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6))`)
       .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, now)
       .first<{ execution_result_json: string | null }>();
     return privateMcpStoredExecutionResult(row?.execution_result_json);
@@ -3348,10 +3355,10 @@ async function privateMcpReconcileConsumedProposal(
     const row = await env.DB.prepare(`SELECT operation, execution_result_json FROM mcp_mutation_proposals
       WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4
         AND proposal_kind = ?5 AND used_at IS NOT NULL AND denied_at IS NULL
-        AND approved_at IS NOT NULL AND approved_by_user_id = ?3
+        AND (requires_app_approval = 0 OR (approved_at IS NOT NULL AND approved_by_user_id = ?3
+          AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)))
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)
-        AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)`)
+        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)`)
       .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, now)
       .first<{ operation: string; execution_result_json: string | null }>();
     if (!row) return { ok: false, error: "proposal_replay_not_authorized" };
@@ -3563,6 +3570,7 @@ async function privateMcpMutationPreview(env: Bindings, actor: OfficeMcpIdentity
   const originResult = await privateMcpPresentOrigin(env, actor.tenantId, proposedData.origin);
   if (!originResult.ok) return originResult;
   const proposed = { ...relationResult.fields, ...assignmentResult.fields };
+  if (input.operation === "case.create" && !proposedData.assignment) proposed["Responsável"] = "Sem responsável";
   let source = originResult.source;
   const links = [...relationResult.links, ...(originResult.link ? [originResult.link] : [])];
 
@@ -3878,9 +3886,36 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
     async prepareMutation(actor, input) {
       const parsed = officeMcpMutationInputSchema.safeParse(input);
       if (!parsed.success) return { ok: false, error: "invalid_operation" };
-      const preview = await privateMcpMutationPreview(env, actor, parsed.data);
+      const mutation = parsed.data.operation === "case.create" && actor.role === "owner" && !parsed.data.data.assignment
+        ? { ...parsed.data, data: { ...parsed.data.data, assignment: { leadUserId: actor.userId, collaboratorUserIds: [] } } }
+        : parsed.data;
+      const preview = await privateMcpMutationPreview(env, actor, mutation);
       if (!preview.ok) return preview;
-      return createPrivateMcpProposal(env, actor, "office", parsed.data.operation, parsed.data, preview.preview);
+      if ((mutation.operation === "task.create" || mutation.operation === "appointment.create") && mutation.addToGoogleCalendar) {
+        if (mutation.operation === "task.create" && !mutation.data.scheduledOn) {
+          return { ok: false, error: "google_calendar_requires_task_date" };
+        }
+        preview.preview.proposed = { ...preview.preview.proposed, "Adicionar ao Google Agenda": true };
+      }
+      return createPrivateMcpProposal(env, actor, "office", mutation.operation, mutation, preview.preview, false);
+    },
+    async prepareBulkRemoval(actor, input) {
+      const parsed = officeMcpBulkRemovalSchema.safeParse(input);
+      if (!parsed.success) return { ok: false, error: "invalid_bulk_removal" };
+      const labels: string[] = [];
+      for (const item of parsed.data.items) {
+        const preview = await privateMcpMutationPreview(env, actor, item);
+        if (!preview.ok) return preview;
+        const record = preview.preview.record;
+        const label = record && Object.entries(record).find(([key, value]) =>
+          ["Nome", "Título", "Identificação", "Descrição", "Número do processo"].includes(key)
+            && typeof value === "string" && value.trim())?.[1];
+        if (typeof label !== "string") return { ok: false, error: "bulk_record_cannot_be_identified" };
+        labels.push(label);
+      }
+      return createPrivateMcpProposal(env, actor, "office", "bulk.remove", parsed.data, {
+        proposed: { "Total de registros": labels.length, Registros: labels },
+      }, true);
     },
     async confirmMutation(actor, proposalId) {
       const limited = await privateMcpRateLimit(env, actor);
@@ -3888,6 +3923,29 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
       const proposal = await consumePrivateMcpProposal(env, actor, proposalId, "office");
       if (!proposal.ok) return proposal.error === "proposal_already_used"
         ? privateMcpReconcileConsumedProposal(env, actor, proposalId, "office") : proposal;
+      if (proposal.operation === "bulk.remove") {
+        const batch = officeMcpBulkRemovalSchema.safeParse(proposal.payload);
+        const outcomes: Array<{ index: number; status: number | null }> = [];
+        if (batch.success) {
+          for (const [index, item] of batch.data.items.entries()) {
+            try {
+              const response = await executePrivateMcpMutation(env, actor, item, crypto.randomUUID());
+              outcomes.push({ index: index + 1, status: response.status });
+              if (!response.ok) break;
+            } catch {
+              outcomes.push({ index: index + 1, status: null });
+              break;
+            }
+          }
+        }
+        const completed = batch.success && outcomes.length === batch.data.items.length
+          && outcomes.every(({ status }) => status !== null && status >= 200 && status < 300);
+        const result: PrivateMcpExecutionResult = completed
+          ? { state: "completed", operation: proposal.operation, proof: "response", completedAt: new Date().toISOString() }
+          : { state: "uncertain", operation: proposal.operation, error: "bulk_incomplete_check_history_before_retry" };
+        await privateMcpStoreExecutionResult(env, actor, proposalId, "office", result);
+        return { ok: completed, outcomes, ...(completed ? {} : { error: result.state === "uncertain" ? result.error : undefined }) };
+      }
       const parsed = officeMcpMutationInputSchema.safeParse(proposal.payload);
       if (!parsed.success || parsed.data.operation !== proposal.operation) {
         const failed: PrivateMcpExecutionResult = { state: "failed", operation: proposal.operation, status: 409, error: "proposal_invalid" };
@@ -3897,7 +3955,18 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
       let response: Response | null = null;
       try { response = await executePrivateMcpMutation(env, actor, parsed.data, proposalId); }
       catch { /* reconcile through the request-id audit; never execute this proposal twice */ }
-      return privateMcpCompleteMutation(env, actor, proposalId, "office", proposal.operation, response);
+      const outcome = await privateMcpCompleteMutation(env, actor, proposalId, "office", proposal.operation, response);
+      if (!response?.ok || (parsed.data.operation !== "task.create" && parsed.data.operation !== "appointment.create")
+        || !parsed.data.addToGoogleCalendar) return outcome;
+      const created = z.object({ item: z.object({ id: OpaqueIdSchema }) }).safeParse(await response.json().catch(() => null));
+      if (!created.success) return { ...outcome, googleCalendar: "not_confirmed" };
+      const target = { kind: parsed.data.operation === "task.create" ? "task" : "appointment", id: created.data.item.id };
+      try {
+        const event = await handleGoogleCalendar(new Request("https://mcp.internal/api/google-calendar/events", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(target),
+        }), env, actor, await integrationEncryptionKey(env));
+        return { ...outcome, googleCalendar: event.ok ? "added" : "not_confirmed" };
+      } catch { return { ...outcome, googleCalendar: "not_confirmed" }; }
     },
     async prepareDeadline(actor, input: OfficeMcpDeadlineInput) {
       const parsed = officeMcpDeadlineInputSchema.safeParse(input);
@@ -3948,9 +4017,7 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
         links: [{ type: "processo" as const, label: caseLabel }],
       };
       const proposalOperation = privateMcpDeadlineProposalOperation(payload.data.expectedUpdatedAt);
-      return createPrivateMcpProposal(env, actor, "deadline", proposalOperation, payload, {
-        ...preview,
-      });
+      return createPrivateMcpProposal(env, actor, "deadline", proposalOperation, payload, preview, false);
     },
     async confirmDeadline(actor, proposalId) {
       const limited = await privateMcpRateLimit(env, actor);
@@ -4044,29 +4111,42 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
           WHERE membership.user_id = ?1 ORDER BY membership.created_at, membership.tenant_id LIMIT 100`)
           .bind(appSession.user.id).all<{ tenant_id: string; role: "owner" | "member" }>(),
         env.DB.prepare(`SELECT proposal.proposal_id, proposal.tenant_id, proposal.proposal_kind,
-            proposal.operation, proposal.preview_json, proposal.created_at, proposal.expires_at, proposal.approved_at
+            proposal.operation, proposal.preview_json, proposal.created_at, proposal.expires_at, proposal.approved_at,
+            proposal.used_at, proposal.denied_at, json_extract(proposal.execution_result_json, '$.state') AS execution_state
           FROM mcp_mutation_proposals proposal
           JOIN tenant_memberships membership
             ON membership.tenant_id = proposal.tenant_id AND membership.user_id = proposal.user_id
           JOIN organizations organization ON organization.tenant_id = proposal.tenant_id
-          JOIN session grant_session ON grant_session.id = proposal.session_id
-            AND grant_session.userId = proposal.user_id AND grant_session.expiresAt > ?2
-          WHERE proposal.user_id = ?1 AND proposal.expires_at > ?2 AND proposal.used_at IS NULL
-            AND proposal.denied_at IS NULL
-            AND (proposal.approved_at IS NULL OR proposal.approved_by_user_id = proposal.user_id)
-          ORDER BY proposal.created_at ASC, proposal.proposal_id ASC LIMIT 100`)
-          .bind(appSession.user.id, new Date().toISOString()).all<{
+          WHERE proposal.user_id = ?1 AND (
+            (COALESCE(proposal.used_at, proposal.denied_at) >= ?3)
+            OR (proposal.requires_app_approval = 1 AND proposal.expires_at > ?2 AND proposal.used_at IS NULL AND proposal.denied_at IS NULL
+              AND (proposal.approved_at IS NULL OR proposal.approved_by_user_id = proposal.user_id)
+              AND EXISTS (SELECT 1 FROM session WHERE id = proposal.session_id
+                AND userId = proposal.user_id AND expiresAt > ?2)))
+          ORDER BY (COALESCE(proposal.used_at, proposal.denied_at) IS NOT NULL) ASC,
+            proposal.created_at DESC, proposal.proposal_id ASC LIMIT 100`)
+          .bind(appSession.user.id, new Date().toISOString(), new Date(Date.now() - 30 * 86_400_000).toISOString()).all<{
             proposal_id: string; tenant_id: string; proposal_kind: "office" | "deadline"; operation: string;
             preview_json: string; created_at: string; expires_at: string; approved_at: string | null;
+            used_at: string | null; denied_at: string | null; execution_state: string | null;
           }>(),
       ]);
       const labels = new Map(memberships.results.map((membership, index) => [
         membership.tenant_id,
         memberships.results.length === 1 ? "Seu escritório" : `Escritório ${index + 1}`,
       ]));
-      const items = rows.results.flatMap((row) => {
+      const items = rows.results.flatMap<z.infer<typeof McpPendingActionsResponseSchema>["items"][number]>((row) => {
         const tenantLabel = labels.get(row.tenant_id);
         if (!tenantLabel) return [];
+        const finishedAt = row.used_at ?? row.denied_at;
+        if (finishedAt) return [{
+          proposalId: row.proposal_id, tenantId: row.tenant_id, tenantLabel, proposalKind: row.proposal_kind,
+          operation: row.operation, preview: null, createdAt: row.created_at, expiresAt: row.expires_at,
+          finishedAt,
+          status: row.denied_at ? "denied" as const
+            : row.execution_state === "completed" ? "completed" as const
+            : row.execution_state === "failed" ? "failed" as const : "uncertain" as const,
+        }];
         let preview: unknown;
         try { preview = JSON.parse(row.preview_json) as unknown; }
         catch { return []; }
@@ -4137,7 +4217,7 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
       JOIN tenant_memberships membership
         ON membership.tenant_id = proposal.tenant_id AND membership.user_id = proposal.user_id
       JOIN organizations organization ON organization.tenant_id = proposal.tenant_id
-      WHERE proposal.proposal_id = ?1 AND proposal.user_id = ?2 LIMIT 1`)
+      WHERE proposal.proposal_id = ?1 AND proposal.user_id = ?2 AND proposal.requires_app_approval = 1 LIMIT 1`)
       .bind(proposalId, appSession.user.id)
       .first<{ tenant_id: string; session_id: string; expires_at: string; used_at: string | null; approved_at: string | null; denied_at: string | null }>();
     if (!proposal) return jsonResponse({ error: "proposal_not_found" }, 404, cors);
@@ -5307,6 +5387,57 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
   }
 }
 
+const permanentDeletion = {
+  client: { table: "clients", id: "client_id", eligible: `status = 'archived'
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE tenant_id = ?1 AND client_id = ?2)
+    AND NOT EXISTS (SELECT 1 FROM appointments WHERE tenant_id = ?1 AND client_id = ?2)` },
+  court_case: { table: "court_cases", id: "case_id", eligible: `status = 'archived' AND deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE tenant_id = ?1 AND (case_id = ?2 OR origin_case_id = ?2))` },
+  financial_entry: { table: "financial_entries", id: "entry_id", eligible: "deleted_at IS NULL AND plan_id IS NULL" },
+} as const;
+
+async function deleteOfficeRecord(request: Request, env: Bindings, auth: TenantSession,
+  entity: keyof typeof permanentDeletion, id: string): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const version = ExpectedUpdatedAtSchema.safeParse(await readJson(request));
+  if (!version.success) return jsonResponse({ error: "invalid_request" }, 400);
+  const rule = permanentDeletion[entity];
+  const match = `tenant_id = ?1 AND ${rule.id} = ?2 AND updated_at = ?3 AND ${rule.eligible}`;
+  const args = [auth.tenant.id, id, version.data.expectedUpdatedAt] as const;
+  const statements: D1PreparedStatement[] = [];
+  if (entity === "court_case") {
+    statements.push(env.DB.prepare(`UPDATE court_case_discoveries SET
+      linked_case_id = NULL, status = CASE WHEN status = 'linked' THEN 'pending' ELSE status END,
+      updated_at = ?4, updated_by_user_id = ?5
+      WHERE tenant_id = ?1 AND linked_case_id = ?2 AND EXISTS (SELECT 1 FROM court_cases WHERE ${match})`)
+      .bind(...args, new Date().toISOString(), auth.user.id));
+    for (const table of ["court_case_assignments", "court_case_clients"]) {
+      statements.push(env.DB.prepare(`DELETE FROM ${table} WHERE tenant_id = ?1 AND case_id = ?2
+        AND EXISTS (SELECT 1 FROM court_cases WHERE ${match})`).bind(...args));
+    }
+  }
+  statements.push(env.DB.prepare(`DELETE FROM ${rule.table} WHERE ${match}`).bind(...args));
+  statements.push(env.DB.prepare(`INSERT INTO permanent_deletion_events
+    (tenant_id, event_id, actor_user_id, entity_type, entity_id, created_at, request_id)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE changes() = 1`)
+    .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entity, id, new Date().toISOString(),
+      request.headers.get("CF-Ray") ?? crypto.randomUUID()));
+  try {
+    const results = await env.DB.batch(statements);
+    if (results.at(-1)?.meta.changes === 1) return jsonResponse({ deletedId: id }, 200);
+    const row = await env.DB.prepare(`SELECT updated_at FROM ${rule.table} WHERE tenant_id = ?1 AND ${rule.id} = ?2`)
+      .bind(auth.tenant.id, id).first<{ updated_at: string }>();
+    if (!row) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ error: row.updated_at === version.data.expectedUpdatedAt ? "record_delete_blocked" : "conflict" }, 409);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (message.includes("FOREIGN KEY") || message.includes("client_has_documents")) {
+      return jsonResponse({ error: "record_delete_blocked" }, 409);
+    }
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+}
+
 async function updateFinancialEntry(request: Request, env: Bindings, auth: TenantSession, itemId: string): Promise<Response> {
   const parsed = FinancialEntryUpdateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
@@ -6050,7 +6181,7 @@ export default {
     const isMcpOAuthRoute = pathname === "/mcp" || pathname === "/authorize" || pathname.startsWith("/oauth/")
       || pathname.startsWith("/.well-known/oauth-");
     if (isMcpOAuthRoute) {
-      if (env.MCP_OAUTH_ENABLED !== "true") return jsonResponse({ error: "not_found" }, 404);
+      if (String(env.MCP_OAUTH_ENABLED) !== "true") return jsonResponse({ error: "not_found" }, 404);
       if (!env.OAUTH_KV || !env.MCP_RESOURCE_URL || !env.MCP_ISSUER_URL) {
         return jsonResponse({ error: "mcp_not_configured" }, 503);
       }
@@ -6435,10 +6566,24 @@ export default {
         if (clientSegments.length === 4 && clientSegments[3] === "overview" && request.method === "GET") {
           return secureApiResponse(await clientOverview(env, auth, clientId, request), cors);
         }
+        if (clientSegments.length === 3 && request.method === "DELETE") return secureApiResponse(await deleteOfficeRecord(request, env, auth, "client", clientId), cors);
         if (clientSegments.length === 3 && request.method === "PATCH") return secureApiResponse(await updateClient(request, env, auth, clientId), cors);
         if (clientSegments.length === 4 && clientSegments[3] === "status" && request.method === "POST") return secureApiResponse(await changeClientStatus(request, env, auth, clientId), cors);
-        return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "PATCH, POST, OPTIONS" }), cors);
+        return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "PATCH, POST, DELETE, OPTIONS" }), cors);
       }
+      if (pathname === "/api/google-calendar" || pathname.startsWith("/api/google-calendar/")) {
+        const auth = await tenantSession(request, env);
+        const session = auth ? await privateMcpCurrentSession(request, env, executionContext) : null;
+        if (!auth || !session || auth.user.id !== session.user.id) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        if (request.method === "POST") {
+          const limited = await mutationRateLimitResponse(env, ["tenant", auth.tenant.id, "user", auth.user.id, "calendar-write"], apiRateLimitPolicies.authenticatedWrites);
+          if (limited) return secureApiResponse(limited, cors);
+        }
+        return secureApiResponse(await handleGoogleCalendar(request, env, {
+          tenantId: auth.tenant.id, userId: auth.user.id, sessionId: session.session.id,
+        }, await integrationEncryptionKey(env)), cors);
+      }
+
       const resources: Record<string, DomainEntity> = {
         matters: "matter",
         "court-cases": "court_case",
@@ -6461,8 +6606,12 @@ export default {
       if (entityById) {
         const id = segments[2]!;
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if ((entityById === "court_case" || entityById === "financial_entry") && request.method === "DELETE") {
+          return secureApiResponse(await deleteOfficeRecord(request, env, auth, entityById, id), cors);
+        }
         if (entityById === "court_case" && request.method === "GET") return secureApiResponse(await getCourtCase(env, auth, id), cors);
-        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: entityById === "court_case" ? "GET, PATCH, OPTIONS" : "PATCH, OPTIONS" });
+        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: entityById === "court_case" ? "GET, PATCH, DELETE, OPTIONS"
+          : entityById === "financial_entry" ? "PATCH, DELETE, OPTIONS" : "PATCH, OPTIONS" });
         if (entityById === "financial_entry") return secureApiResponse(await updateFinancialEntry(request, env, auth, id), cors);
         if (entityById === "matter") return secureApiResponse(await updateMatter(request, env, auth, id), cors);
         if (entityById === "court_case") return secureApiResponse(await updateMatterOrCourtCase(request, env, auth, entityById, id), cors);

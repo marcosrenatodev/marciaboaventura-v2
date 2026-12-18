@@ -5,24 +5,25 @@ import { useAuth } from "@/auth";
 import { CourtJobsSettings } from "@/CourtJobsSettings";
 import { IntegrationsSettings } from "@/IntegrationsSettings";
 import { ActionButton, Card, Heading, Screen } from "@/components/Ui";
+import { GoogleCalendarSettings } from "@/GoogleCalendarSettings";
 import { McpPendingActions } from "@/McpPendingActions";
 import { useWorkData } from "@/work-api";
 import { styles } from "@/theme";
 
-type SettingsSection = "home" | "integrations" | "court-jobs" | "mcp-actions";
+type SettingsSection = "home" | "integrations" | "court-jobs" | "mcp-actions" | "google-calendar";
 
 export default function SettingsScreen() {
   const { demoMode } = useAuth();
   const { loading, sessionInfo } = useWorkData();
-  const params = useLocalSearchParams<{ section?: string | string[] }>();
+  const params = useLocalSearchParams<{ section?: string | string[]; calendar?: string }>();
   const router = useRouter();
   const requestedSection = Array.isArray(params.section) ? params.section[0] : params.section;
   const [section, setSection] = useState<SettingsSection>("home");
-  const activeSection: SettingsSection = requestedSection === "mcp-actions" ? "mcp-actions" : section;
+  const activeSection: SettingsSection = requestedSection === "mcp-actions" || requestedSection === "google-calendar" ? requestedSection : section;
 
   function backToSettings() {
     setSection("home");
-    void router.setParams({ section: undefined });
+    void router.setParams({ section: undefined, calendar: undefined });
   }
 
   if (demoMode) return <Screen eyebrow="Escritório" title="Configurações" subtitle="Integrações e consultas do escritório ficam disponíveis na conta conectada.">
@@ -40,7 +41,16 @@ export default function SettingsScreen() {
   // Credenciais, integrações e agendamentos continuam limitados ao owner abaixo.
   if (activeSection === "mcp-actions") return <McpPendingActions onBack={backToSettings} />;
 
+  if (activeSection === "google-calendar" && sessionInfo) {
+    return <GoogleCalendarSettings onBack={backToSettings} failed={params.calendar === "failed"} />;
+  }
+
   if (sessionInfo?.tenant.role !== "owner") return <Screen eyebrow="Escritório" title="Configurações" subtitle="Preferências e conexões do escritório.">
+    <Card>
+      <Heading>Google Agenda</Heading>
+      <Text style={styles.text}>Conecte sua conta para adicionar tarefas com data e compromissos ao seu calendário.</Text>
+      <ActionButton label="Configurar Google Agenda" icon="calendar-outline" secondary onPress={() => setSection("google-calendar")} />
+    </Card>
     <Card>
       <Heading>Pedidos do ChatGPT</Heading>
       <Text style={styles.text}>Revise e aprove somente as alterações que você pediu ao ChatGPT. Cada pedido mostra os dados antes de autorizar.</Text>
@@ -72,8 +82,13 @@ export default function SettingsScreen() {
       <ActionButton label="Abrir central de automações" icon="time-outline" secondary onPress={() => setSection("court-jobs")} />
     </Card>
     <Card>
+      <Heading>Google Agenda</Heading>
+      <Text style={styles.text}>Conecte sua conta para adicionar tarefas com data e compromissos ao seu calendário.</Text>
+      <ActionButton label="Configurar Google Agenda" icon="calendar-outline" secondary onPress={() => setSection("google-calendar")} />
+    </Card>
+    <Card>
       <Heading>Pedidos do ChatGPT</Heading>
-      <Text style={styles.text}>Confira e autorize no app as alterações preparadas pelo plugin, uma por vez.</Text>
+      <Text style={styles.text}>Acompanhe as alterações e revise os pedidos de remoção em massa.</Text>
       <ActionButton label="Revisar pedidos" icon="chatbubble-ellipses-outline" secondary onPress={() => setSection("mcp-actions")} />
     </Card>
   </Screen>;

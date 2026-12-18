@@ -6,6 +6,8 @@ import { useWorkData, type McpPendingAction } from "@/work-api";
 import { colors, styles } from "@/theme";
 
 const labels: Record<string, string> = {
+  "Adicionar ao Google Agenda": "Adicionar ao Google Agenda",
+  "Total de registros": "Total de registros", Registros: "Registros",
   displayName: "Nome do cliente", email: "E-mail", phone: "Telefone", title: "Título", description: "Descrição",
   createdAt: "Criado em", updatedAt: "Última atualização", clientName: "Cliente", caseLabel: "Processo", contextLabel: "Vínculo",
   courtName: "Tribunal", jurisdiction: "Jurisdição", caseNumber: "Número do processo", label: "Identificação",
@@ -71,7 +73,7 @@ function displayValue(key: string, value: unknown): string | null {
 }
 
 function readPreview(action: McpPendingAction) {
-  const preview = action.preview;
+  const preview = action.preview ?? {};
   const record = isRecord(preview.record) ? preview.record : null;
   const proposed = isRecord(preview.proposed) ? preview.proposed : null;
   const source = isRecord(preview.source) ? preview.source : null;
@@ -167,7 +169,9 @@ export function McpPendingActions({ onBack }: { onBack: () => void }) {
       await decideMcpPendingAction(action.proposalId, decision);
       setItems((current) => decision === "approve"
         ? current.map((item) => item.proposalId === action.proposalId ? { ...item, status: "approved" } : item)
-        : current.filter((item) => item.proposalId !== action.proposalId));
+        : current.map((item) => item.proposalId === action.proposalId
+          ? { ...item, status: "denied", preview: null, finishedAt: new Date().toISOString() }
+          : item));
       setNotice(decision === "approve"
         ? "Autorização registrada. Volte à conversa do ChatGPT para concluir a ação. Nada foi gravado ainda."
         : decision === "revoke"
@@ -182,11 +186,11 @@ export function McpPendingActions({ onBack }: { onBack: () => void }) {
   }
 
   const empty = !loading && !issue && items.length === 0;
-  return <Screen eyebrow="Integração" title="Pedidos do ChatGPT" subtitle="Confira cada alteração iniciada pelo ChatGPT antes de autorizar a execução no escritório."
+  return <Screen eyebrow="Integração" title="Pedidos do ChatGPT" subtitle="Acompanhe as solicitações e o histórico recente de alterações no escritório."
     headerAction={<ActionButton label="Voltar para configurações" icon="arrow-back-outline" compact secondary onPress={onBack} />}>
     <Card>
-      <Heading>Confirmação em duas etapas</Heading>
-      <Text style={styles.text}>Aprovar aqui autoriza somente esta ação, por até cinco minutos. A aprovação não grava os dados: o ChatGPT ainda precisa executar a confirmação. Se recusar, a proposta é invalidada.</Text>
+      <Heading>Aprovação de remoções em massa</Heading>
+      <Text style={styles.text}>Confira os registros antes de aprovar. A autorização vale por até cinco minutos e o ChatGPT conclui a ação depois da aprovação.</Text>
     </Card>
     {notice ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{notice}</Text> : null}
     {issue ? <View style={{ gap: 8 }}>
@@ -195,13 +199,23 @@ export function McpPendingActions({ onBack }: { onBack: () => void }) {
     </View> : null}
     {loading ? <Card><SkeletonGroup label="Carregando pedidos"><SkeletonLines count={4} /></SkeletonGroup></Card> : null}
     {empty ? <Card>
-      <Heading>Nenhum pedido pendente</Heading>
-      <Text style={styles.text}>Quando uma conversa preparar uma alteração, ela aparecerá aqui para você revisar. Pedidos expiram em cinco minutos.</Text>
+      <Heading>Nenhuma atividade recente</Heading>
+      <Text style={styles.text}>Alterações concluídas e pedidos que precisam de aprovação aparecem aqui.</Text>
       <ActionButton label="Atualizar pedidos" secondary icon="refresh-outline" onPress={reload} />
     </Card> : null}
     {items.map((action) => {
+      const title = action.operation === "bulk.remove" ? "Remover registros em massa" : operationNames[action.operation] ?? (action.proposalKind === "deadline" ? "Criar prazo" : "Alterar registro do escritório");
+      if (action.status !== "pending" && action.status !== "approved") {
+        const outcome = action.status === "completed" ? "Concluída"
+          : action.status === "denied" ? "Recusada ou revogada"
+          : action.status === "failed" ? "Falhou" : "Resultado ainda não confirmado";
+        return <Card key={action.proposalId}>
+          <Heading compact>{title}</Heading>
+          <Text style={styles.small}>{action.tenantLabel}</Text>
+          <Text style={styles.text}>{outcome} · {brDate(action.finishedAt ?? action.createdAt)}</Text>
+        </Card>;
+      }
       const preview = readPreview(action);
-      const title = operationNames[action.operation] ?? (action.proposalKind === "deadline" ? "Criar prazo" : "Alterar registro do escritório");
       const approved = action.status === "approved";
       const expired = Date.parse(action.expiresAt) <= now;
       return <Card key={action.proposalId}>

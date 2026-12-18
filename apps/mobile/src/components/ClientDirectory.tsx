@@ -1,3 +1,4 @@
+import { PermanentDeleteAction } from "@/components/PermanentDeleteAction";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useRouter } from "expo-router";
 import { useRef, useState, type ReactNode } from "react";
@@ -156,6 +157,11 @@ export function ClientDirectory({
     <ActionButton label={`Confirmar arquivamento do cliente: ${client.displayName}`} disabled={saving} onPress={() => changeStatus(client, "archived")} />
     <ActionButton label="Cancelar arquivamento do cliente" secondary disabled={saving} onPress={() => setPendingArchive(null)} />
   </View> : null;
+  const deleteAction = (client: ClientItem) => client.status === "archived" && api.sessionInfo?.tenant.role === "owner"
+    ? <PermanentDeleteAction kind="cliente" name={client.displayName} version={client.updatedAt}
+      remove={(version) => api.permanentlyDeleteRecord("clients", client.id, version)}
+      onDeleted={() => { directory?.onBack(); setMessage("Cliente excluído definitivamente."); }} />
+    : null;
   const newClientButton = <ActionButton ref={formTrigger} icon={directory ? "person-add-outline" : undefined}
     label={editingId ? "Continuar edição do cliente" : hasDraft ? "Continuar cadastro do cliente" : "Novo cliente"}
     disabled={saving || !api.sessionInfo} onPress={openForm} />;
@@ -181,7 +187,7 @@ export function ClientDirectory({
       <Text style={styles.small}>{api.sessionInfo ? `${filteredClients.length + extraCount} ${filteredClients.length + extraCount === 1 ? "cliente" : "clientes"}` : ""}</Text>
       {newClientButton}
     </View>}
-    <FormDrawer visible={visible && formOpen} title={editingId ? "Editar cliente" : "Novo cliente"} testID="client-dialog" closeLabel="Fechar formulário de cliente"
+    <FormDrawer size="compact" visible={visible && formOpen} title={editingId ? "Editar cliente" : "Novo cliente"} testID="client-dialog" closeLabel="Fechar formulário de cliente"
       initialFocusRef={nameInput}
       returnFocusRef={formTrigger} onClose={() => { if (!saving) { setFormOpen(false); setConfirmDiscard(false); } }} footer={clientFooter}>
     {formOpen ? <View testID="client-form" style={styles.stack}>
@@ -202,7 +208,7 @@ export function ClientDirectory({
     {message ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{message}</Text> : null}
     {issue && !formOpen ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text> : null}
     {directory?.reviewing ? <>
-      {directory.selected ? archiveConfirmation(directory.selected) : null}
+      {directory.selected ? <>{archiveConfirmation(directory.selected)}{deleteAction(directory.selected)}</> : null}
       {directory.overview}
     </> : <>
       <BrowseToolbar label="Buscar clientes por nome, e-mail ou telefone" query={query} onQueryChange={onQueryChange}
@@ -244,6 +250,7 @@ export function ClientDirectory({
           </View>
           {expanded === client.id ? renderSummary?.(client) : null}
           {archiveConfirmation(client)}
+          {deleteAction(client)}
         </Card>)}
       {results}
     </>}
