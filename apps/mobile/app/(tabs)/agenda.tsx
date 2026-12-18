@@ -1,8 +1,8 @@
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { TourAnchor } from "@/TourAnchors";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import { Text, View, type TextInputInstance, type ViewInstance } from "react-native";
+import { Switch, Text, View, type TextInputInstance, type ViewInstance } from "react-native";
 import { ActionButton, Card, Heading, Screen, TaskList } from "@/components/Ui";
 import { FormDrawer } from "@/components/FormDrawer";
 import { Skeleton, SkeletonGroup, SkeletonLines } from "@/components/Skeleton";
@@ -20,6 +20,7 @@ import { useWorkspaceSearchNavigation, type TaskLink } from "@/WorkspaceSearchNa
 import { dateInputToIso, isoDateToInput, zonedInstantToInputs, zonedInputsToInstant } from "@/zoned-time";
 
 type AgendaView = "calendar" | "tasks";
+type CalendarTarget = { kind: "task" | "appointment"; id: string };
 
 function deviceTimeZone() {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Sao_Paulo";
@@ -95,6 +96,11 @@ export default function AgendaScreen() {
   const [appointmentFormMessage, setAppointmentFormMessage] = useState("");
   const [taskDateIssue, setTaskDateIssue] = useState("");
   const [appointmentDateIssue, setAppointmentDateIssue] = useState("");
+  const [calendarConnected, setCalendarConnected] = useState(false);
+  const [sendTaskToCalendar, setSendTaskToCalendar] = useState(false);
+  const [sendAppointmentToCalendar, setSendAppointmentToCalendar] = useState(false);
+  const [calendarRetry, setCalendarRetry] = useState<CalendarTarget | null>(null);
+  const [calendarRetryBusy, setCalendarRetryBusy] = useState(false);
   const [noticeMessage, setNoticeMessage] = useState("");
   const [taskRowMessages, setTaskRowMessages] = useState<Record<string, string>>({});
   const [appointmentRowMessages, setAppointmentRowMessages] = useState<Record<string, string>>({});
@@ -111,6 +117,27 @@ export default function AgendaScreen() {
   const [readyAppointment, setReadyAppointment] = useState<string>();
   const isTaskFormOpen = quickTask ? !params.draft || readyTask === params.draft : taskFormOpen;
   const isAppointmentFormOpen = quickAppointment ? !params.draft || readyAppointment === params.draft : appointmentFormOpen;
+
+  const { googleCalendarRequest } = api;
+  useEffect(() => {
+    if ((!isTaskFormOpen && !isAppointmentFormOpen) || demoMode || !api.sessionInfo) return;
+    let active = true;
+    void googleCalendarRequest<{ configured: boolean; email: string | null }>().then((status) => {
+      if (active) setCalendarConnected(status.configured && Boolean(status.email));
+    }, () => { if (active) setCalendarConnected(false); });
+    return () => { active = false; };
+  }, [api.sessionInfo, demoMode, googleCalendarRequest, isTaskFormOpen, isAppointmentFormOpen]);
+
+  async function addSavedItemToCalendar(target: CalendarTarget, savedMessage: string) {
+    try {
+      await googleCalendarRequest("events", target);
+      setCalendarRetry((current) => current?.id === target.id ? null : current);
+      setNoticeMessage(savedMessage + " Adicionado ao Google Agenda.");
+    } catch {
+      setCalendarRetry(target);
+      setNoticeMessage(savedMessage + " Não foi possível adicionar ao Google Agenda.");
+    }
+  }
   const [taskPending, setTaskPending] = useState(false);
   const [appointmentPending, setAppointmentPending] = useState(false);
   const [taskSource, setTaskSource] = useState<TaskLink | null>(null);
@@ -148,7 +175,7 @@ export default function AgendaScreen() {
     setActiveView("tasks");
     setReturnSource(null);
     setTaskFormOpen(true);
-    setAppointmentFormOpen(false);
+    setAppointmentFormOpen(false); setSendAppointmentToCalendar(false);
     setPendingTaskDiscard(false);
     setTaskFormMessage("");
     setNoticeMessage("");
@@ -156,7 +183,7 @@ export default function AgendaScreen() {
   };
   const closeTaskForm = () => {
     setActiveView("tasks");
-    setTaskFormOpen(false);
+    setTaskFormOpen(false); setSendTaskToCalendar(false);
     setTaskPending(false);
     setPendingTaskDiscard(false);
     setTaskFormMessage("");
@@ -182,7 +209,7 @@ export default function AgendaScreen() {
     if (date) setAppointmentDate(isoDateToInput(date));
     setActiveView("calendar");
     setAppointmentFormOpen(true);
-    setTaskFormOpen(false);
+    setTaskFormOpen(false); setSendTaskToCalendar(false);
     setPendingAppointmentDiscard(false);
     setAppointmentFormMessage("");
     setReturnSource(null);
@@ -192,7 +219,7 @@ export default function AgendaScreen() {
   const closeAppointmentForm = () => {
     setActiveView("calendar");
     setAppointmentPending(false); setConflict(""); setCheckIssue(false);
-    setAppointmentFormOpen(false);
+    setAppointmentFormOpen(false); setSendAppointmentToCalendar(false);
     setPendingAppointmentDiscard(false);
     setAppointmentFormMessage("");
     if (quickAppointment) clearQuickAction();
@@ -213,11 +240,11 @@ export default function AgendaScreen() {
   const switchView = (view: AgendaView) => {
     setActiveView(view);
     if (view === "calendar") {
-      setTaskFormOpen(false);
+      setTaskFormOpen(false); setSendTaskToCalendar(false);
       setPendingTaskDiscard(false);
       clearQuickAction();
     } else {
-      setAppointmentFormOpen(false);
+      setAppointmentFormOpen(false); setSendAppointmentToCalendar(false);
       setPendingAppointmentDiscard(false);
     }
     setNoticeMessage("");
@@ -244,12 +271,16 @@ export default function AgendaScreen() {
     const operation = editingTaskId && editingTaskVersion
       ? api.updateTask(editingTaskId, { ...input, expectedUpdatedAt: editingTaskVersion })
       : api.createTask({ ...input, origin: link.origin ? { caseId: link.origin.caseId, sourceHash: link.origin.sourceHash } : undefined });
-    void operation.then(() => {
+    void operation.then(async (created) => {
       setActiveView("tasks");
       setReturnSource(taskSource); setTaskSource(null);
       setTitle(""); setTaskDate(""); setLink({ matterId: null }); setTaskTime(""); setNotes(""); setEditingTaskId(null); setEditingTaskVersion(null);
-      setTaskFormOpen(false); clearQuickAction();
-      setNoticeMessage(wasEditing ? "Alterações da tarefa salvas." : "Tarefa cadastrada.");
+      setTaskFormOpen(false); setSendTaskToCalendar(false); clearQuickAction();
+      const message = wasEditing ? "Alterações da tarefa salvas." : "Tarefa cadastrada.";
+      setNoticeMessage(message);
+      if (created && sendTaskToCalendar && calendarConnected && scheduledOn) {
+        await addSavedItemToCalendar({ kind: "task", id: created.id }, message);
+      }
     }, (error: unknown) => setTaskFormMessage(error instanceof Error ? error.message : "Não foi possível salvar a tarefa."))
       .finally(() => { savingLock.current = false; setSaving(false); });
   };
@@ -301,11 +332,16 @@ export default function AgendaScreen() {
         }
         if (busy) { setConflict("Já há um compromisso nesse horário."); return; }
       }
-      if (editingAppointmentId && editingAppointmentVersion) await api.updateAppointment(editingAppointmentId, fields, editingAppointmentVersion);
-      else await api.createAppointment({ ...fields, timezone: appointmentTimeZone });
+      const created = editingAppointmentId && editingAppointmentVersion
+        ? await api.updateAppointment(editingAppointmentId, fields, editingAppointmentVersion)
+        : await api.createAppointment({ ...fields, timezone: appointmentTimeZone });
       setReturnSource(appointmentSource);
       discardAppointmentDraft();
-      setNoticeMessage(wasEditing ? "Alterações do compromisso salvas." : "Compromisso cadastrado no escritório.");
+      const message = wasEditing ? "Alterações do compromisso salvas." : "Compromisso cadastrado no escritório.";
+      setNoticeMessage(message);
+      if (created && sendAppointmentToCalendar && calendarConnected) {
+        await addSavedItemToCalendar({ kind: "appointment", id: created.id }, message);
+      }
     };
     void submit().catch((error: unknown) => setAppointmentFormMessage(error instanceof Error ? error.message : "Não foi possível salvar o compromisso."))
       .finally(() => { savingLock.current = false; setSavingAppointment(false); });
@@ -417,6 +453,10 @@ export default function AgendaScreen() {
     <AgendaContextPicker entry="tarefa" value={link} onPending={setTaskPending} onChange={value => { setLink(value); setTaskExpired(false); setTaskFormMessage(""); }} disabled={saving} />
     <AccessibleTextInput accessibilityLabel="Observação da tarefa" multiline placeholder="Observação (opcional)"
       placeholderTextColor={colors.muted} value={notes} onChangeText={setNotes} editable={!saving} maxLength={4000} style={styles.input} />
+    {!editingTaskId && calendarConnected && dateInputToIso(taskDate) ? <View style={styles.actionRow}>
+      <Switch accessibilityLabel="Adicionar tarefa ao Google Agenda" value={sendTaskToCalendar} onValueChange={setSendTaskToCalendar} disabled={saving} />
+      <Text style={styles.text}>Adicionar ao Google Agenda{taskTime ? " por 30 minutos" : " como evento de dia inteiro"}</Text>
+    </View> : null}
     {taskExpired ? <ActionButton compact secondary label="Continuar sem vínculo" onPress={() => {
       setTaskExpired(false); setTaskFormMessage("");
     }} /> : null}
@@ -455,6 +495,10 @@ export default function AgendaScreen() {
     <AccessibleTextInput accessibilityLabel="Observações do compromisso" placeholder="Observações (opcional)" multiline
       placeholderTextColor={colors.muted} value={appointmentNotes} onChangeText={setAppointmentNotes} editable={!savingAppointment} maxLength={4000} style={styles.input} />
     <Text style={styles.small}>Fuso horário · {appointmentTimeZone}</Text>
+    {!editingAppointmentId && calendarConnected ? <View style={styles.actionRow}>
+      <Switch accessibilityLabel="Adicionar compromisso ao Google Agenda" value={sendAppointmentToCalendar} onValueChange={setSendAppointmentToCalendar} disabled={savingAppointment} />
+      <Text style={styles.text}>Adicionar ao Google Agenda</Text>
+    </View> : null}
     {appointmentExpired ? <ActionButton compact secondary label="Continuar sem vínculo" onPress={() => {
       setAppointmentExpired(false); setAppointmentFormMessage("");
     }} /> : null}
@@ -495,7 +539,7 @@ export default function AgendaScreen() {
         accessibilityHint={isAppointmentFormOpen ? "Fecha o formulário mantendo o rascunho para continuar depois." : "Abre o formulário para anotar uma audiência ou reunião."}
         ref={formTrigger} secondary={isAppointmentFormOpen} disabled={saving || savingAppointment} onPress={() => isAppointmentFormOpen ? closeAppointmentForm() : openAppointmentForm()} /></TourAnchor></View>}>
 
-    <FormDrawer visible={isTaskFormOpen && currentView === "tasks"} title={editingTaskId ? "Editar tarefa" : "Nova tarefa"} testID="agenda-task-dialog"
+    <FormDrawer size="compact" visible={isTaskFormOpen && currentView === "tasks"} title={editingTaskId ? "Editar tarefa" : "Nova tarefa"} testID="agenda-task-dialog"
       waitStatus={saving ? { title: "Salvando tarefa…", detail: "Aguarde a confirmação." } : undefined}
       initialFocusRef={taskTitleInput}
       returnFocusRef={formTrigger} onClose={closeTaskForm} footer={isTaskFormOpen && currentView === "tasks" ? taskFormFooter : undefined}>{taskForm}</FormDrawer>
@@ -517,6 +561,12 @@ export default function AgendaScreen() {
         onPress={() => changeSearch(searchQuery)} />
     </View> : null}
     {noticeMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{noticeMessage}</Text> : null}
+    {calendarRetry ? <ActionButton label="Tentar adicionar ao Google Agenda novamente" secondary disabled={calendarRetryBusy}
+      onPress={() => {
+        setCalendarRetryBusy(true);
+        void addSavedItemToCalendar(calendarRetry, "Registro salvo no escritório.")
+          .finally(() => setCalendarRetryBusy(false));
+      }} /> : null}
     {returnSource && !isAppointmentFormOpen && !isTaskFormOpen ? <ActionButton
       label="Voltar para onde estava"
       accessibilityHint="Retorna à ficha de origem."

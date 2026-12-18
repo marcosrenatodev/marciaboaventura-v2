@@ -6,6 +6,7 @@ import { useWorkData, type McpPendingAction } from "@/work-api";
 import { colors, styles } from "@/theme";
 
 const labels: Record<string, string> = {
+  "Adicionar ao Google Agenda": "Adicionar ao Google Agenda",
   "Total de registros": "Total de registros", Registros: "Registros",
   displayName: "Nome do cliente", email: "E-mail", phone: "Telefone", title: "Título", description: "Descrição",
   createdAt: "Criado em", updatedAt: "Última atualização", clientName: "Cliente", caseLabel: "Processo", contextLabel: "Vínculo",

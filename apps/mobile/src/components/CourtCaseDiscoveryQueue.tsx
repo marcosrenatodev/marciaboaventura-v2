@@ -1,20 +1,24 @@
 import { useMemo, useRef, useState } from "react";
-import { Text, View, type ViewInstance } from "react-native";
+import { Pressable, Text, View, useWindowDimensions, type ViewInstance } from "react-native";
 import { formatCnjCaseNumber } from "@marcia/contracts";
 import { AccessibleTextInput } from "@/components/AccessibleTextInput";
 import { ActionButton, Heading } from "@/components/Ui";
-import { DjenRecipientPicker, matchDjenClient, type DjenRecipient } from "@/components/DjenRecipientPicker";
+import { DjenRecipientSuggestions, groupDjenRecipients, matchDjenClient, type DjenRecipient } from "@/components/DjenRecipientPicker";
 import { FormDrawer } from "@/components/FormDrawer";
 import { ClientPicker, RelationPicker } from "@/components/RelationPicker";
 import { CourtCaseAssignmentPicker, type CourtAssignmentDraft } from "@/components/CourtCaseAssignmentPicker";
 import type { ClientItem, CourtCaseAssignment, CourtCaseDiscovery, CourtCaseDiscoveryResolution, MatterItem, OfficeMember } from "@/work-api";
-import { colors, space, styles } from "@/theme";
+import { colors, desktopWidth, space, styles } from "@/theme";
 
 export type CourtCaseDiscoveryTarget = {
   id: string;
   caseNumber: string;
   tribunalCode: string;
   availableOn: string;
+  checkedAt: string;
+  fromSaved?: boolean;
+  caseClass?: string;
+  courtUnit?: string;
   status: "pending" | "linked" | "dismissed";
   updatedAt: string;
   existingCaseId: string | null;
@@ -33,18 +37,21 @@ type DiscoveryDraft = {
 
 type QueueProps = {
   searchItems: CourtCaseDiscoveryTarget[];
+  draftCaseNumber: string | null;
   clients: ClientItem[];
   matters: MatterItem[];
   officeMembers: OfficeMember[];
   currentUserId: string | null;
   loadAssignments: (caseId: string) => Promise<CourtCaseAssignment>;
-  blocked: boolean;
   loadPending: () => Promise<CourtCaseDiscovery[]>;
   resolve: (id: string, input: CourtCaseDiscoveryResolution) => Promise<unknown>;
   dismiss: (id: string, expectedUpdatedAt: string) => Promise<void>;
 };
 
-export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeMembers, currentUserId, loadAssignments, blocked, loadPending, resolve, dismiss }: QueueProps) {
+export function CourtCaseDiscoveryQueue({ searchItems, draftCaseNumber, clients, matters, officeMembers, currentUserId, loadAssignments, loadPending, resolve, dismiss }: QueueProps) {
+  const { width } = useWindowDimensions();
+  const wideForm = width >= desktopWidth;
+  const [focusedQueueId, setFocusedQueueId] = useState<string | null>(null);
   const [persisted, setPersisted] = useState<CourtCaseDiscovery[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -76,14 +83,14 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
     for (const item of persisted) {
       merged.set(item.id, {
         id: item.id, caseNumber: item.caseNumber, tribunalCode: item.tribunalCode,
-        availableOn: item.availableOn, status: item.status, updatedAt: item.updatedAt,
+        availableOn: item.availableOn, checkedAt: item.lastSeenAt, fromSaved: true, status: item.status, updatedAt: item.updatedAt,
         existingCaseId: item.registeredCaseId ?? item.linkedCaseId,
       });
     }
     for (const item of searchItems) {
       if (finishedIds.has(item.id)) continue;
       const saved = merged.get(item.id);
-      merged.set(item.id, saved && saved.updatedAt > item.updatedAt ? { ...saved, recipients: item.recipients } : item);
+      merged.set(item.id, saved && saved.updatedAt > item.updatedAt ? { ...item, status: saved.status, updatedAt: saved.updatedAt, existingCaseId: saved.existingCaseId } : item);
     }
     return [...merged.values()].sort((a, b) => b.availableOn.localeCompare(a.availableOn));
   }, [finishedIds, persisted, searchItems]);
@@ -119,6 +126,10 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
   }
 
   async function begin(item: CourtCaseDiscoveryTarget) {
+    if (matchesDraft(item)) return;
+    assignmentLoadRequestId.current += 1;
+    setAssignmentLoading(false);
+    setAssignmentReady(false);
     returnFocusRef.current = triggers.current.get(item.id) ?? pendingTrigger.current;
     setActiveId(item.id);
     const draft = drafts.get(item.id);
@@ -132,7 +143,7 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
   }
 
   async function submit(item: CourtCaseDiscoveryTarget, advance = false) {
-    if (busyId || blocked || !assignmentReady) return;
+    if (busyId || !assignmentReady) return;
     setBusyId(item.id); setSaveIssue(""); setNotice("");
     const payload: CourtCaseDiscoveryResolution = {
       expectedUpdatedAt: item.updatedAt,
@@ -162,7 +173,7 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
   }
 
   async function discard(item: CourtCaseDiscoveryTarget) {
-    if (busyId || blocked) return;
+    if (busyId) return;
     setBusyId(item.id); setIssue(""); setNotice("");
     try {
       await dismiss(item.id, item.updatedAt);
@@ -187,71 +198,120 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
     && (!selectedClientId || !matter.client || matter.client.id === selectedClientId));
   const inferredClient = selectedMatter?.client ?? null;
   const pendingCount = pendingTargets.filter((item) => item.status === "pending").length;
+  const draftDigits = draftCaseNumber?.replace(/\D/g, "") ?? "";
+  const matchesDraft = (item: CourtCaseDiscoveryTarget) => draftDigits.length === 20 && draftDigits === item.caseNumber.replace(/\D/g, "");
   const nextPending = pendingTargets.slice(pendingTargets.findIndex(item => item.id === activeId) + 1)
-    .find(item => item.status === "pending");
-  const saveDisabled = busy || blocked || assignmentLoading || !assignmentReady || officeMembers.length === 0
+    .find(item => item.status === "pending" && !matchesDraft(item));
+  const saveDisabled = busy || assignmentLoading || !assignmentReady || officeMembers.length === 0
     || (creatingClient && !newClientName.trim()) || (creatingMatter && !newMatterTitle.trim());
-  const close = () => {
-    if (busy || !activeItem) return;
-    setDrafts((current) => new Map(current).set(activeItem.id, {
+  const keepDraft = (item: CourtCaseDiscoveryTarget) => {
+    setDrafts((current) => new Map(current).set(item.id, {
       clientId, newClientName, creatingClient, matterId, newMatterTitle, creatingMatter,
       assignment: assignmentReady ? assignmentDraft : undefined,
     }));
+  };
+  const close = () => {
+    if (busy || !activeItem) return;
+    keepDraft(activeItem);
     assignmentLoadRequestId.current += 1;
     setAssignmentLoading(false);
     setActiveId(null);
+  };
+  const switchItem = (item: CourtCaseDiscoveryTarget) => {
+    if (busy || !activeItem || item.id === activeItem.id || matchesDraft(item)) return;
+    keepDraft(activeItem);
+    void begin(item);
   };
 
   return <View style={styles.stack} testID="oab-discovery-triage">
     <View style={styles.tight}>
       <View style={queueStyles.row}>
-        <Heading>Processos encontrados</Heading>
+        <Heading>{searchItems.length ? "Revisar resultados" : "Pendências salvas"}</Heading>
         <ActionButton ref={pendingTrigger} testID="oab-discovery-load-pending" label={loading ? "Abrindo pendências…" : loaded ? `Atualizar pendências (${pendingCount})` : "Ver pendências salvas"}
           secondary compact disabled={loading || Boolean(busyId)} onPress={() => void load()} />
       </View>
+      {draftDigits.length === 20 ? <Text style={styles.small}>O rascunho de processo será mantido. Um resultado com o mesmo número fica bloqueado para evitar duplicidade.</Text> : null}
       {loaded ? <Text style={styles.small}>{pendingCount} {pendingCount === 1 ? "resultado pendente" : "resultados pendentes"} nesta fila.</Text> : null}
       {issue ? <Text accessibilityLiveRegion="assertive" role="alert" style={styles.error}>{issue}</Text> : null}
       {notice ? <Text accessibilityLiveRegion="polite" style={{ ...styles.small, color: colors.green }}>{notice}</Text> : null}
-      {pendingTargets.map((item) => <View key={item.id} testID={`oab-discovery-item-${item.id}`} style={queueStyles.row}>
-        <View style={queueStyles.identity}>
-          <Text style={styles.strong}>{item.tribunalCode} · {formatCnjCaseNumber(item.caseNumber)}</Text>
-          <Text style={styles.small}>Publicação de {item.availableOn.split("-").reverse().join("/")}{item.existingCaseId ? " · já cadastrado" : ""}</Text>
-        </View>
-        {item.status === "pending" ? <View style={styles.actionRow}>
-          <ActionButton ref={(view) => { if (view) triggers.current.set(item.id, view); else triggers.current.delete(item.id); }}
-            testID={`oab-discovery-open-${item.id}`} label={drafts.has(item.id) ? "Continuar cadastro" : item.existingCaseId ? "Revisar vínculo existente" : "Organizar este processo"}
-            secondary compact disabled={Boolean(busyId) || blocked} onPress={() => void begin(item)} />
-          <ActionButton testID={`oab-discovery-dismiss-${item.id}`} label="Ignorar este resultado" secondary compact disabled={Boolean(busyId) || blocked}
-            onPress={() => void discard(item)} />
-        </View> : <Text style={styles.small}>{item.status === "linked" ? "Já triado" : "Ignorado"}</Text>}
-      </View>)}
-      {blocked ? <Text style={styles.small}>Conclua ou feche o cadastro em andamento para organizar um resultado.</Text> : null}
+      {pendingTargets.map((item) => {
+        const draftConflict = item.status === "pending" && matchesDraft(item);
+        const recipients = groupDjenRecipients(item.recipients ?? []);
+        const recipientSummary = recipients.slice(0, 2).map((recipient) =>
+          `${recipient.displayName}${recipient.poles.length ? ` (${recipient.poles.join(", ")})` : ""}`,
+        ).join(" · ");
+        const caseContext = [
+          item.caseClass ? `Classe: ${item.caseClass}` : null,
+          item.courtUnit ? `Órgão julgador: ${item.courtUnit}` : null,
+        ].filter(Boolean).join(" · ");
+        return <View key={item.id} testID={`oab-discovery-item-${item.id}`} style={queueStyles.item}>
+          <View style={queueStyles.identity}>
+            <Text style={styles.strong}>{item.tribunalCode} · {formatCnjCaseNumber(item.caseNumber)}</Text>
+            <Text style={styles.small}>Publicação de {item.availableOn.split("-").reverse().join("/")}{item.existingCaseId ? " · já cadastrado" : ""}</Text>
+            <Text testID={`oab-discovery-recipients-${item.id}`} numberOfLines={2} style={styles.small}>
+              <Text style={queueStyles.recipientLabel}>Destinatários: </Text>
+              {recipientSummary ? `${recipientSummary}${recipients.length > 2 ? ` · +${recipients.length - 2} destinatários` : ""}` : "sem nome público disponível"}
+            </Text>
+            {caseContext ? <Text testID={`oab-discovery-context-${item.id}`} numberOfLines={2} style={styles.small}>{caseContext}</Text> : null}
+            {draftConflict ? <Text style={styles.small}>Este número já está no rascunho. Continue ou descarte esse cadastro antes de organizar o resultado.</Text> : null}
+          </View>
+          {item.status === "pending" ? <View style={[styles.actionRow, queueStyles.actions]}>
+            <ActionButton ref={(view) => { if (view) triggers.current.set(item.id, view); else triggers.current.delete(item.id); }}
+              testID={`oab-discovery-open-${item.id}`} label={drafts.has(item.id) ? "Continuar cadastro" : item.existingCaseId ? "Revisar vínculo" : "Organizar processo"}
+              accessibilityLabel={`${drafts.has(item.id) ? "Continuar cadastro de" : item.existingCaseId ? "Revisar vínculo do" : "Organizar"} processo ${formatCnjCaseNumber(item.caseNumber)}`}
+              compact disabled={Boolean(busyId) || draftConflict} onPress={() => void begin(item)} />
+            <ActionButton testID={`oab-discovery-dismiss-${item.id}`} label="Ignorar resultado"
+              accessibilityLabel={`Ignorar resultado do processo ${formatCnjCaseNumber(item.caseNumber)}`}
+              secondary compact disabled={Boolean(busyId)} onPress={() => void discard(item)} />
+          </View> : <Text style={styles.small}>{item.status === "linked" ? "Já triado" : "Ignorado"}</Text>}
+        </View>;
+      })}
     </View>
-    <FormDrawer pageKey={activeItem?.id} visible={Boolean(activeItem)} title={activeItem ? `Organizar ${formatCnjCaseNumber(activeItem.caseNumber)}` : "Organizar processo"}
+    <FormDrawer size="workspace" pageKey={activeItem?.id} visible={Boolean(activeItem)} title={activeItem ? `Organizar ${formatCnjCaseNumber(activeItem.caseNumber)}` : "Organizar processo"}
       testID="oab-discovery-organize-dialog" closeLabel="Fechar pré-cadastro" onClose={close}
       initialFocusRef={drawerBack} returnFocusRef={returnFocusRef}
-      footer={activeItem ? <View style={styles.actionRow}>
-        <ActionButton ref={drawerBack} label="Voltar aos resultados" secondary disabled={busy} onPress={close} />
-        <ActionButton testID={`oab-discovery-resolve-${activeItem.id}`} label={busy ? "Salvando…" : "Salvar e concluir triagem"}
-          disabled={saveDisabled} secondary={Boolean(nextPending)}
-          accessibilityHint="Cadastra o processo ou reutiliza a ficha existente e salva os vínculos escolhidos."
-          onPress={() => void submit(activeItem)} />
+      sidebar={activeItem ? <>
+        <Heading compact>Fila de triagem</Heading>
+        <Text style={styles.small}>{pendingCount} {pendingCount === 1 ? "resultado pendente" : "resultados pendentes"}</Text>
+        {pendingTargets.filter((item) => item.status === "pending").map((item) => {
+          const selected = item.id === activeItem.id;
+          const disabled = busy || matchesDraft(item);
+          return <Pressable key={item.id} testID={`oab-discovery-sidebar-${item.id}`} accessibilityRole="button"
+            accessibilityLabel={`Revisar processo ${formatCnjCaseNumber(item.caseNumber)}`} accessibilityState={{ selected, disabled }}
+            disabled={disabled} onPress={() => switchItem(item)}
+            onFocus={() => setFocusedQueueId(item.id)} onBlur={() => setFocusedQueueId(null)}
+            style={[styles.choiceCard, selected && styles.choiceCardSelected, focusedQueueId === item.id && styles.focused]}>
+            <Text style={styles.strong}>{item.tribunalCode} · {formatCnjCaseNumber(item.caseNumber)}</Text>
+            <Text style={styles.small}>{item.availableOn.split("-").reverse().join("/")}{selected ? " · Em revisão" : drafts.has(item.id) ? " · Rascunho" : ""}</Text>
+          </Pressable>;
+        })}
+      </> : undefined}
+      footer={activeItem ? <View style={wideForm ? styles.actionRow : styles.tight}>
+        <View style={styles.actionRow}>
+          <ActionButton ref={drawerBack} label="Voltar aos resultados" secondary compact={!wideForm} disabled={busy} onPress={close} />
+          <ActionButton testID={`oab-discovery-resolve-${activeItem.id}`} label={busy ? "Salvando…" : "Salvar e concluir triagem"}
+            disabled={saveDisabled} secondary={Boolean(nextPending)} compact={!wideForm && Boolean(nextPending)}
+            accessibilityHint="Cadastra o processo ou reutiliza a ficha existente e salva os vínculos escolhidos."
+            onPress={() => void submit(activeItem)} />
+        </View>
         {nextPending ? <ActionButton label="Salvar e ir ao próximo" disabled={saveDisabled}
           onPress={() => void submit(activeItem, true)} /> : null}
       </View> : undefined}>
       {activeItem ? <View key={activeItem.id} style={styles.stack}>
         {notice ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{notice}</Text> : null}
-        <Text style={styles.small}>{activeItem.tribunalCode} · Publicação de {activeItem.availableOn.split("-").reverse().join("/")}</Text>
+        <View style={styles.serverWait}>
+          <View style={styles.flexible}>
+            <Text style={styles.strong}>{activeItem.tribunalCode} · Publicação de {activeItem.availableOn.split("-").reverse().join("/")}</Text>
+            <Text style={styles.small}>{activeItem.fromSaved ? "Registro salvo · Fonte: DJEN · Última observação em " : "Fonte: DJEN · Consultado em "}
+              {new Date(activeItem.checkedAt).toLocaleString("pt-BR")}</Text>
+            {activeItem.caseClass || activeItem.courtUnit ? <Text style={styles.small}>{[activeItem.caseClass, activeItem.courtUnit].filter(Boolean).join(" · ")}</Text> : null}
+          </View>
+        </View>
         {saveIssue ? <Text accessibilityLiveRegion="assertive" role="alert" style={styles.error}>{saveIssue}</Text> : null}
         {activeItem.existingCaseId ? <Text style={styles.small}>A ficha existente será reutilizada; não será criado um processo duplicado.</Text> : null}
-        <DjenRecipientPicker caseNumber={activeItem.caseNumber} initialRecipients={activeItem.recipients} disabled={busy || blocked}
-          onSelect={(name) => {
-            const matched = matchDjenClient(clients, name);
-            setClientId(matched?.id ?? null);
-            if (!matched || selectedMatter?.client?.id !== matched.id) setMatterId(null);
-            setNewClientName(matched ? "" : name);
-            setCreatingClient(!matched);
-          }} />
+        <View style={wideForm ? styles.formColumns : styles.stack}>
+        <View style={[styles.formSection, wideForm && styles.flexible]}>
+        <Heading compact>Cliente e assunto</Heading>
         {creatingClient ? <View style={styles.tight}>
           <Text style={styles.inputLabel}>Novo cliente</Text>
           <AccessibleTextInput testID={`oab-discovery-client-name-${activeItem.id}`} accessibilityLabel="Nome do novo cliente"
@@ -267,6 +327,14 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
             }} />
           <ActionButton label="Criar cliente rápido" secondary compact disabled={busy} onPress={() => { setClientId(null); setMatterId(null); setNewMatterTitle(""); setCreatingMatter(false); setNewClientName(""); setCreatingClient(true); }} />
         </>}
+        <DjenRecipientSuggestions recipients={activeItem.recipients ?? []} disabled={busy}
+          onSelect={(name) => {
+            const matched = matchDjenClient(clients, name);
+            setClientId(matched?.id ?? null);
+            if (!matched || selectedMatter?.client?.id !== matched.id) setMatterId(null);
+            setNewClientName(matched ? "" : name);
+            setCreatingClient(!matched);
+          }} />
         {creatingMatter ? <View style={styles.tight}>
           <Text style={styles.inputLabel}>Novo assunto</Text>
           <AccessibleTextInput testID={`oab-discovery-matter-title-${activeItem.id}`} accessibilityLabel="Nome do novo assunto"
@@ -285,10 +353,14 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
             onPress={() => { setMatterId(null); setNewMatterTitle(""); setCreatingMatter(true); }} />
         </>}
         {inferredClient ? <Text style={styles.small}>Este assunto já pertence a {inferredClient.displayName}; esse cliente será mantido no processo.</Text> : null}
+        </View>
+        <View style={wideForm ? styles.flexible : styles.stack}>
         <CourtCaseAssignmentPicker testID={`oab-discovery-assignment-${activeItem.id}`} members={officeMembers} value={assignmentDraft}
-          onChange={setAssignmentDraft} disabled={busy || blocked || assignmentLoading}
+          onChange={setAssignmentDraft} disabled={busy || assignmentLoading}
           loading={assignmentLoading} issue={assignmentIssue || null}
           onRetry={activeItem.existingCaseId ? () => void reloadAssignment(activeItem) : undefined} />
+        </View>
+        </View>
       </View> : null}
     </FormDrawer>
   </View>;
@@ -296,6 +368,9 @@ export function CourtCaseDiscoveryQueue({ searchItems, clients, matters, officeM
 
 const queueStyles = {
   row: { flexDirection: "row" as const, alignItems: "center" as const, justifyContent: "space-between" as const,
-    flexWrap: "wrap" as const, gap: space.sm, paddingVertical: space.sm, borderBottomWidth: 1, borderBottomColor: colors.line },
-  identity: { flexGrow: 1, flexShrink: 1, gap: space.xs },
+    flexWrap: "wrap" as const, gap: space.sm, paddingBottom: space.sm, borderBottomWidth: 1, borderBottomColor: colors.line },
+  item: { gap: space.sm, paddingVertical: space.md, borderBottomWidth: 1, borderBottomColor: colors.line },
+  identity: { gap: space.xs },
+  recipientLabel: { color: colors.ink, fontWeight: "700" as const },
+  actions: { justifyContent: "flex-start" as const },
 };

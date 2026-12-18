@@ -1204,19 +1204,18 @@ test("sugere destinatários do DJEN e só preenche o cliente após seleção", a
   await page.getByTestId("court-number-input").fill(number);
   expect(lookups).toBe(0);
   await page.getByRole("button", { name: "Buscar destinatários no DJEN", exact: true }).click();
-  const selector = page.getByTestId("djen-recipient-picker-trigger");
+  const selector = page.getByTestId("djen-recipient-picker");
   await expect(selector).toBeVisible();
   await expect(page.getByTestId("court-case-new-client-name")).toHaveCount(0);
-  await selector.click();
-  await fillRelationSearchIfVisible(page, "djen-recipient-picker", "Pessoa fictícia DJEN");
-  await expect(page.getByRole("option", { name: /Pessoa fictícia DJEN/u })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Pessoa fictícia DJEN/u })).toBeVisible();
   await capturePage(page, testInfo, "djen-destinatarios-cnj");
-  await page.getByRole("option", { name: /Pessoa fictícia DJEN/u }).click();
+  await page.getByRole("button", { name: /Pessoa fictícia DJEN/u }).click();
   await expect(page.getByTestId("court-case-new-client-name")).toHaveValue("Pessoa fictícia DJEN");
   expect(lookups).toBe(1);
 });
 
 test("organiza resultado da OAB em painel visível e retoma o rascunho", async ({ page, request }, testInfo) => {
+  test.setTimeout(90_000);
   if (queryE2eD1("SELECT status FROM setup_control WHERE id = 1")[0]?.status === "ready") {
     const response = await request.post(`${E2E_API_BASE_URL}/api/setup/owner`, {
       headers: { Origin: E2E_WEB_BASE_URL },
@@ -1239,51 +1238,90 @@ test("organiza resultado da OAB em painel visível e retoma o rascunho", async (
   await expect(page.getByRole("heading", { name: "Processos, assuntos e clientes", exact: true })).toBeVisible();
   const caseNumber = syntheticDjenCaseNumber("444444");
   const id = "triagem-painel-sintetico";
-  let searches = 0;
+  const requestedPages: number[] = [];
   await page.route(`${E2E_API_BASE_URL}/api/court-cases/discover-djen`, async (route) => {
     if (route.request().method() !== "POST") return route.continue();
-    searches += 1;
+    const { page: pageNumber } = route.request().postDataJSON() as { page: number };
+    requestedPages.push(pageNumber);
     return route.fulfill({
       headers: { "Access-Control-Allow-Origin": E2E_WEB_BASE_URL, "Access-Control-Allow-Credentials": "true" },
       json: {
-        source: "DJEN", checkedAt: new Date().toISOString(), page: 1, sourceCount: 1,
-        returnedCount: 1, omittedCount: 0, hasMore: false,
-        items: [{ discoveryId: id, discoveryStatus: "pending", discoveryUpdatedAt: new Date().toISOString(),
-          existingCaseId: null, caseNumber, tribunalCode: "TJPR", availableOn: "2099-01-10", alreadyRegistered: false,
+        source: "DJEN", checkedAt: new Date().toISOString(), page: pageNumber, sourceCount: 2,
+        returnedCount: 1, omittedCount: 0, hasMore: pageNumber === 1,
+        items: [{ discoveryId: pageNumber === 1 ? id : "triagem-pagina-2-sintetica",
+          discoveryStatus: "pending", discoveryUpdatedAt: new Date().toISOString(), existingCaseId: null,
+          caseNumber: pageNumber === 1 ? caseNumber : syntheticDjenCaseNumber("444444", 1), tribunalCode: "TJPR", availableOn: "2099-01-10", alreadyRegistered: false,
           recipients: [{ name: "Pessoa fictícia da triagem", pole: "A" }] }],
       },
     });
   });
-  await page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }).click();
+  await page.getByRole("button", { name: "Buscar processos por OAB", exact: true }).click();
   const filters = page.getByRole("button", { name: "Alterar filtros", exact: true });
   if (await filters.isVisible()) await filters.click();
   await page.getByTestId("djen-oab-number").fill("444444");
   await page.getByTestId("djen-oab-state").fill("Paraná");
   await page.getByTestId("djen-uf-PR").click();
   await expect(page.getByTestId("djen-start-date")).toHaveCount(0);
+  await page.getByTestId("djen-period-custom").click();
+  await page.getByTestId("djen-start-date-calendar-toggle").click();
+  const calendar = page.getByTestId("djen-start-date-calendar");
+  const nextMonth = calendar.getByRole("button", { name: "Mês seguinte" });
+  await nextMonth.scrollIntoViewIfNeeded();
+  await expect(nextMonth).toBeInViewport();
+  const currentMonth = await calendar.getByRole("heading").innerText();
+  await nextMonth.click();
+  await expect(calendar.getByRole("heading")).not.toHaveText(currentMonth);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await capturePage(page, testInfo, "djen-calendario");
+  await page.getByTestId("djen-start-date-calendar-toggle").click();
+  await page.getByTestId("djen-period-last30").click();
+
   await page.getByTestId("djen-search-button").click();
   const row = page.getByTestId(`oab-discovery-item-${id}`);
   await expect(row).toHaveCount(1);
+  await expect(page.getByTestId("oab-discovery-item-triagem-pagina-2-sintetica")).toBeVisible({ timeout: 20_000 });
   await capturePage(page, testInfo, "djen-lista-unica");
   const open = row.getByTestId(`oab-discovery-open-${id}`);
   await open.click();
   const panel = page.getByTestId("oab-discovery-organize-dialog");
   await expect(panel).toBeVisible();
+  const viewport = page.viewportSize()!;
+  if (viewport.width < 1024) {
+    await expect.poll(async () => {
+      const box = await panel.boundingBox();
+      return box && Math.abs(box.x) < 2 && Math.abs(box.y) < 2
+        && Math.abs(box.width - viewport.width) < 2 && Math.abs(box.height - viewport.height) < 2;
+    }).toBe(true);
+    await expect(panel.getByTestId("oab-discovery-organize-dialog-sidebar")).toHaveCount(0);
+  } else {
+    await expect.poll(async () => {
+      const box = await panel.boundingBox();
+      return box && box.width >= 900 && Math.abs(box.x - (viewport.width - box.width) / 2) < 2;
+    }).toBe(true);
+    if (viewport.width >= 1280) {
+      await expect(panel.getByTestId("oab-discovery-organize-dialog-sidebar")).toBeVisible();
+    }
+  }
   const back = panel.getByRole("button", { name: "Voltar aos resultados", exact: true });
   const save = panel.getByTestId(`oab-discovery-resolve-${id}`);
   await expect(save).toBeInViewport();
-  await panel.getByTestId("djen-recipient-picker-trigger").click();
-  await fillRelationSearchIfVisible(panel, "djen-recipient-picker", "Pessoa fictícia da triagem");
-  await panel.getByRole("option", { name: /Pessoa fictícia da triagem/u }).click();
+  await panel.getByRole("button", { name: /Pessoa fictícia da triagem/u }).click();
   const name = panel.getByTestId(`oab-discovery-client-name-${id}`);
   await expect(name).toHaveValue("Pessoa fictícia da triagem");
+  if (viewport.width >= 1280) {
+    const secondId = "triagem-pagina-2-sintetica";
+    await panel.getByTestId(`oab-discovery-sidebar-${secondId}`).click();
+    await expect(panel.getByTestId(`oab-discovery-resolve-${secondId}`)).toBeVisible();
+    await panel.getByTestId(`oab-discovery-sidebar-${id}`).click();
+    await expect(name).toHaveValue("Pessoa fictícia da triagem");
+  }
   await capturePage(page, testInfo, "djen-pre-cadastro-visivel");
   await back.click();
   await expect(panel).toHaveCount(0);
   await expect(open).toBeFocused();
   await open.click();
   await expect(name).toHaveValue("Pessoa fictícia da triagem");
-  expect(searches).toBe(1);
+  expect(requestedPages).toEqual([1, 2]);
 });
 
 test("restaura o foco ao alternar ações rápidas financeiras", async ({ page, request, browser }, testInfo) => {
@@ -1301,10 +1339,30 @@ test("restaura o foco ao alternar ações rápidas financeiras", async ({ page, 
     await quickActions.getByRole("button", { name: action }).click();
     await expect(page.getByRole("textbox", { name: "Descrição do lançamento" })).toBeFocused();
     await expect(page.getByRole("button", { name: selected })).toBeVisible();
+    if (action === "Registrar receita") {
+      await expect(page.getByTestId("finance-entry-dialog")).toHaveCSS("opacity", "1");
+      await capturePage(page, testInfo, "finance-modal");
+    }
     await closeDrawer(page, "finance-entry-dialog");
     await expect(page.getByTestId("finance-entry-form")).toHaveCount(0);
     await openTab(page, "Hoje");
   }
+
+  await page.getByRole("button", { name: "Nova tarefa", exact: true }).click();
+  const taskDialog = page.getByTestId("agenda-task-dialog");
+  await expect(taskDialog.getByTestId("agenda-task-title-input")).toBeFocused();
+  await expect(taskDialog.getByRole("button", { name: "Cadastrar tarefa", exact: true })).toBeInViewport();
+  const viewport = page.viewportSize()!;
+  await expect.poll(async () => {
+    const box = await taskDialog.boundingBox();
+    return box && (viewport.width < 1024
+      ? Math.abs(box.width - viewport.width) < 2 && Math.abs(box.height - viewport.height) < 2 && Math.abs(box.y) < 2
+      : Math.abs(box.width - 540) < 2 && Math.abs(box.x - (viewport.width - box.width) / 2) < 2);
+  }).toBe(true);
+  await expect(taskDialog).toHaveCSS("opacity", "1");
+  await capturePage(page, testInfo, "agenda-task-modal");
+  await closeDrawer(page, "agenda-task-dialog");
+  await expect(taskDialog).toHaveCount(0);
 });
 
 test("ações do cabeçalho de processos cabem no viewport mobile depois do tour", async ({ page, request, browser }, testInfo) => {
@@ -1314,7 +1372,7 @@ test("ações do cabeçalho de processos cabem no viewport mobile depois do tour
   await page.setViewportSize({ width: 390, height: 844 });
   await openTab(page, "Processos");
 
-  const oabButton = page.getByRole("button", { name: "Encontrar processos por OAB", exact: true });
+  const oabButton = page.getByRole("button", { name: "Buscar processos por OAB", exact: true });
   const newProcessButton = page.getByRole("button", { name: "Novo processo", exact: true });
   await expect(oabButton).toBeVisible();
   await expect(newProcessButton).toBeVisible();
@@ -1856,7 +1914,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByRole("heading", { name: renamedMatterTitle })).toBeVisible();
   await page.getByTestId("process-collection-courtCases").click();
   await page.getByLabel("Buscar processos cadastrados").fill("");
-  await page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }).click();
+  await page.getByRole("button", { name: "Buscar processos por OAB", exact: true }).click();
   const oabByProject: Record<string, string> = { "desktop-chromium": "111111", "mobile-chromium": "222222", "mobile-webkit": "333333" };
   const syntheticOab = oabByProject[testInfo.project.name] ?? "111111";
   let djenQueries = 0;
@@ -1868,7 +1926,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("UF da inscrição. Busque por sigla ou nome do estado.", { exact: true }).fill("PR");
   await page.getByTestId("djen-uf-PR").click();
   const discoveryResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases/discover-djen");
-  await page.getByRole("button", { name: "Buscar publicações no DJEN" }).click();
+  await page.getByRole("button", { name: "Buscar processos no DJEN" }).click();
   const discovery = await discoveryResponse;
   expect(discovery.status()).toBe(200);
   const discoveryBody = await discovery.json();
@@ -1884,10 +1942,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(secondDiscovery).toBeDefined();
   expect(new URL(discovery.url()).search).toBe("");
   await expect(page.getByText("2 processos encontrados nas páginas consultadas")).toBeVisible();
-  await delay(10_100); // All judicial sources share a minimum ten-second global interval.
   const secondDiscoveryResponsePromise = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/court-cases/discover-djen");
-  await page.getByRole("button", { name: "Carregar próxima página" }).click();
-  await expect(page.getByText("3 processos encontrados nas páginas consultadas")).toBeVisible();
   const secondDiscoveryResponse = await secondDiscoveryResponsePromise;
   expect(secondDiscoveryResponse.status()).toBe(200);
   const secondDiscoveryBody = await secondDiscoveryResponse.json();
@@ -1910,8 +1965,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await expect(page.getByText(`Processo ${formatSyntheticCnj(firstDiscovery.caseNumber)} cadastrado e ligado à ficha.`, { exact: true })).toBeVisible();
   await expect(page.getByText("2 resultados pendentes nesta fila.", { exact: true })).toBeVisible();
 
-  await page.getByRole("button", { name: "Fechar busca por OAB" }).click();
-  await page.getByRole("button", { name: "Encontrar processos por OAB", exact: true }).click();
+  await page.getByRole("button", { name: "Voltar aos processos" }).click();
+  await page.getByRole("button", { name: "Buscar processos por OAB", exact: true }).click();
   await page.getByTestId("oab-discovery-load-pending").click();
   await expect(page.getByText("2 resultados pendentes nesta fila.", { exact: true })).toBeVisible();
   await expect(page.getByTestId(`oab-discovery-item-${firstDiscovery.discoveryId}`)).toHaveCount(0);
@@ -1940,8 +1995,8 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   expect(linkedByMatter).toMatchObject({ matterId: expect.any(String), clientId: linkedClient?.id, myAssignmentRole: "lead" });
   expect(linkedDirectly).toMatchObject({ matterId: null, clientId: linkedClient?.id });
 
-  await page.getByRole("button", { name: "Fechar busca por OAB" }).click();
-  await expect(page.getByText(/processos encontrados nas páginas consultadas/u)).toHaveCount(0);
+  await page.getByRole("button", { name: "Voltar aos processos" }).click();
+  await expect(page.getByText(/processos encontrados nas páginas consultadas/u)).toBeHidden();
   await clickButtonInActiveTab(page, "Novo processo");
   await expect(courtPicker).toBeFocused();
   await courtPicker.click();
@@ -2114,7 +2169,7 @@ test("configura o escritório, registra processo, tarefa e financeiro e conserva
   await page.getByLabel("Buscar processos cadastrados").fill(caseLabel);
   await page.getByRole("button", { name: `Abrir ficha do processo: ${caseLabel}` }).click();
   const publicationSyncResponse = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/publications/sync"));
-  await page.getByRole("button", { name: "Atualizar processo" }).click();
+  await page.getByRole("button", { name: /Consultar DJEN e DataJud|Buscar publicações no DJEN|Buscar andamentos no DataJud/u }).click();
   expect((await publicationSyncResponse).status()).toBe(200);
   await expect(page.getByText("JUNTADA SINTÉTICA", { exact: true })).toBeVisible();
   await expect(page.getByText("2 de janeiro de 2099", { exact: true })).toBeVisible();

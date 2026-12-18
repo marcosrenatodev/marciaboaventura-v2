@@ -8,8 +8,8 @@ Use o [plano 12](12_REESTRUTURACAO_VISUAL_LOVABLE.md) para composição e compor
 
 - [ ] Trocar o campo de texto da UF por um seletor com as 27 opções válidas. Mostrar sigla e nome, com busca por ambos. Deixar a pessoa escolher explicitamente a UF da inscrição.
 - [ ] Abrir com **Últimos 30 dias** selecionado. Oferecer calendário em **Personalizar período**, com datas exibidas em **DD/MM/AAAA** e enviadas à API em `AAAA-MM-DD`. Mostrar também a data no padrão brasileiro no resumo e nos resultados.
-- [ ] Colocar a validação junto de cada campo. Usar mensagens como **Informe o número da OAB**, **Selecione a UF da inscrição**, **A data final precisa ser igual ou posterior à inicial** e **Escolha um período de até 31 dias**. Manter os valores digitados e levar o foco ao primeiro erro ao enviar.
-- [ ] Conferir período de um dia, limite inclusivo de 31 dias, intervalo invertido, virada de mês, data inexistente e número de OAB vazio ou inválido. Confirmar que entrada inválida não faz consulta e que as falhas do DJEN aparecem separadas dos erros do formulário.
+- [ ] Colocar a validação junto de cada campo. Usar mensagens como **Informe o número da OAB**, **Selecione a UF da inscrição**, **A data final precisa ser igual ou posterior à inicial** e **Escolha um período de até 365 dias**. Manter os valores digitados e levar o foco ao primeiro erro ao enviar.
+- [ ] Conferir período de um dia, limite inclusivo de 365 dias, intervalo invertido, virada de mês, data inexistente e número de OAB vazio ou inválido. Confirmar que entrada inválida não faz consulta e que as falhas do DJEN aparecem separadas dos erros do formulário.
 - [ ] Reproduzir a repetição visual vista na captura com o painel aberto e durante a rolagem. O código atual declara uma instância do painel na tela. Conferir captura normal e DOM para descobrir se há duplicação real ou repetição produzida pela captura longa.
 
 ## P1 · Autocomplete de tribunal no cadastro de processo

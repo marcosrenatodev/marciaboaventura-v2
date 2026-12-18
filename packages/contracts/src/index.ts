@@ -480,6 +480,7 @@ export const CourtPublicationsResponseSchema = z.object({
 }).strict();
 
 export const DjenDiscoveryPageLimit = 10;
+export const DjenDiscoveryPeriodLimitDays = 365;
 const oabStates = ["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO"] as const;
 
 export const ProfessionalOabSchema = z.object({
@@ -497,7 +498,7 @@ export const DjenDiscoveryRequestSchema = ProfessionalOabSchema.extend({
   page: z.number().int().min(1).max(DjenDiscoveryPageLimit),
 }).strict().refine(({ startDate, endDate }) => {
   const elapsed = Date.parse(endDate) - Date.parse(startDate);
-  return elapsed >= 0 && elapsed < 31 * 86_400_000;
+  return elapsed >= 0 && elapsed < DjenDiscoveryPeriodLimitDays * 86_400_000;
 });
 
 export const DjenRecipientSchema = z.object({
@@ -531,6 +532,8 @@ export const DjenDiscoveryResponseSchema = z.object({
     caseNumber: z.string().regex(/^[0-9]{20}$/).refine(isValidCnjCaseNumber),
     tribunalCode: z.string().regex(/^[A-Z0-9]{2,12}$/),
     availableOn: DateOnlySchema,
+    caseClass: z.string().trim().min(1).max(250).optional(),
+    courtUnit: z.string().trim().min(1).max(250).optional(),
     alreadyRegistered: z.boolean(),
     recipients: z.array(DjenRecipientSchema).max(250).optional(),
   }).strict()).max(5),

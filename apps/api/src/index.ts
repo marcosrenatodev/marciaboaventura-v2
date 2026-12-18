@@ -1,3 +1,4 @@
+import { handleGoogleCalendar } from "./google-calendar";
 import { officeMcpBulkRemovalSchema } from "./mcp-inputs";
 import { agendaFrom, foldedField, searchNeedle, workspaceSearch } from "./workspace-search";
 import { expo } from "@better-auth/expo";
@@ -170,6 +171,8 @@ type Bindings = Env & {
   SERVICE_MODE?: string;
   MARCIA_E2E_AUTH_FIXTURES?: string;
   MARCIA_E2E_AUTH_CONTROL_SECRET?: string;
+  GOOGLE_CALENDAR_CLIENT_ID?: string;
+  GOOGLE_CALENDAR_CLIENT_SECRET?: string;
   MCP_TEST_ENABLED?: string;
   MCP_OAUTH_ENABLED?: string;
   MCP_RESOURCE_URL?: string;
@@ -3888,6 +3891,12 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
         : parsed.data;
       const preview = await privateMcpMutationPreview(env, actor, mutation);
       if (!preview.ok) return preview;
+      if ((mutation.operation === "task.create" || mutation.operation === "appointment.create") && mutation.addToGoogleCalendar) {
+        if (mutation.operation === "task.create" && !mutation.data.scheduledOn) {
+          return { ok: false, error: "google_calendar_requires_task_date" };
+        }
+        preview.preview.proposed = { ...preview.preview.proposed, "Adicionar ao Google Agenda": true };
+      }
       return createPrivateMcpProposal(env, actor, "office", mutation.operation, mutation, preview.preview, false);
     },
     async prepareBulkRemoval(actor, input) {
@@ -3946,7 +3955,18 @@ function privateMcpServices(env: Bindings): OfficeMcpServices {
       let response: Response | null = null;
       try { response = await executePrivateMcpMutation(env, actor, parsed.data, proposalId); }
       catch { /* reconcile through the request-id audit; never execute this proposal twice */ }
-      return privateMcpCompleteMutation(env, actor, proposalId, "office", proposal.operation, response);
+      const outcome = await privateMcpCompleteMutation(env, actor, proposalId, "office", proposal.operation, response);
+      if (!response?.ok || (parsed.data.operation !== "task.create" && parsed.data.operation !== "appointment.create")
+        || !parsed.data.addToGoogleCalendar) return outcome;
+      const created = z.object({ item: z.object({ id: OpaqueIdSchema }) }).safeParse(await response.json().catch(() => null));
+      if (!created.success) return { ...outcome, googleCalendar: "not_confirmed" };
+      const target = { kind: parsed.data.operation === "task.create" ? "task" : "appointment", id: created.data.item.id };
+      try {
+        const event = await handleGoogleCalendar(new Request("https://mcp.internal/api/google-calendar/events", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(target),
+        }), env, actor, await integrationEncryptionKey(env));
+        return { ...outcome, googleCalendar: event.ok ? "added" : "not_confirmed" };
+      } catch { return { ...outcome, googleCalendar: "not_confirmed" }; }
     },
     async prepareDeadline(actor, input: OfficeMcpDeadlineInput) {
       const parsed = officeMcpDeadlineInputSchema.safeParse(input);
@@ -5367,6 +5387,57 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
   }
 }
 
+const permanentDeletion = {
+  client: { table: "clients", id: "client_id", eligible: `status = 'archived'
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE tenant_id = ?1 AND client_id = ?2)
+    AND NOT EXISTS (SELECT 1 FROM appointments WHERE tenant_id = ?1 AND client_id = ?2)` },
+  court_case: { table: "court_cases", id: "case_id", eligible: `status = 'archived' AND deleted_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE tenant_id = ?1 AND (case_id = ?2 OR origin_case_id = ?2))` },
+  financial_entry: { table: "financial_entries", id: "entry_id", eligible: "deleted_at IS NULL AND plan_id IS NULL" },
+} as const;
+
+async function deleteOfficeRecord(request: Request, env: Bindings, auth: TenantSession,
+  entity: keyof typeof permanentDeletion, id: string): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const version = ExpectedUpdatedAtSchema.safeParse(await readJson(request));
+  if (!version.success) return jsonResponse({ error: "invalid_request" }, 400);
+  const rule = permanentDeletion[entity];
+  const match = `tenant_id = ?1 AND ${rule.id} = ?2 AND updated_at = ?3 AND ${rule.eligible}`;
+  const args = [auth.tenant.id, id, version.data.expectedUpdatedAt] as const;
+  const statements: D1PreparedStatement[] = [];
+  if (entity === "court_case") {
+    statements.push(env.DB.prepare(`UPDATE court_case_discoveries SET
+      linked_case_id = NULL, status = CASE WHEN status = 'linked' THEN 'pending' ELSE status END,
+      updated_at = ?4, updated_by_user_id = ?5
+      WHERE tenant_id = ?1 AND linked_case_id = ?2 AND EXISTS (SELECT 1 FROM court_cases WHERE ${match})`)
+      .bind(...args, new Date().toISOString(), auth.user.id));
+    for (const table of ["court_case_assignments", "court_case_clients"]) {
+      statements.push(env.DB.prepare(`DELETE FROM ${table} WHERE tenant_id = ?1 AND case_id = ?2
+        AND EXISTS (SELECT 1 FROM court_cases WHERE ${match})`).bind(...args));
+    }
+  }
+  statements.push(env.DB.prepare(`DELETE FROM ${rule.table} WHERE ${match}`).bind(...args));
+  statements.push(env.DB.prepare(`INSERT INTO permanent_deletion_events
+    (tenant_id, event_id, actor_user_id, entity_type, entity_id, created_at, request_id)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE changes() = 1`)
+    .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entity, id, new Date().toISOString(),
+      request.headers.get("CF-Ray") ?? crypto.randomUUID()));
+  try {
+    const results = await env.DB.batch(statements);
+    if (results.at(-1)?.meta.changes === 1) return jsonResponse({ deletedId: id }, 200);
+    const row = await env.DB.prepare(`SELECT updated_at FROM ${rule.table} WHERE tenant_id = ?1 AND ${rule.id} = ?2`)
+      .bind(auth.tenant.id, id).first<{ updated_at: string }>();
+    if (!row) return jsonResponse({ error: "not_found" }, 404);
+    return jsonResponse({ error: row.updated_at === version.data.expectedUpdatedAt ? "record_delete_blocked" : "conflict" }, 409);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (message.includes("FOREIGN KEY") || message.includes("client_has_documents")) {
+      return jsonResponse({ error: "record_delete_blocked" }, 409);
+    }
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
+}
+
 async function updateFinancialEntry(request: Request, env: Bindings, auth: TenantSession, itemId: string): Promise<Response> {
   const parsed = FinancialEntryUpdateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
@@ -6110,7 +6181,7 @@ export default {
     const isMcpOAuthRoute = pathname === "/mcp" || pathname === "/authorize" || pathname.startsWith("/oauth/")
       || pathname.startsWith("/.well-known/oauth-");
     if (isMcpOAuthRoute) {
-      if (env.MCP_OAUTH_ENABLED !== "true") return jsonResponse({ error: "not_found" }, 404);
+      if (String(env.MCP_OAUTH_ENABLED) !== "true") return jsonResponse({ error: "not_found" }, 404);
       if (!env.OAUTH_KV || !env.MCP_RESOURCE_URL || !env.MCP_ISSUER_URL) {
         return jsonResponse({ error: "mcp_not_configured" }, 503);
       }
@@ -6495,10 +6566,24 @@ export default {
         if (clientSegments.length === 4 && clientSegments[3] === "overview" && request.method === "GET") {
           return secureApiResponse(await clientOverview(env, auth, clientId, request), cors);
         }
+        if (clientSegments.length === 3 && request.method === "DELETE") return secureApiResponse(await deleteOfficeRecord(request, env, auth, "client", clientId), cors);
         if (clientSegments.length === 3 && request.method === "PATCH") return secureApiResponse(await updateClient(request, env, auth, clientId), cors);
         if (clientSegments.length === 4 && clientSegments[3] === "status" && request.method === "POST") return secureApiResponse(await changeClientStatus(request, env, auth, clientId), cors);
-        return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "PATCH, POST, OPTIONS" }), cors);
+        return secureApiResponse(jsonResponse({ error: "method_not_allowed" }, 405, { Allow: "PATCH, POST, DELETE, OPTIONS" }), cors);
       }
+      if (pathname === "/api/google-calendar" || pathname.startsWith("/api/google-calendar/")) {
+        const auth = await tenantSession(request, env);
+        const session = auth ? await privateMcpCurrentSession(request, env, executionContext) : null;
+        if (!auth || !session || auth.user.id !== session.user.id) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        if (request.method === "POST") {
+          const limited = await mutationRateLimitResponse(env, ["tenant", auth.tenant.id, "user", auth.user.id, "calendar-write"], apiRateLimitPolicies.authenticatedWrites);
+          if (limited) return secureApiResponse(limited, cors);
+        }
+        return secureApiResponse(await handleGoogleCalendar(request, env, {
+          tenantId: auth.tenant.id, userId: auth.user.id, sessionId: session.session.id,
+        }, await integrationEncryptionKey(env)), cors);
+      }
+
       const resources: Record<string, DomainEntity> = {
         matters: "matter",
         "court-cases": "court_case",
@@ -6521,8 +6606,12 @@ export default {
       if (entityById) {
         const id = segments[2]!;
         if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) return jsonResponse({ error: "not_found" }, 404, cors);
+        if ((entityById === "court_case" || entityById === "financial_entry") && request.method === "DELETE") {
+          return secureApiResponse(await deleteOfficeRecord(request, env, auth, entityById, id), cors);
+        }
         if (entityById === "court_case" && request.method === "GET") return secureApiResponse(await getCourtCase(env, auth, id), cors);
-        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: entityById === "court_case" ? "GET, PATCH, OPTIONS" : "PATCH, OPTIONS" });
+        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: entityById === "court_case" ? "GET, PATCH, DELETE, OPTIONS"
+          : entityById === "financial_entry" ? "PATCH, DELETE, OPTIONS" : "PATCH, OPTIONS" });
         if (entityById === "financial_entry") return secureApiResponse(await updateFinancialEntry(request, env, auth, id), cors);
         if (entityById === "matter") return secureApiResponse(await updateMatter(request, env, auth, id), cors);
         if (entityById === "court_case") return secureApiResponse(await updateMatterOrCourtCase(request, env, auth, entityById, id), cors);

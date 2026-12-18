@@ -45,25 +45,19 @@ O workflow `institutional.yml` pode publicar a `main`. Configure a variável `CL
 
 ### App Expo
 
-O comando `pnpm run dev` na raiz inicia apenas o site público Vite em `http://localhost:3000`; `/escritorio` é uma demonstração fictícia e não mostra o app privado. Para executar o produto localmente, use dois terminais na raiz do repositório.
+Para rodar o app do escritório, execute na raiz do repositório:
 
-1. A configuração local já foi preparada neste checkout: `apps/api/.dev.vars` contém secrets aleatórios apenas para desenvolvimento, e `apps/mobile/.env.local` aponta para `http://localhost:8787`. Os dois arquivos são ignorados pelo Git. Em uma instalação nova, copie os `.example` correspondentes e substitua os placeholders conforme [apps/api/README.md](apps/api/README.md); nunca use esses valores para produção.
-2. No **Terminal 1**, aplique as migrations locais e mantenha a API em execução:
-
-```sh
-pnpm --filter @marcia/api db:migrate:local
-pnpm --filter @marcia/api dev
+```bash
+pnpm run dev:escritorio
 ```
 
-3. No **Terminal 2**, inicie a versão Web do app Expo:
+O comando aplica as migrações no D1 local e inicia a API e o Expo Web no mesmo terminal. Abra [http://localhost:8081](http://localhost:8081). Encerre os serviços com **Ctrl+C**.
 
-```sh
-pnpm --filter @marcia/mobile web
-```
+Em um checkout novo, rode `pnpm install --frozen-lockfile` e prepare `apps/api/.dev.vars` e `apps/mobile/.env.local` a partir dos respectivos `.example`. Gere os segredos de desenvolvimento conforme o [README da API](apps/api/README.md#configuração-local). Para usar os endereços acima, configure `AUTH_BASE_URL` e `EXPO_PUBLIC_API_URL` como `http://localhost:8787` e `WEB_ORIGIN` como `http://localhost:8081`. Use o mesmo hostname no navegador e nas configurações para manter a sessão.
 
-4. Abra `http://localhost:8081` no navegador. Use `localhost` tanto no app quanto na API para que o navegador mantenha o cookie de sessão. Se o Expo escolher outra porta, ajuste `WEB_ORIGIN` em `apps/api/.dev.vars` e reinicie o Wrangler. Na primeira visita, escolha **Primeira configuração do escritório**. Use o valor de `SETUP_OWNER_TOKEN` do arquivo local `apps/api/.dev.vars` junto com nome, e-mail e senha.
+No primeiro acesso, escolha **Primeira configuração do escritório** e use o `SETUP_OWNER_TOKEN` de `apps/api/.dev.vars` com nome, e-mail e senha de teste. Use dados fictícios no ambiente local.
 
-Essa execução usa Worker/D1 local. Ela não acessa tribunais, Google, Microsoft ou redes sociais e não publica nada. Se o objetivo for apenas ver o site público, aí sim use `pnpm run dev` e abra `http://localhost:3000`.
+Para rodar o site institucional, use `pnpm dev` e abra `http://localhost:3000`.
 
 ### Sessão isolada de usabilidade
 

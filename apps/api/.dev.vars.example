@@ -21,3 +21,7 @@ DJEN_ENVIRONMENT=homologation
 DATAJUD_ENABLED=false
 DATAJUD_PUBLIC_API_KEY=
 DATAJUD_TEST_FIXTURES=false
+
+# Google Agenda (opcional). Configure um cliente OAuth Web próprio antes de conectar.
+# GOOGLE_CALENDAR_CLIENT_ID=
+# GOOGLE_CALENDAR_CLIENT_SECRET=
