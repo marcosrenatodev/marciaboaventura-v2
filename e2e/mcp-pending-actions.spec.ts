@@ -1,11 +1,12 @@
 import { expect, request as playwrightRequest, test, type APIRequestContext, type Page, type TestInfo } from "@playwright/test";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   E2E_API_BASE_URL,
   E2E_D1_DIR,
+  E2E_MAINTENANCE_API_BASE_URL,
   E2E_SETUP_TOKEN,
   E2E_USER,
   E2E_WEB_BASE_URL,
@@ -54,7 +55,7 @@ function proposalRow(options: {
   proposalId: string;
   tenantId: string;
   userId: string;
-  sessionId: string;
+  grantId: string;
   createdAt: string;
   expiresAt: string;
   preview: Record<string, unknown>;
@@ -67,8 +68,8 @@ function proposalRow(options: {
     data: { displayName: "Conteúdo sintético que não pode aparecer na prévia" },
   });
   return `INSERT INTO mcp_mutation_proposals
-    (tenant_id, proposal_id, user_id, session_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at)
-    VALUES (${quoteSql(options.tenantId)}, ${quoteSql(options.proposalId)}, ${quoteSql(options.userId)}, ${quoteSql(options.sessionId)},
+    (tenant_id, proposal_id, user_id, grant_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at)
+    VALUES (${quoteSql(options.tenantId)}, ${quoteSql(options.proposalId)}, ${quoteSql(options.userId)}, ${quoteSql(options.grantId)},
       ${quoteSql(options.proposalKind ?? "office")}, ${quoteSql(options.operation ?? "client.create")}, ${quoteSql(payload)}, ${quoteSql(JSON.stringify(options.preview))},
       ${quoteSql(options.createdAt)}, ${quoteSql(options.expiresAt)});`;
 }
@@ -106,7 +107,8 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
   const actor = await signInWithSyntheticOwner(page, request);
   // Desktop and mobile projects share the disposable local D1; remove only this
   // synthetic owner's prior MCP fixture rows so each viewport starts isolated.
-  executeSyntheticD1Sql(`DELETE FROM mcp_mutation_proposals WHERE user_id = ${quoteSql(actor.userId)};`);
+  executeSyntheticD1Sql(`DELETE FROM mcp_mutation_proposals WHERE user_id = ${quoteSql(actor.userId)}; DELETE FROM mcp_oauth_grants WHERE user_id = ${quoteSql(actor.userId)};`);
+  const grantId = randomUUID();
   const originHeaders = { Cookie: actor.cookieHeader, Origin: E2E_WEB_BASE_URL };
   const now = Date.now();
   const expiresAt = new Date(now + 5 * 60_000).toISOString();
@@ -130,7 +132,7 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
     proposalId: String(proposalId),
     tenantId: actor.tenantId,
     userId: actor.userId,
-    sessionId: actor.sessionId,
+    grantId: grantId,
     createdAt: new Date(now + Number(offset) * 1_000).toISOString(),
     expiresAt,
     proposalKind: Number(offset) === 3 ? "deadline" : "office",
@@ -175,7 +177,7 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
     proposalId: proposals.expired,
     tenantId: actor.tenantId,
     userId: actor.userId,
-    sessionId: actor.sessionId,
+    grantId: grantId,
     createdAt: new Date(now - 10 * 60_000).toISOString(),
     expiresAt: new Date(now - 1_000).toISOString(),
     preview: { proposed: { displayName: "Pedido vencido" } },
@@ -184,7 +186,7 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
     proposalId: proposals.wrongUser,
     tenantId: actor.tenantId,
     userId: "usuario-sintetico-diferente",
-    sessionId: actor.sessionId,
+    grantId: grantId,
     createdAt: new Date(now + 5_000).toISOString(),
     expiresAt,
     preview: { proposed: { displayName: "Pedido de outra pessoa" } },
@@ -193,11 +195,13 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
     proposalId: proposals.noMembership,
     tenantId: "escritorio-sintetico-sem-membership",
     userId: actor.userId,
-    sessionId: actor.sessionId,
+    grantId: grantId,
     createdAt: new Date(now + 6_000).toISOString(),
     expiresAt,
     preview: { proposed: { displayName: "Pedido sem vínculo ativo" } },
   }));
+  fixtureSql.unshift(`INSERT INTO mcp_oauth_grants (grant_id, provider_grant_id, user_id, tenant_id, client_id, scopes_json, authorized_at, expires_at)
+    VALUES (${quoteSql(grantId)}, ${quoteSql(randomUUID())}, ${quoteSql(actor.userId)}, ${quoteSql(actor.tenantId)}, 'synthetic-client', '["office:connect","office:write"]', ${quoteSql(new Date(now).toISOString())}, ${quoteSql(expiresAt)});`);
   executeSyntheticD1Sql(fixtureSql.join("\n"));
 
   const anonymousRequest = await playwrightRequest.newContext();
@@ -235,11 +239,11 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
   await expect(page.getByText(/16\/12\/2026/).filter({ hasText: ", 12:30" })).toBeVisible();
   await expect(page.getByText(/2026-12-16T15:30:00/)).toHaveCount(0);
   await expect(page.getByText("Esta prévia tem dados que a tela não consegue conferir com segurança.")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Autorizar esta ação" }).last()).toBeDisabled();
+  await expect(page.getByTestId(`mcp-proposal-${proposals.opaque}`).getByRole("button", { name: "Autorizar esta ação" })).toBeDisabled();
 
   const evidenceDirectory = resolve(".local/mcp-piloto/evidence");
   await mkdir(evidenceDirectory, { recursive: true });
-  const approveButton = page.getByRole("button", { name: "Autorizar esta ação" }).first();
+  const approveButton = page.getByTestId(`mcp-proposal-${proposals.approve}`).getByRole("button", { name: "Autorizar esta ação" });
   await approveButton.scrollIntoViewIfNeeded();
   await expect(approveButton).toBeInViewport();
   await page.screenshot({
@@ -253,7 +257,7 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
   expect((await approveRequest).status()).toBe(200);
   await expect(page.getByText("Autorização registrada. Volte à conversa do ChatGPT para concluir a ação. Nada foi gravado ainda.")).toBeVisible();
   const revokeRequest = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/${proposals.approve}/revoke`));
-  const revokeButton = page.getByRole("button", { name: "Cancelar autorização" }).first();
+  const revokeButton = page.getByTestId(`mcp-proposal-${proposals.approve}`).getByRole("button", { name: "Cancelar autorização" });
   await revokeButton.scrollIntoViewIfNeeded();
   await expect(revokeButton).toBeInViewport();
   await revokeButton.click();
@@ -266,7 +270,7 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
   expect(replayApproval.status()).toBe(409);
 
   const denyRequest = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/${proposals.deny}/deny`));
-  await page.getByRole("button", { name: "Recusar" }).first().click();
+  await page.getByTestId(`mcp-proposal-${proposals.deny}`).getByRole("button", { name: "Recusar" }).click();
   expect((await denyRequest).status()).toBe(200);
   await expect(page.getByText("Pedido recusado. Nenhuma alteração foi feita no escritório.")).toBeVisible();
 
@@ -297,4 +301,74 @@ test("revisa, aprova, recusa e impede replay de pedidos MCP no app", async ({ pa
   expect(race.map((response) => response.status()).sort()).toEqual([200, 409]);
   const raceState = querySyntheticD1(`SELECT approved_at, denied_at FROM mcp_mutation_proposals WHERE proposal_id = ${quoteSql(proposals.race)};`)[0];
   expect(Boolean(raceState?.approved_at) !== Boolean(raceState?.denied_at)).toBe(true);
+  await page.goto("/configuracoes?section=mcp-connections");
+  await expect(page.getByText("Conexões autorizadas", { exact: true })).toBeVisible();
+  await expect(page.getByText("synthetic-client", { exact: true })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("mcp-connections.png"), fullPage: true });
+  await page.getByRole("button", { name: "Revogar conexão", exact: true }).click();
+  const grantRevocation = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/connections/${grantId}/revoke`));
+  await page.getByRole("button", { name: "Confirmar revogação", exact: true }).click();
+  expect((await grantRevocation).status()).toBe(200);
+  await expect(page.getByText("Revogada", { exact: true })).toBeVisible();
+  expect(querySyntheticD1(`SELECT revocation_reason FROM mcp_oauth_grants WHERE grant_id = ${quoteSql(grantId)};`)[0]?.revocation_reason).toBe("user_revoked");
+});
+
+
+test("OAuth MCP real no Worker sobrevive à remoção da sessão de consentimento", async ({ page, request }) => {
+  test.skip(process.env.MARCIA_E2E_MCP_OAUTH !== "1", "Fixture OAuth MCP local desabilitada");
+  test.setTimeout(120_000);
+  const paused = await request.get(`${E2E_MAINTENANCE_API_BASE_URL}/mcp`);
+  expect(paused.status()).toBe(503);
+  const actor = await signInWithSyntheticOwner(page, request);
+  const clientId = "https://chatgpt.com/oauth/client.json";
+  const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const resource = `${E2E_API_BASE_URL}/mcp`;
+  const verifier = randomUUID() + randomUUID();
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const params = new URLSearchParams({ client_id: clientId, response_type: "code", redirect_uri: redirectUri,
+    resource, scope: "office:connect cases:read office:write offline_access", state: randomUUID(), code_challenge: challenge, code_challenge_method: "S256" });
+  const callback = new URL(redirectUri);
+  // Intercept the known redirect before any request goes to the real service.
+  await page.route(`${redirectUri}**`, (route) => route.fulfill({ status: 200, body: "Synthetic OAuth callback" }));
+  await page.goto(`${E2E_API_BASE_URL}/authorize?${params}`);
+  await expect(page.getByRole("heading", { name: "Autorizar acesso do ChatGPT" })).toBeVisible();
+  const callbackRequest = page.waitForRequest((candidate) => {
+    const url = new URL(candidate.url());
+    return url.origin === callback.origin && url.pathname === callback.pathname;
+  });
+  await page.getByRole("button", { name: "Autorizar permissões selecionadas" }).click();
+  const code = new URL((await callbackRequest).url()).searchParams.get("code");
+  expect(Boolean(code)).toBe(true);
+  async function exchange(fields: Record<string, string>) {
+    const response = await request.post(`${E2E_API_BASE_URL}/oauth/token`, { form: { client_id: clientId, resource, ...fields } });
+    expect(response.status()).toBe(200);
+    return await response.json() as { access_token: string; refresh_token: string; expires_in: number };
+  }
+  async function callTool(token: string, name: string, args: object) {
+    const response = await request.post(resource, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json, text/event-stream" },
+      data: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } } });
+    const text = await response.text();
+    return { status: response.status(), text };
+  }
+  const initial = await exchange({ grant_type: "authorization_code", code: code!, code_verifier: verifier, redirect_uri: redirectUri });
+  expect(initial.expires_in).toBe(900);
+  expect(Boolean(initial.refresh_token)).toBe(true);
+  expect((await callTool(initial.access_token, "buscar_processos", { query: "sintético" })).status).toBe(200);
+  executeSyntheticD1Sql(`DELETE FROM session WHERE id = ${quoteSql(actor.sessionId)};`);
+  const prepared = await callTool(initial.access_token, "preparar_alteracao", { operation: "client.create", data: { displayName: "Cliente OAuth sintético" } });
+  expect(prepared.status).toBe(200);
+  expect(prepared.text).toContain("proposalId");
+  const candidate = querySyntheticD1(`SELECT grant_id, user_id, tenant_id FROM mcp_oauth_grants WHERE user_id = ${quoteSql(actor.userId)} AND provider_grant_id IS NOT NULL AND revoked_at IS NULL ORDER BY authorized_at DESC LIMIT 1;`)[0];
+  expect(candidate?.tenant_id).toBe(actor.tenantId);
+  // Reset only the exchange cooldown to exercise renewal without a real sleep.
+  executeSyntheticD1Sql(`UPDATE mcp_oauth_grants SET last_exchange_at = '2000-01-01T00:00:00.000Z' WHERE grant_id = ${quoteSql(String(candidate?.grant_id))};`);
+  const renewed = await exchange({ grant_type: "refresh_token", refresh_token: initial.refresh_token });
+  expect(renewed.refresh_token === initial.refresh_token).toBe(false);
+  const searched = await callTool(renewed.access_token, "buscar_processos", { query: "sintético" });
+  expect(searched.status).toBe(200);
+  expect(searched.text).toContain("Acervo salvo do escritório");
+  const denied = await callTool(renewed.access_token, "buscar_clientes", { query: "sintético" });
+  expect(denied.status).toBe(403);
+  executeSyntheticD1Sql(`UPDATE mcp_oauth_grants SET revoked_at = '2026-01-01T00:00:00.000Z' WHERE grant_id = ${quoteSql(String(candidate?.grant_id))};`);
+  expect((await callTool(renewed.access_token, "buscar_processos", { query: "sintético" })).status).toBe(401);
 });

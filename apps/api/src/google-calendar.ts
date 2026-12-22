@@ -11,7 +11,7 @@ interface CalendarBindings {
 interface CalendarActor {
   tenantId: string;
   userId: string;
-  sessionId: string;
+  sessionId?: string;
 }
 
 const scope = "https://www.googleapis.com/auth/calendar.events.owned";
@@ -102,6 +102,7 @@ export async function handleGoogleCalendar(request: Request, env: CalendarBindin
     headers: { Location: origin + "/configuracoes?section=google-calendar&calendar=" + status, "Cache-Control": "no-store" },
   });
   const fail = (error: string, status: number) => Response.json({ error }, { status });
+  if (!actor.sessionId && url.pathname !== base + "/events") return fail("interactive_session_required", 401);
   const connection = () => env.DB.prepare("SELECT google_subject, email, encrypted_refresh_token FROM google_calendar_connections WHERE tenant_id = ?1 AND user_id = ?2")
     .bind(actor.tenantId, actor.userId).first<{ google_subject: string; email: string; encrypted_refresh_token: string }>();
   const tokenContext = "calendar-token:" + identity(actor);
@@ -119,6 +120,7 @@ export async function handleGoogleCalendar(request: Request, env: CalendarBindin
   }
 
   if (url.pathname === base + "/connect" && request.method === "POST") {
+    if (!actor.sessionId) return fail("interactive_session_required", 401);
     const state = encode(crypto.getRandomValues(new Uint8Array(32)));
     const hash = encode(await digest(state));
     const verifier = encode(crypto.getRandomValues(new Uint8Array(32)));
@@ -140,6 +142,7 @@ export async function handleGoogleCalendar(request: Request, env: CalendarBindin
     return Response.json({ authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?" + params });
   }
   if (url.pathname === base + "/callback" && request.method === "GET") {
+    if (!actor.sessionId) return redirectTo("failed");
     const state = url.searchParams.get("state") ?? "";
     if (!/^[A-Za-z0-9_-]{43}$/.test(state)) return redirectTo("failed");
     const hash = encode(await digest(state));

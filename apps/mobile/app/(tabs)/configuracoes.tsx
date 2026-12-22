@@ -6,11 +6,12 @@ import { CourtJobsSettings } from "@/CourtJobsSettings";
 import { IntegrationsSettings } from "@/IntegrationsSettings";
 import { ActionButton, Card, Heading, Screen } from "@/components/Ui";
 import { GoogleCalendarSettings } from "@/GoogleCalendarSettings";
+import { McpConnections } from "@/McpConnections";
 import { McpPendingActions } from "@/McpPendingActions";
 import { useWorkData } from "@/work-api";
 import { styles } from "@/theme";
 
-type SettingsSection = "home" | "integrations" | "court-jobs" | "mcp-actions" | "google-calendar";
+type SettingsSection = "home" | "integrations" | "court-jobs" | "mcp-actions" | "google-calendar" | "mcp-connections";
 
 export default function SettingsScreen() {
   const { demoMode } = useAuth();
@@ -19,7 +20,7 @@ export default function SettingsScreen() {
   const router = useRouter();
   const requestedSection = Array.isArray(params.section) ? params.section[0] : params.section;
   const [section, setSection] = useState<SettingsSection>("home");
-  const activeSection: SettingsSection = requestedSection === "mcp-actions" || requestedSection === "google-calendar" ? requestedSection : section;
+  const activeSection: SettingsSection = requestedSection === "mcp-actions" || requestedSection === "google-calendar" || requestedSection === "mcp-connections" ? requestedSection : section;
 
   function backToSettings() {
     setSection("home");
@@ -39,6 +40,7 @@ export default function SettingsScreen() {
 
   // A aprovação do MCP é pessoal e pode ser feita por qualquer membro autenticado.
   // Credenciais, integrações e agendamentos continuam limitados ao owner abaixo.
+  if (activeSection === "mcp-connections") return <McpConnections onBack={backToSettings} />;
   if (activeSection === "mcp-actions") return <McpPendingActions onBack={backToSettings} />;
 
   if (activeSection === "google-calendar" && sessionInfo) {
@@ -50,6 +52,11 @@ export default function SettingsScreen() {
       <Heading>Google Agenda</Heading>
       <Text style={styles.text}>Conecte sua conta para adicionar tarefas com data e compromissos ao seu calendário.</Text>
       <ActionButton label="Configurar Google Agenda" icon="calendar-outline" secondary onPress={() => setSection("google-calendar")} />
+    </Card>
+    <Card>
+      <Heading>Conexões autorizadas</Heading>
+      <Text style={styles.text}>Confira e revogue as permissões de acesso ao escritório.</Text>
+      <ActionButton label="Gerenciar conexões" icon="link-outline" secondary onPress={() => setSection("mcp-connections")} />
     </Card>
     <Card>
       <Heading>Pedidos do ChatGPT</Heading>
@@ -85,6 +92,11 @@ export default function SettingsScreen() {
       <Heading>Google Agenda</Heading>
       <Text style={styles.text}>Conecte sua conta para adicionar tarefas com data e compromissos ao seu calendário.</Text>
       <ActionButton label="Configurar Google Agenda" icon="calendar-outline" secondary onPress={() => setSection("google-calendar")} />
+    </Card>
+    <Card>
+      <Heading>Conexões autorizadas</Heading>
+      <Text style={styles.text}>Confira e revogue as permissões de acesso ao escritório.</Text>
+      <ActionButton label="Gerenciar conexões" icon="link-outline" secondary onPress={() => setSection("mcp-connections")} />
     </Card>
     <Card>
       <Heading>Pedidos do ChatGPT</Heading>

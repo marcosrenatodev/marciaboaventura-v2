@@ -1199,3 +1199,16 @@ export type GuidedTourProgressUpdate = z.infer<typeof GuidedTourProgressUpdateSc
 export type HumanReview = z.infer<typeof HumanReviewSchema>;
 export type SourceReference = z.infer<typeof SourceReferenceSchema>;
 export type ExternalCaseSignal = z.infer<typeof ExternalCaseSignalSchema>;
+
+export const McpConnectionsResponseSchema = z.object({
+  items: z.array(z.object({
+    grantId: z.string().uuid(),
+    tenantId: OpaqueIdSchema,
+    clientId: z.string().min(1),
+    scopes: z.array(z.string()),
+    authorizedAt: TimestampSchema,
+    lastUsedAt: TimestampSchema.nullable(),
+    expiresAt: TimestampSchema,
+    status: z.enum(["pending", "active", "expired", "revoked"]),
+  }).strict()).max(100),
+}).strict();

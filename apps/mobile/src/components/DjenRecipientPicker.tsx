@@ -22,8 +22,8 @@ export function formatDjenRecipientName(name: string) {
     return compact;
   }
   let wordIndex = 0;
-  return compact.split(/([\s'’\-])/u).map((part) => {
-    if (!part || /^[\s'’\-]$/u.test(part)) return part;
+  return compact.split(/([\s'’-])/u).map((part) => {
+    if (!part || /^[\s'’-]$/u.test(part)) return part;
     wordIndex += 1;
     if (/[./\d]/u.test(part)) return part;
     const upper = part.toLocaleUpperCase("pt-BR");

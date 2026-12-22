@@ -21,6 +21,7 @@ const documentsKey = process.env.MARCIA_E2E_DOCUMENTS_KEY ?? Buffer.alloc(32, 0x
 const djenFixtures = process.env.MARCIA_E2E_DJEN_FIXTURES === "1";
 const oauthFixtures = process.env.MARCIA_E2E_OAUTH_FIXTURES === "1";
 const serviceMode = process.env.MARCIA_E2E_SERVICE_MODE ?? "normal";
+const mcpOAuthFixture = process.env.MARCIA_E2E_MCP_OAUTH === "1" && serviceMode === "normal";
 const skipMigrations = process.env.MARCIA_E2E_SKIP_MIGRATIONS === "1";
 if (serviceMode !== "normal" && serviceMode !== "maintenance") throw new Error("MARCIA_E2E_SERVICE_MODE inválido");
 const pdfFixture = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n", "utf8");
@@ -270,6 +271,9 @@ const server = spawn("pnpm", [
   "--var", `DJEN_ENVIRONMENT:${djenFixtures ? "production" : "homologation"}`,
   "--var", `DJEN_TEST_FIXTURES:${djenFixtures ? "true" : "false"}`,
   "--var", "DATAJUD_ENABLED:false",
+  "--var", `MCP_OAUTH_ENABLED:${mcpOAuthFixture ? "true" : "false"}`,
+  "--var", `MCP_CHATGPT_STATIC_CLIENT_ENABLED:${mcpOAuthFixture ? "true" : "false"}`,
+  ...(mcpOAuthFixture ? ["--var", `MCP_RESOURCE_URL:${apiBaseUrl}/mcp`, "--var", `MCP_ISSUER_URL:${apiBaseUrl}`] : []),
   "--var", "DATAJUD_TEST_FIXTURES:false",
   "--var", `MARCIA_E2E_AUTH_FIXTURES:${authFixtures ? "1" : "0"}`,
   ...(authFixtures ? ["--var", `MARCIA_E2E_AUTH_CONTROL_SECRET:${authControlSecret}`] : []),

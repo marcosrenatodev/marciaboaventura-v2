@@ -69,6 +69,7 @@ import {
   IntegrationSettingsUpdateSchema,
   McpPendingActionDecisionResponseSchema,
   McpPendingActionsResponseSchema,
+  McpConnectionsResponseSchema,
   SocialContentDraftSchema,
   SocialContentDraftsResponseSchema,
 } from "@marcia/contracts";
@@ -114,6 +115,7 @@ export type HonorariumPlan = z.infer<typeof HonorariumPlanSchema>;
 export type FinancialEntryUpdate = Pick<FinancialItem, "description" | "amountCents" | "kind" | "dueOn" | "category" | "clientId" | "caseId" | "matterId">;
 export type LegalResearchItem = z.infer<typeof LegalResearchSchema>;
 export type SocialContentDraftItem = { id: string; platform: "instagram" | "facebook" | "tiktok"; topic: string; content: string; createdAt: string; updatedAt: string };
+export type McpConnection = z.infer<typeof McpConnectionsResponseSchema>["items"][number];
 export type McpPendingAction = z.infer<typeof McpPendingActionsResponseSchema>["items"][number];
 type MutationScope = { sessionId: string; tenantId: string };
 type ListResponse<T> = { items: T[] };
@@ -211,6 +213,8 @@ type WorkContextValue = {
   loadIntegrationSettings: () => Promise<IntegrationSettings>;
   loadCourtJobsOverview: () => Promise<z.infer<typeof CourtJobsOverviewSchema>>;
   googleCalendarRequest: <T>(action?: "connect" | "disconnect" | "events", body?: unknown) => Promise<T>;
+  loadMcpConnections: () => Promise<McpConnection[]>;
+  revokeMcpConnection: (grantId: string) => Promise<void>;
   loadMcpPendingActions: () => Promise<McpPendingAction[]>;
   decideMcpPendingAction: (proposalId: string, decision: "approve" | "deny" | "revoke") => Promise<void>;
   saveCourtPollingSettings: (settings: z.infer<typeof CourtPollingSettingsUpdateSchema>) => Promise<CourtPollingSettings>;
@@ -1456,6 +1460,16 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     const result = await requestJson<unknown>("/api/court-jobs", { headers: await authCookieHeaders(session) });
     return CourtJobsOverviewSchema.parse(result);
   }, [session]);
+  const loadMcpConnections = useCallback(async () => {
+    return McpConnectionsResponseSchema.parse(await requestJson<unknown>("/api/mcp/connections", {
+      headers: await authCookieHeaders(session),
+    })).items;
+  }, [session]);
+  const revokeMcpConnection = useCallback(async (grantId: string) => {
+    await requestJson(`/api/mcp/connections/${z.string().uuid().parse(grantId)}/revoke`, {
+      method: "POST", headers: { "Content-Type": "application/json", ...await authCookieHeaders(session) }, body: "{}",
+    });
+  }, [session]);
   const loadMcpPendingActions = useCallback(async () => {
     const result = McpPendingActionsResponseSchema.safeParse(await requestJson<unknown>("/api/mcp/pending-actions", {
       headers: await authCookieHeaders(session),
@@ -1830,7 +1844,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     createMatter, updateMatter, setMatterStatus, permanentlyDeleteRecord, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus,
     createTask, updateTask, setTaskStatus, createAppointment, updateAppointment, cancelAppointment, createFinancialEntry, updateFinancialEntry, setFinancialStatus,
     createLegalResearch, updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft,
-    loadIntegrationSettings, loadCourtJobsOverview, googleCalendarRequest, loadMcpPendingActions, decideMcpPendingAction, saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile,
+    loadIntegrationSettings, loadCourtJobsOverview, googleCalendarRequest, loadMcpConnections, revokeMcpConnection, loadMcpPendingActions, decideMcpPendingAction, saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile,
     saveIntegrationSettings, clearIntegrationSettings, startIntegrationConnection, disconnectIntegration, lookupDjenRecipients, discoverCourtCases, loadCourtCaseDiscoveries,
     resolveCourtCaseDiscovery, dismissCourtCaseDiscovery, loadCourtPublications,
     loadCourtMovements, syncCourtMovements, syncCourtPublications, saveCourtPublicationDeadline, setCourtPublicationReview, loadCourtCaseNotes,
@@ -1845,7 +1859,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     loadLegalResearches, loadMoreLegalResearches, loadSocialDrafts, socialContentDrafts, loading, currentIssue, refresh, createMatter, updateMatter, setMatterStatus,
     permanentlyDeleteRecord, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus, createTask, updateTask, setTaskStatus,
     createAppointment, updateAppointment, cancelAppointment, createFinancialEntry, updateFinancialEntry, setFinancialStatus, createLegalResearch,
-    updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft, loadIntegrationSettings, loadCourtJobsOverview, googleCalendarRequest, loadMcpPendingActions, decideMcpPendingAction,
+    updateLegalResearch, setLegalResearchStatus, createSocialContentDraft, updateSocialContentDraft, loadIntegrationSettings, loadCourtJobsOverview, googleCalendarRequest, loadMcpConnections, revokeMcpConnection, loadMcpPendingActions, decideMcpPendingAction,
     saveCourtPollingSettings, loadMicrosoftDriveFiles, loadGooglePickerSession, importCloudDriveFile, saveIntegrationSettings, clearIntegrationSettings,
     startIntegrationConnection, disconnectIntegration, lookupDjenRecipients, discoverCourtCases, loadCourtCaseDiscoveries, resolveCourtCaseDiscovery,
     dismissCourtCaseDiscovery, loadCourtPublications, loadCourtMovements, syncCourtMovements,

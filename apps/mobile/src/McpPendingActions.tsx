@@ -161,6 +161,7 @@ export function McpPendingActions({ onBack }: { onBack: () => void }) {
 
   async function decide(action: McpPendingAction, decision: "approve" | "deny" | "revoke") {
     if (decisionInFlight.current || busyId || loading || issue || Date.parse(action.expiresAt) <= now) return;
+    if (decision === "approve" && readPreview(action).hasUnreviewable) return;
     decisionInFlight.current = true;
     setBusyId(action.proposalId);
     setIssue("");
@@ -209,7 +210,7 @@ export function McpPendingActions({ onBack }: { onBack: () => void }) {
         const outcome = action.status === "completed" ? "Concluída"
           : action.status === "denied" ? "Recusada ou revogada"
           : action.status === "failed" ? "Falhou" : "Resultado ainda não confirmado";
-        return <Card key={action.proposalId}>
+        return <Card key={action.proposalId} testID={`mcp-proposal-${action.proposalId}`}>
           <Heading compact>{title}</Heading>
           <Text style={styles.small}>{action.tenantLabel}</Text>
           <Text style={styles.text}>{outcome} · {brDate(action.finishedAt ?? action.createdAt)}</Text>
@@ -218,7 +219,7 @@ export function McpPendingActions({ onBack }: { onBack: () => void }) {
       const preview = readPreview(action);
       const approved = action.status === "approved";
       const expired = Date.parse(action.expiresAt) <= now;
-      return <Card key={action.proposalId}>
+      return <Card key={action.proposalId} testID={`mcp-proposal-${action.proposalId}`}>
         <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 12, alignItems: "flex-start" }}>
           <View style={{ flex: 1, gap: 4 }}>
             <Heading compact>{title}</Heading>

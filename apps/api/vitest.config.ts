@@ -5,6 +5,7 @@ export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
   test: {
     environment: "node",
+    server: { deps: { inline: ["@cloudflare/workers-oauth-provider"] } },
     include: ["src/**/*.test.ts"],
   },
 });
