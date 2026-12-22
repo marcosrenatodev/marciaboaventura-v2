@@ -3088,12 +3088,13 @@ const privateMcpPropsSchema = z.object({
 async function resolvePrivateMcpActor(env: Bindings, props: unknown): Promise<OfficeMcpIdentity | null> {
   const parsed = privateMcpPropsSchema.safeParse(props);
   if (!parsed.success) return null;
-  const now = new Date().toISOString();
+  // OAuth validates token expiry independently. Keep the originating session
+  // record as a revocation anchor, but do not require an active browser login.
   const row = await env.DB.prepare(`SELECT membership.tenant_id, membership.role, session.createdAt AS session_created_at
     FROM tenant_memberships membership
-    JOIN session ON session.id = ?3 AND session.userId = membership.user_id AND session.expiresAt > ?4
+    JOIN session ON session.id = ?3 AND session.userId = membership.user_id
     WHERE membership.tenant_id = ?1 AND membership.user_id = ?2 LIMIT 1`)
-    .bind(parsed.data.tenantId, parsed.data.userId, parsed.data.sessionId, now)
+    .bind(parsed.data.tenantId, parsed.data.userId, parsed.data.sessionId)
     .first<{ tenant_id: string; role: "owner" | "member"; session_created_at: string }>();
   if (!row) return null;
   return {
