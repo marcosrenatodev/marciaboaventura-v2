@@ -148,7 +148,7 @@ O site institucional atual permanece no root, público e deployado separadamente
 
 ## Estado e próxima ação
 
-> **OAuth MCP persistente — 22/12/2026, PR 26.** A implementação usa a migration 0052, concessões D1 revogáveis e refresh de 90 dias de inatividade. Conexões antigas exigirão uma nova autorização ao publicar. Propostas permanecem com aprovação humana, e a área de Configurações gerencia acessos individuais. Validação local de 126 testes API e 4/4 E2E desktop/celular com D1 descartável, sem acesso externo. A publicação depende de autorização expressa, revisão e aplicação incremental da migration. Consulte o [plano 16](plano/16_PLUGIN_MCP_PRIVADO.md#concessões-persistentes--22122026-pr-26) para os resultados e limites.
+> **OAuth MCP persistente publicado em 22/12/2026 — PR 26.** Merge `8ae6967fe5fa0de028c2939d6105bf3c85e87be2` e Worker `cb48a043-e503-4436-bfc3-1dcba901661d` ativos. Migração 0052 aplicada durante manutenção, com ponto de recuperação registrado; schema e disponibilidade confirmados sem consultar dados privados. A validação local passou 126 testes API, 15 do site e 4/4 E2E desktop/celular, mais typechecks, lint, build e export. O cliente ChatGPT precisa realizar uma última autorização devido ao modelo legado. Próxima ação: confirmar a reconexão e acompanhar a renovação em uso real, conforme o [plano 16](plano/16_PLUGIN_MCP_PRIVADO.md#publicação-em-22122026).
 
 > **13/12/2026 · plano 15 em execução.** Retomar pelo quadro e pelas evidências do plano 15. API e app precisam de atualização conjunta após as migrações locais até 0047. P12-A requer revisão com Márcia antes de iniciar as baixas parciais. Os apontamentos anteriores são históricos.
 
