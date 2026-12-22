@@ -1,8 +1,9 @@
 import { DjenPublicationDetailsSchema } from "../../../packages/contracts/src/index";
 
-export const privateMcpRefreshTokenTtlSeconds = 60 * 60 * 24 * 7;
+export const privateMcpRefreshTokenTtlSeconds = 60 * 60 * 24 * 90;
 
 export function privateMcpRefreshTokenPolicy(grantType: string, requestedScopes: readonly string[]) {
+  if (grantType === "refresh_token" && requestedScopes.includes("offline_access")) return { refreshTokenIdleTTL: privateMcpRefreshTokenTtlSeconds };
   if (grantType !== "authorization_code") return undefined;
   return { refreshTokenTTL: requestedScopes.includes("offline_access") ? privateMcpRefreshTokenTtlSeconds : 0 };
 }
@@ -204,7 +205,7 @@ export function privateMcpDeadlineSourceDetails(detailsJson: unknown): Record<st
 
   const safeText = (value: string | undefined, limit: number) => value
     ?.normalize("NFC")
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\p{Cc}/gu, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, limit)

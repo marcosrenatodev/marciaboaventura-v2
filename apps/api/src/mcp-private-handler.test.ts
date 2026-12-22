@@ -11,8 +11,7 @@ const actor: OfficeMcpIdentity = {
   userId: "user-synthetic-mcp",
   tenantId: "tenant-synthetic-mcp",
   role: "owner",
-  sessionId: "session-synthetic-mcp",
-  sessionCreatedAt: "2026-12-16T12:00:00.000Z",
+  grantId: "grant-synthetic-mcp",
 };
 
 function responseJson(text: string) {
@@ -45,7 +44,7 @@ describe("MCP HTTP handler protocol", () => {
       prepareDeadline: vi.fn(async () => ({ proposalId: preparedProposalId, status: "pending" })),
       confirmDeadline: vi.fn(async () => ({ ok: false, error: "app_approval_required_open_approval_url" })),
     };
-    const handler = createOfficeMcpHttpHandler(services, { synthetic: true });
+    const handler = createOfficeMcpHttpHandler(services, { synthetic: true }, "http://127.0.0.1/.well-known/oauth-protected-resource/mcp");
     const authInfo = {
       token: "synthetic-token",
       clientId: "synthetic-client",
@@ -126,6 +125,19 @@ describe("MCP HTTP handler protocol", () => {
     expect(confirmedWithoutAppApproval.body.result?.isError).toBe(true);
     expect(JSON.stringify(confirmedWithoutAppApproval.body.result)).toContain("app_approval_required_open_approval_url");
     expect(services.confirmMutation).toHaveBeenCalledWith(actor, preparedProposalId, "office:write");
+
+    vi.mocked(services.resolveActor).mockResolvedValueOnce(null);
+    const revoked = await rpc("tools/call", 9, { name: "buscar_processos", arguments: { query: "fictício" } });
+    expect(revoked.body.result?.isError).toBe(true);
+    expect(JSON.stringify(revoked.body.result)).toContain("mcp/www_authenticate");
+    expect(JSON.stringify(revoked.body.result)).toContain("invalid_token");
+
+    authInfo.scopes = ["office:connect", "cases:read"];
+    const insufficient = await rpc("tools/call", 10, { name: "preparar_alteracao", arguments: { operation: "client.create", data: { displayName: "Cliente fictício" } } });
+    expect(insufficient.response.status).toBe(403);
+    expect(insufficient.response.headers.get("WWW-Authenticate")).toContain("insufficient_scope");
+    expect(services.prepareMutation).toHaveBeenCalledTimes(1);
+
   });
 });
 

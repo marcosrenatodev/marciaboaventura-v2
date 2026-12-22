@@ -1,5 +1,5 @@
 import { officeMcpBulkRemovalSchema, type OfficeMcpBulkRemoval } from "./mcp-inputs";
-import { OAuthProvider, type OAuthHelpers, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
+import { OAuthProvider, type OAuthHelpers, type OAuthResourceContext, type TokenExchangeCallbackOptions, type TokenExchangeCallbackResult } from "@cloudflare/workers-oauth-provider";
 import { McpServer, requireScopes } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import {
@@ -12,7 +12,7 @@ import {
   type OfficeMcpDeadlineInput,
   type OfficeMcpMutationInput,
 } from "./mcp-inputs";
-import { privateMcpRefreshTokenPolicy, privateMcpRefreshTokenTtlSeconds } from "./mcp-pure";
+import { privateMcpRefreshTokenTtlSeconds } from "./mcp-pure";
 
 export { officeMcpDeadlineInputSchema, officeMcpMutationInputSchema } from "./mcp-inputs";
 export type { OfficeMcpDeadlineInput, OfficeMcpMutationInput } from "./mcp-inputs";
@@ -79,8 +79,7 @@ export type OfficeMcpIdentity = {
   userId: string;
   tenantId: string;
   role: "owner" | "member";
-  sessionId: string;
-  sessionCreatedAt: string;
+  grantId: string;
 };
 
 export type OfficeMcpServices = {
@@ -103,7 +102,7 @@ export type OfficeMcpServices = {
 
 export type OfficeMcpAuthorize<Env> = (request: Request, env: Env, ctx: ExecutionContext, oauth: OAuthHelpers) => Promise<Response>;
 export type OfficeMcpApiHandler<Env> = {
-  fetch(request: Request, env: Env, ctx: ExecutionContext & { props: unknown; auth: { scope: string[] } }): Promise<Response> | Response;
+  fetch(request: Request, env: Env, ctx: ExecutionContext & { props: unknown; auth: { scope: string[]; userId?: string; clientId?: string } }): Promise<Response> | Response;
 };
 
 export function createPrivateOfficeMcpProvider<Env extends { OAUTH_KV: KVNamespace }>(options: {
@@ -111,6 +110,7 @@ export function createPrivateOfficeMcpProvider<Env extends { OAUTH_KV: KVNamespa
   issuer: string;
   clientIdMetadataDocumentEnabled?: boolean;
   authorize: OfficeMcpAuthorize<Env>;
+  exchange: (options: TokenExchangeCallbackOptions<Env>) => Promise<TokenExchangeCallbackResult | void>;
   apiHandler: OfficeMcpApiHandler<Env>;
 }): OAuthProvider<Env> {
   return new OAuthProvider<Env>({
@@ -139,7 +139,8 @@ export function createPrivateOfficeMcpProvider<Env extends { OAUTH_KV: KVNamespa
     scopesSupported: [...officeMcpScopes],
     accessTokenTTL: 900,
     refreshTokenTTL: privateMcpRefreshTokenTtlSeconds,
-    tokenExchangeCallback: ({ grantType, requestedScope }) => privateMcpRefreshTokenPolicy(grantType, requestedScope),
+    tokenExchangeCallback: options.exchange,
+    onError: ({ code, status, internal }) => { console.info("mcp_oauth_error", { code, status, category: internal.category, reason: internal.reason }); },
     clientIdMetadataDocumentEnabled: options.clientIdMetadataDocumentEnabled ?? true,
     // Dynamic Client Registration remains disabled.
   });
@@ -173,7 +174,11 @@ async function actorOrError(services: OfficeMcpServices, props: unknown) {
   return actor ?? null;
 }
 
-function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): McpServer {
+function createOfficeMcpServer(services: OfficeMcpServices, props: unknown, resourceMetadata?: string): McpServer {
+  const authenticationError = () => ({
+    ...errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app."),
+    _meta: { "mcp/www_authenticate": [`Bearer error="invalid_token"${resourceMetadata ? `, resource_metadata="${resourceMetadata}"` : ""}`] },
+  });
   const server = new McpServer({
     name: "marcia-escritorio",
     version: "0.3.0",
@@ -194,7 +199,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (input) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return textResult(await services.searchProcesses(actor, {
       query: input.query,
       includeArchived: input.includeArchived ?? false,
@@ -224,7 +229,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async (input) => {
       const actor = await actorOrError(services, props);
-      if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+      if (!actor) return authenticationError();
       return textResult(await services.searchRecords(actor, kind, {
         query: input.query,
         includeArchived: input.includeArchived ?? false,
@@ -242,7 +247,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (input) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     const result = await services.readTimeline(actor, input.caseId, input.limit ?? 20);
     return result ? textResult(result) : errorResult("Processo não encontrado neste escritório.");
   });
@@ -255,7 +260,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (input) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     const result = await services.listPublications(actor, input.caseId, input.cursor ?? null, input.limit ?? 20);
     return result ? textResult(result) : errorResult("Processo não encontrado neste escritório.");
   });
@@ -277,7 +282,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async ({ limit }) => {
       const actor = await actorOrError(services, props);
-      if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+      if (!actor) return authenticationError();
       return textResult(await services.listRecords(actor, kind, limit ?? 20));
     });
   }
@@ -290,7 +295,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async () => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return textResult(await services.readFinancialSummary(actor));
   });
 
@@ -302,7 +307,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ limit }) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return textResult(await services.listDeadlines(actor, limit ?? 20));
   });
 
@@ -314,7 +319,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, async ({ caseId }) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     if (actor.role !== "owner") return errorResult("owner_required");
     return textResult(await services.refreshMovements(actor, caseId));
   });
@@ -327,7 +332,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, async ({ caseId }) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return textResult(await services.refreshPublications(actor, caseId));
   });
 
@@ -339,7 +344,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (input) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return mutationResult(await services.prepareMutation(actor, input));
   });
 
@@ -363,7 +368,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ proposalId }) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return mutationResult(await services.confirmMutation(actor, proposalId, "office:write"));
   });
 
@@ -375,7 +380,7 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (input) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return mutationResult(await services.prepareDeadline(actor, input));
   });
 
@@ -387,15 +392,15 @@ function createOfficeMcpServer(services: OfficeMcpServices, props: unknown): Mcp
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ proposalId }) => {
     const actor = await actorOrError(services, props);
-    if (!actor) return errorResult("A conexão do escritório expirou ou foi revogada. Reconecte o plugin ao app.");
+    if (!actor) return authenticationError();
     return mutationResult(await services.confirmDeadline(actor, proposalId));
   });
 
   return server;
 }
 
-export function createOfficeMcpHttpHandler(services: OfficeMcpServices, props: unknown) {
-  return createMcpHandler(() => createOfficeMcpServer(services, props), {
+export function createOfficeMcpHttpHandler(services: OfficeMcpServices, props: unknown, resourceMetadata?: string) {
+  return createMcpHandler(() => createOfficeMcpServer(services, props, resourceMetadata), {
     route: "/mcp",
     corsOptions: false,
   });

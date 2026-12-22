@@ -24,11 +24,12 @@ const expectedUpdatedAt = "2026-12-15T12:00:00.000Z";
 describe("MCP OAuth refresh policy", () => {
   it("issues a bounded refresh grant only when offline_access was explicitly requested", () => {
     expect(privateMcpRefreshTokenPolicy("authorization_code", ["office:connect", "offline_access"])).toEqual({
-      refreshTokenTTL: 7 * 24 * 60 * 60,
+      refreshTokenTTL: 90 * 24 * 60 * 60,
     });
-    expect(privateMcpRefreshTokenTtlSeconds).toBe(7 * 24 * 60 * 60);
+    expect(privateMcpRefreshTokenTtlSeconds).toBe(90 * 24 * 60 * 60);
     expect(privateMcpRefreshTokenPolicy("authorization_code", ["office:connect", "cases:read"])).toEqual({ refreshTokenTTL: 0 });
-    expect(privateMcpRefreshTokenPolicy("refresh_token", ["office:connect", "offline_access"])).toBeUndefined();
+    expect(privateMcpRefreshTokenPolicy("refresh_token", ["office:connect", "offline_access"])).toEqual({ refreshTokenIdleTTL: privateMcpRefreshTokenTtlSeconds });
+    expect(privateMcpRefreshTokenPolicy("refresh_token", ["office:connect"])).toBeUndefined();
   });
 });
 

@@ -95,6 +95,7 @@ import {
   McpPendingActionPreviewSchema,
   McpPendingActionDecisionResponseSchema,
   McpPendingActionsResponseSchema,
+  McpConnectionsResponseSchema,
   SessionResponseSchema,
   StatusChangeSchema,
   TaskCreateSchema,
@@ -110,6 +111,7 @@ import { DataJudProviderError, dataJudTribunalCodes, fetchDataJudMovements } fro
 import { localPollingClock, pollingWindow, scheduleFromRow, weekdaysMask } from "./court-polling-schedule";
 import { courtJobSample, monitorCourtJob, recentCourtJobEvents } from "./court-job-events";
 import { projectMonthlyInstallments, saoPauloDateOnly } from "./honorarium-projection";
+import { resolvePrivateMcpActor, exchangePrivateMcpToken, withPrivateMcpRefreshLease, privateMcpProviderStorage } from "./mcp-grants";
 import { mcpTestHandler } from "./mcp-test";
 import {
   privateMcpAuditExpectation,
@@ -3065,7 +3067,7 @@ function tenantSession(request: Request, env: Bindings): Promise<TenantSession |
     const session = await createAuth(env).api.getSession({ headers: request.headers });
     if (!session?.user?.id) return null;
     const membership = await env.DB.prepare(
-      `SELECT tenant_id AS id, role FROM tenant_memberships WHERE user_id = ?1
+      `SELECT tenant_id AS id, role FROM tenant_memberships WHERE user_id = ?1 AND EXISTS (SELECT 1 FROM user WHERE id = ?1 AND disabledAt IS NULL)
        ORDER BY created_at ASC, tenant_id ASC LIMIT 1`,
     ).bind(session.user.id).first<{ id: string; role: "owner" | "member" }>();
     if (!membership) return null;
@@ -3079,37 +3081,12 @@ function tenantSession(request: Request, env: Bindings): Promise<TenantSession |
   return pending;
 }
 
-const privateMcpPropsSchema = z.object({
-  userId: OpaqueIdSchema,
-  tenantId: OpaqueIdSchema,
-  sessionId: OpaqueIdSchema,
-}).strict();
-
-async function resolvePrivateMcpActor(env: Bindings, props: unknown): Promise<OfficeMcpIdentity | null> {
-  const parsed = privateMcpPropsSchema.safeParse(props);
-  if (!parsed.success) return null;
-  const now = new Date().toISOString();
-  const row = await env.DB.prepare(`SELECT membership.tenant_id, membership.role, session.createdAt AS session_created_at
-    FROM tenant_memberships membership
-    JOIN session ON session.id = ?3 AND session.userId = membership.user_id AND session.expiresAt > ?4
-    WHERE membership.tenant_id = ?1 AND membership.user_id = ?2 LIMIT 1`)
-    .bind(parsed.data.tenantId, parsed.data.userId, parsed.data.sessionId, now)
-    .first<{ tenant_id: string; role: "owner" | "member"; session_created_at: string }>();
-  if (!row) return null;
-  return {
-    userId: parsed.data.userId,
-    tenantId: row.tenant_id,
-    role: row.role,
-    sessionId: parsed.data.sessionId,
-    sessionCreatedAt: row.session_created_at,
-  };
-}
-
 function privateMcpTenantSession(actor: OfficeMcpIdentity): TenantSession {
   return {
     user: { id: actor.userId, name: "", email: "" },
     tenant: { id: actor.tenantId, role: actor.role },
-    sessionCreatedAt: actor.sessionCreatedAt,
+    // Persistent OAuth is never evidence of recent interactive authentication.
+    sessionCreatedAt: new Date(0).toISOString(),
   };
 }
 
@@ -3227,16 +3204,16 @@ async function createPrivateMcpProposal(
     await env.DB.prepare(`UPDATE mcp_mutation_proposals SET payload_json = '{}', preview_json = '{}'
       WHERE expires_at <= ?1 OR used_at IS NOT NULL OR denied_at IS NOT NULL`).bind(createdAt).run();
     const outstanding = await env.DB.prepare(`SELECT COUNT(*) AS count FROM mcp_mutation_proposals
-      WHERE tenant_id = ?1 AND user_id = ?2 AND session_id = ?3 AND expires_at > ?4
+      WHERE tenant_id = ?1 AND user_id = ?2 AND grant_id = ?3 AND expires_at > ?4
         AND used_at IS NULL AND denied_at IS NULL`)
-      .bind(actor.tenantId, actor.userId, actor.sessionId, createdAt).first<{ count: number }>();
+      .bind(actor.tenantId, actor.userId, actor.grantId, createdAt).first<{ count: number }>();
     if (Number(outstanding?.count ?? 0) >= 20) return { ok: false, error: "too_many_pending_previews" };
     const result = await env.DB.prepare(`INSERT INTO mcp_mutation_proposals
-      (tenant_id, proposal_id, user_id, session_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at, requires_app_approval)
+      (tenant_id, proposal_id, user_id, grant_id, proposal_kind, operation, payload_json, preview_json, created_at, expires_at, requires_app_approval)
       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
       WHERE EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?9)`)
-      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, operation, payloadJson, previewJson, createdAt, expiresAt, requiresAppApproval ? 1 : 0).run();
+        AND EXISTS (SELECT 1 FROM mcp_oauth_grants WHERE grant_id = ?4 AND tenant_id = ?1 AND user_id = ?3 AND revoked_at IS NULL AND expires_at > ?9)`)
+      .bind(actor.tenantId, proposalId, actor.userId, actor.grantId, kind, operation, payloadJson, previewJson, createdAt, expiresAt, requiresAppApproval ? 1 : 0).run();
     if (result.meta.changes !== 1) return { ok: false, error: "office_access_expired" };
     return {
       ok: true,
@@ -3262,8 +3239,8 @@ async function consumePrivateMcpProposal(env: Bindings, actor: OfficeMcpIdentity
     const row = await env.DB.prepare(`SELECT operation, payload_json, approved_at, approved_by_user_id,
         denied_at, used_at, expires_at, requires_app_approval
       FROM mcp_mutation_proposals
-      WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4 AND proposal_kind = ?5`)
-      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind)
+      WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND grant_id = ?4 AND proposal_kind = ?5`)
+      .bind(actor.tenantId, proposalId, actor.userId, actor.grantId, kind)
       .first<{ operation: string; payload_json: string; approved_at: string | null; approved_by_user_id: string | null; denied_at: string | null; used_at: string | null; expires_at: string; requires_app_approval: number }>();
     if (!row) return { ok: false as const, error: "proposal_not_found_in_this_office" };
     const stateError = privateMcpProposalExecutionError(row, actor.userId, usedAt);
@@ -3274,18 +3251,18 @@ async function consumePrivateMcpProposal(env: Bindings, actor: OfficeMcpIdentity
 
     const update = await env.DB.prepare(`UPDATE mcp_mutation_proposals
       SET used_at = ?1, payload_json = '{}', preview_json = '{}', execution_result_json = ?7
-      WHERE tenant_id = ?2 AND proposal_id = ?3 AND user_id = ?4 AND session_id = ?5
+      WHERE tenant_id = ?2 AND proposal_id = ?3 AND user_id = ?4 AND grant_id = ?5
         AND proposal_kind = ?6 AND used_at IS NULL AND denied_at IS NULL AND expires_at > ?1
         AND (requires_app_approval = 0 OR (approved_at IS NOT NULL AND approved_by_user_id = ?4
           AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?4 AND expiresAt > ?1)))
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?2 AND user_id = ?4)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?5 AND userId = ?4 AND expiresAt > ?1)`)
-      .bind(usedAt, actor.tenantId, proposalId, actor.userId, actor.sessionId, kind,
+        AND EXISTS (SELECT 1 FROM mcp_oauth_grants WHERE grant_id = ?5 AND tenant_id = ?2 AND user_id = ?4 AND revoked_at IS NULL AND expires_at > ?1)`)
+      .bind(usedAt, actor.tenantId, proposalId, actor.userId, actor.grantId, kind,
         JSON.stringify({ state: "running", operation: row.operation } satisfies PrivateMcpExecutionResult)).run();
     if (update.meta.changes !== 1) {
       const current = await env.DB.prepare(`SELECT used_at, denied_at, approved_at, approved_by_user_id, expires_at, requires_app_approval
-        FROM mcp_mutation_proposals WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4`)
-        .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId)
+        FROM mcp_mutation_proposals WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND grant_id = ?4`)
+        .bind(actor.tenantId, proposalId, actor.userId, actor.grantId)
         .first<{ used_at: string | null; denied_at: string | null; approved_at: string | null; approved_by_user_id: string | null; expires_at: string; requires_app_approval: number }>();
       if (!current) return { ok: false as const, error: "office_access_expired" };
       const currentStateError = privateMcpProposalExecutionError(current, actor.userId, usedAt);
@@ -3329,16 +3306,16 @@ async function privateMcpStoreExecutionResult(
   try {
     const now = new Date().toISOString();
     await env.DB.prepare(`UPDATE mcp_mutation_proposals SET execution_result_json = ?1
-      WHERE tenant_id = ?2 AND proposal_id = ?3 AND user_id = ?4 AND session_id = ?5
+      WHERE tenant_id = ?2 AND proposal_id = ?3 AND user_id = ?4 AND grant_id = ?5
         AND proposal_kind = ?6 AND used_at IS NOT NULL
         AND COALESCE(json_extract(execution_result_json, '$.state'), '') != 'completed'`)
-      .bind(JSON.stringify(result), actor.tenantId, proposalId, actor.userId, actor.sessionId, kind).run();
+      .bind(JSON.stringify(result), actor.tenantId, proposalId, actor.userId, actor.grantId, kind).run();
     const row = await env.DB.prepare(`SELECT execution_result_json FROM mcp_mutation_proposals
-      WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4 AND proposal_kind = ?5
+      WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND grant_id = ?4 AND proposal_kind = ?5
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)
+        AND EXISTS (SELECT 1 FROM mcp_oauth_grants WHERE grant_id = ?4 AND tenant_id = ?1 AND user_id = ?3 AND revoked_at IS NULL AND expires_at > ?6)
         AND (requires_app_approval = 0 OR EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6))`)
-      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, now)
+      .bind(actor.tenantId, proposalId, actor.userId, actor.grantId, kind, now)
       .first<{ execution_result_json: string | null }>();
     return privateMcpStoredExecutionResult(row?.execution_result_json);
   } catch { return null; }
@@ -3353,13 +3330,13 @@ async function privateMcpReconcileConsumedProposal(
   const now = new Date().toISOString();
   try {
     const row = await env.DB.prepare(`SELECT operation, execution_result_json FROM mcp_mutation_proposals
-      WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND session_id = ?4
+      WHERE tenant_id = ?1 AND proposal_id = ?2 AND user_id = ?3 AND grant_id = ?4
         AND proposal_kind = ?5 AND used_at IS NOT NULL AND denied_at IS NULL
         AND (requires_app_approval = 0 OR (approved_at IS NOT NULL AND approved_by_user_id = ?3
           AND EXISTS (SELECT 1 FROM session WHERE id = approved_session_id AND userId = ?3 AND expiresAt > ?6)))
         AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?1 AND user_id = ?3)
-        AND EXISTS (SELECT 1 FROM session WHERE id = ?4 AND userId = ?3 AND expiresAt > ?6)`)
-      .bind(actor.tenantId, proposalId, actor.userId, actor.sessionId, kind, now)
+        AND EXISTS (SELECT 1 FROM mcp_oauth_grants WHERE grant_id = ?4 AND tenant_id = ?1 AND user_id = ?3 AND revoked_at IS NULL AND expires_at > ?6)`)
+      .bind(actor.tenantId, proposalId, actor.userId, actor.grantId, kind, now)
       .first<{ operation: string; execution_result_json: string | null }>();
     if (!row) return { ok: false, error: "proposal_replay_not_authorized" };
 
@@ -3571,7 +3548,7 @@ async function privateMcpMutationPreview(env: Bindings, actor: OfficeMcpIdentity
   if (!originResult.ok) return originResult;
   const proposed = { ...relationResult.fields, ...assignmentResult.fields };
   if (input.operation === "case.create" && !proposedData.assignment) proposed["Responsável"] = "Sem responsável";
-  let source = originResult.source;
+  const source = originResult.source;
   const links = [...relationResult.links, ...(originResult.link ? [originResult.link] : [])];
 
   let record: Record<string, unknown> | undefined;
@@ -3602,12 +3579,15 @@ async function privateMcpMutationPreview(env: Bindings, actor: OfficeMcpIdentity
 }
 
 async function cleanupPrivateMcpProposals(env: Bindings): Promise<void> {
+  if (serviceMaintenanceEnabled(env)) return;
   try {
     const now = new Date().toISOString();
     await env.DB.batch([
       env.DB.prepare(`UPDATE mcp_mutation_proposals SET payload_json = '{}', preview_json = '{}'
         WHERE expires_at <= ?1 OR used_at IS NOT NULL OR denied_at IS NOT NULL`).bind(now),
       env.DB.prepare("DELETE FROM mcp_authorization_consents WHERE expires_at <= ?1 OR used_at IS NOT NULL").bind(now),
+      env.DB.prepare(`DELETE FROM mcp_oauth_provider_records WHERE record_key IN (
+        SELECT record_key FROM mcp_oauth_provider_records WHERE expires_at <= ?1 ORDER BY expires_at LIMIT 1000)`).bind(Math.floor(Date.now() / 1000)),
     ]);
   } catch {
     // Until migration 0048 is applied, the scheduler remains independent of MCP.
@@ -4083,6 +4063,7 @@ function privateMcpLoginRedirect(request: Request, env: Bindings): Response {
 async function privateMcpCurrentSession(request: Request, env: Bindings, ctx: ExecutionContext): Promise<PrivateMcpAuthorizationSession | null> {
   const session = await createAuth(env, false, ctx).api.getSession({ headers: request.headers });
   if (!session?.user?.id || !session.session?.id) return null;
+  if (!await env.DB.prepare("SELECT id FROM user WHERE id = ?1 AND disabledAt IS NULL").bind(session.user.id).first()) return null;
   return {
     user: { id: session.user.id, name: session.user.name, email: session.user.email },
     session: { id: session.session.id, createdAt: new Date(session.session.createdAt).toISOString() },
@@ -4094,6 +4075,35 @@ async function privateMcpMemberships(env: Bindings, userId: string) {
     JOIN organizations organization ON organization.tenant_id = membership.tenant_id
     WHERE membership.user_id = ?1 ORDER BY membership.created_at, membership.tenant_id LIMIT 25`)
     .bind(userId).all<{ tenant_id: string; role: "owner" | "member" }>();
+}
+
+async function privateMcpConnections(request: Request, env: Bindings, ctx: ExecutionContext, cors: Headers): Promise<Response> {
+  try {
+    const session = await privateMcpCurrentSession(request, env, ctx);
+    if (!session) return jsonResponse({ error: "unauthorized" }, 401, cors);
+    const path = new URL(request.url).pathname;
+    const now = new Date().toISOString();
+    if (path === "/api/mcp/connections" && request.method === "GET") {
+      const rows = await env.DB.prepare(`SELECT grant_id, tenant_id, client_id, scopes_json, authorized_at, last_used_at,
+        expires_at, revoked_at, provider_grant_id FROM mcp_oauth_grants WHERE user_id = ?1 ORDER BY authorized_at DESC LIMIT 100`)
+        .bind(session.user.id).all<{ grant_id: string; tenant_id: string; client_id: string; scopes_json: string; authorized_at: string; last_used_at: string | null; expires_at: string; revoked_at: string | null; provider_grant_id: string | null }>();
+      return jsonResponse(McpConnectionsResponseSchema.parse({ items: rows.results.map((row) => ({
+        grantId: row.grant_id, tenantId: row.tenant_id, clientId: row.client_id, scopes: JSON.parse(row.scopes_json),
+        authorizedAt: row.authorized_at, lastUsedAt: row.last_used_at, expiresAt: row.expires_at,
+        status: row.revoked_at ? "revoked" : row.expires_at <= now ? "expired" : row.provider_grant_id ? "active" : "pending",
+      })) }), 200, cors);
+    }
+    const match = /^\/api\/mcp\/connections\/([^/]+)\/revoke$/.exec(path);
+    if (!match || request.method !== "POST" || !z.string().uuid().safeParse(match[1]).success) return jsonResponse({ error: "not_found" }, 404, cors);
+    const result = await env.DB.prepare(`UPDATE mcp_oauth_grants SET revoked_at = COALESCE(revoked_at, ?1),
+      revocation_reason = COALESCE(revocation_reason, 'user_revoked') WHERE grant_id = ?2 AND user_id = ?3 RETURNING grant_id`)
+      .bind(now, match[1], session.user.id).first<{ grant_id: string }>();
+    if (!result) return jsonResponse({ error: "not_found" }, 404, cors);
+    return jsonResponse({ status: "revoked" }, 200, cors);
+  } catch {
+    console.warn("mcp_connections_unavailable");
+    return jsonResponse({ error: "temporarily_unavailable" }, 503, cors);
+  }
 }
 
 async function privateMcpPendingActions(request: Request, env: Bindings, ctx: ExecutionContext, cors: Headers): Promise<Response> {
@@ -4121,8 +4131,8 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
             (COALESCE(proposal.used_at, proposal.denied_at) >= ?3)
             OR (proposal.requires_app_approval = 1 AND proposal.expires_at > ?2 AND proposal.used_at IS NULL AND proposal.denied_at IS NULL
               AND (proposal.approved_at IS NULL OR proposal.approved_by_user_id = proposal.user_id)
-              AND EXISTS (SELECT 1 FROM session WHERE id = proposal.session_id
-                AND userId = proposal.user_id AND expiresAt > ?2)))
+              AND EXISTS (SELECT 1 FROM mcp_oauth_grants WHERE grant_id = proposal.grant_id AND tenant_id = proposal.tenant_id
+                AND user_id = proposal.user_id AND revoked_at IS NULL AND expires_at > ?2)))
           ORDER BY (COALESCE(proposal.used_at, proposal.denied_at) IS NOT NULL) ASC,
             proposal.created_at DESC, proposal.proposal_id ASC LIMIT 100`)
           .bind(appSession.user.id, new Date().toISOString(), new Date(Date.now() - 30 * 86_400_000).toISOString()).all<{
@@ -4211,7 +4221,7 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
   const decision = match[2] as "approve" | "deny" | "revoke";
   const now = new Date().toISOString();
   try {
-    const proposal = await env.DB.prepare(`SELECT proposal.tenant_id, proposal.session_id, proposal.expires_at, proposal.used_at,
+    const proposal = await env.DB.prepare(`SELECT proposal.tenant_id, proposal.grant_id, proposal.expires_at, proposal.used_at,
         proposal.approved_at, proposal.denied_at
       FROM mcp_mutation_proposals proposal
       JOIN tenant_memberships membership
@@ -4219,7 +4229,7 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
       JOIN organizations organization ON organization.tenant_id = proposal.tenant_id
       WHERE proposal.proposal_id = ?1 AND proposal.user_id = ?2 AND proposal.requires_app_approval = 1 LIMIT 1`)
       .bind(proposalId, appSession.user.id)
-      .first<{ tenant_id: string; session_id: string; expires_at: string; used_at: string | null; approved_at: string | null; denied_at: string | null }>();
+      .first<{ tenant_id: string; grant_id: string; expires_at: string; used_at: string | null; approved_at: string | null; denied_at: string | null }>();
     if (!proposal) return jsonResponse({ error: "proposal_not_found" }, 404, cors);
     if (proposal.expires_at <= now) return jsonResponse({ error: "proposal_expired" }, 409, cors);
     if (proposal.used_at) return jsonResponse({ error: "proposal_already_used" }, 409, cors);
@@ -4233,8 +4243,8 @@ async function privateMcpPendingActions(request: Request, env: Bindings, ctx: Ex
             AND used_at IS NULL AND approved_at IS NULL AND denied_at IS NULL
             AND EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?4 AND user_id = ?2)
             AND EXISTS (SELECT 1 FROM session WHERE id = ?3 AND userId = ?2 AND expiresAt > ?1)
-            AND EXISTS (SELECT 1 FROM session WHERE id = ?6 AND userId = ?2 AND expiresAt > ?1)`)
-          .bind(decisionAt, appSession.user.id, appSession.session.id, proposal.tenant_id, proposalId, proposal.session_id).run()
+            AND EXISTS (SELECT 1 FROM mcp_oauth_grants WHERE grant_id = ?6 AND tenant_id = ?4 AND user_id = ?2 AND revoked_at IS NULL AND expires_at > ?1)`)
+          .bind(decisionAt, appSession.user.id, appSession.session.id, proposal.tenant_id, proposalId, proposal.grant_id).run()
       : await env.DB.prepare(`UPDATE mcp_mutation_proposals SET denied_at = ?1, denied_by_user_id = ?2, denied_session_id = ?3,
             payload_json = '{}', preview_json = '{}'
           WHERE tenant_id = ?4 AND proposal_id = ?5 AND user_id = ?2 AND expires_at > ?1
@@ -4331,12 +4341,23 @@ async function privateMcpAuthorize(request: Request, env: Bindings, ctx: Executi
       if (grantedScopes.size !== approvedScopeSet.size || [...grantedScopes].some((scope) => !approvedScopeSet.has(scope))) {
         return privateMcpHtml("<h1>Permissões não conferem</h1><p>Inicie a conexão novamente para revisar os acessos.</p>", 400);
       }
+      const grantId = crypto.randomUUID();
+      const authorizedAt = new Date().toISOString();
+      const inserted = await env.DB.prepare(`INSERT INTO mcp_oauth_grants
+        (grant_id, user_id, tenant_id, client_id, scopes_json, authorized_at, expires_at)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+        WHERE EXISTS (SELECT 1 FROM tenant_memberships WHERE tenant_id = ?3 AND user_id = ?2)
+          AND EXISTS (SELECT 1 FROM session JOIN user ON user.id = session.userId WHERE session.id = ?8 AND userId = ?2 AND expiresAt > ?6 AND user.disabledAt IS NULL)`)
+        .bind(grantId, session.user.id, selectedMembership.tenant_id, approved.request.clientId,
+          JSON.stringify(approvedScopes), authorizedAt, new Date(Date.now() + 600_000).toISOString(), session.session.id).run();
+      if (inserted.meta.changes !== 1) return privateMcpHtml("<h1>Autorização indisponível</h1><p>Entre novamente no escritório.</p>", 401);
       const completed = await oauth.completeAuthorization({
         request: approved.request,
         userId: session.user.id,
         metadata: {},
+        revokeExistingGrants: false,
         scope: approved.request.scope,
-        props: { userId: session.user.id, tenantId: selectedMembership.tenant_id, sessionId: session.session.id },
+        props: { userId: session.user.id, tenantId: selectedMembership.tenant_id, grantId },
       });
       const headers = new Headers(approved.headers);
       headers.set("Location", completed.redirectTo);
@@ -4370,7 +4391,7 @@ async function privateMcpAuthorize(request: Request, env: Bindings, ctx: Executi
       "deadlines:write": "Criar prazos com datas confirmadas pela advogada",
       "datajud:query": "Solicitar consulta manual ao DataJud/CNJ quando você pedir",
       "djen:query": "Solicitar consulta manual de publicações DJEN quando você pedir",
-      "offline_access": "Manter esta conexão por até sete dias com renovação; não amplia os dados acessíveis",
+      "offline_access": "Manter esta conexão por até 90 dias de inatividade, renovados a cada atualização do token; não amplia os dados acessíveis",
     };
     const scopeFields = displayedScopes.map((scope) => {
       const description = scopeLabels[scope];
@@ -4388,7 +4409,7 @@ async function privateMcpAuthorize(request: Request, env: Bindings, ctx: Executi
       <p><strong>${privateMcpEscape(details.clientName)}</strong> solicita acesso ao Márcia Escritório.</p>
       <p>${clientIdentity} O retorno da autorização será para <strong>${privateMcpEscape(details.redirectHost)}</strong>.</p>
       ${localWarning}<form method="post" action="/authorize" autocomplete="off"><section><p>Conta: ${privateMcpEscape(session.user.name || session.user.email)}</p>${tenantField}
-      <p>O plugin terá somente as permissões marcadas. Alterações exigem prévia e confirmação separada; consultas aos tribunais só ocorrem quando você pedir.</p>${scopeFields}
+      <p>O plugin terá somente as permissões marcadas. Alterações exigem prévia e confirmação separada; consultas aos tribunais só ocorrem quando você pedir.</p>${displayedScopes.includes("offline_access") ? "" : "<p class=\"warning\">O aplicativo não solicitou a permissão de manter a conexão. Pode ser necessário autorizar novamente quando o token expirar.</p>"}${scopeFields}
       <input type="hidden" name="handle" value="${privateMcpEscape(consent.handle)}">
       <button name="decision" value="approve">Autorizar permissões selecionadas</button>
       <button class="secondary" name="decision" value="deny">Não autorizar</button></section></form>`;
@@ -5876,6 +5897,16 @@ function createAuth(env: Bindings, allowSignup = false, executionContext?: Execu
     baseURL: env.AUTH_BASE_URL,
     secret: env.AUTH_SECRET,
     database: env.DB,
+    databaseHooks: {
+      session: {
+        create: {
+          before: async (session) => {
+            const active = await env.DB.prepare("SELECT id FROM user WHERE id = ?1 AND disabledAt IS NULL").bind(session.userId).first();
+            if (!active) return false;
+          },
+        },
+      },
+    },
     trustedOrigins: origins(env),
     rateLimit: {
       enabled: true,
@@ -6181,6 +6212,7 @@ export default {
     const isMcpOAuthRoute = pathname === "/mcp" || pathname === "/authorize" || pathname.startsWith("/oauth/")
       || pathname.startsWith("/.well-known/oauth-");
     if (isMcpOAuthRoute) {
+      if (serviceMaintenanceEnabled(env)) return serviceMaintenanceResponse(request, env);
       if (String(env.MCP_OAUTH_ENABLED) !== "true") return jsonResponse({ error: "not_found" }, 404);
       if (!env.OAUTH_KV || !env.MCP_RESOURCE_URL || !env.MCP_ISSUER_URL) {
         return jsonResponse({ error: "mcp_not_configured" }, 503);
@@ -6199,21 +6231,35 @@ export default {
         }
       } catch { return jsonResponse({ error: "mcp_not_configured" }, 503); }
 
-      const mcpEnv = env as Bindings & { OAUTH_KV: KVNamespace };
+      const mcpEnv = { ...env, OAUTH_KV: privateMcpProviderStorage(env.DB, env.OAUTH_KV) } as Bindings & { OAUTH_KV: KVNamespace };
       const provider = createPrivateOfficeMcpProvider<Bindings & { OAUTH_KV: KVNamespace }>({
         resource: resource.toString(),
         issuer: issuer.origin,
         clientIdMetadataDocumentEnabled: env.MCP_CHATGPT_STATIC_CLIENT_ENABLED !== "true" && env.MCP_CIMD_ENABLED !== "false",
         authorize: privateMcpAuthorize,
+        exchange: exchangePrivateMcpToken,
         apiHandler: {
           async fetch(mcpRequest, requestEnv, mcpContext) {
             if (!mcpContext.auth.scope.includes("office:connect")) return insufficientScope(mcpContext.auth as OAuthResourceAuth, ["office:connect"]);
-            const handler = createOfficeMcpHttpHandler(privateMcpServices(requestEnv), mcpContext.props);
+            try {
+              if (!await resolvePrivateMcpActor(requestEnv, mcpContext.props, mcpContext.auth)) {
+                return jsonResponse({ error: "invalid_token", error_description: "Office authorization is no longer active" }, 401, { "WWW-Authenticate": `Bearer error="invalid_token", resource_metadata="${resource.origin}/.well-known/oauth-protected-resource${resource.pathname}"` });
+              }
+            } catch {
+              console.warn("mcp_grant_lookup_failed");
+              return jsonResponse({ error: "temporarily_unavailable" }, 503);
+            }
+            const handler = createOfficeMcpHttpHandler(privateMcpServices(requestEnv), mcpContext.props, `${resource.origin}/.well-known/oauth-protected-resource${resource.pathname}`);
             return handler(mcpRequest, requestEnv, mcpContext);
           },
         },
       });
-      return provider.fetch(request, mcpEnv, executionContext);
+      try {
+        return await withPrivateMcpRefreshLease(request, mcpEnv, () => provider.fetch(request, mcpEnv, executionContext));
+      } catch {
+        console.warn("mcp_oauth_request_unavailable");
+        return jsonResponse({ error: "temporarily_unavailable" }, 503);
+      }
     }
 
     // Public, no-data MCP connection smoke test is local-only and separate from /mcp.
@@ -6271,6 +6317,9 @@ export default {
       const isTrustedOrigin = Boolean(origin && origins(env).includes(origin));
       if (pathname.startsWith("/api/") && isMutation && request.headers.get("Sec-Fetch-Site") === "cross-site" && !isTrustedOrigin) {
         return jsonResponse({ error: "cross_site_request_blocked" }, 403, cors);
+      }
+      if (pathname === "/api/mcp/connections" || /^\/api\/mcp\/connections\/[^/]+\/revoke$/.test(pathname)) {
+        return secureApiResponse(await privateMcpConnections(request, env, executionContext, cors), cors);
       }
       if (pathname === "/api/mcp/pending-actions" || /^\/api\/mcp\/pending-actions\/[^/]+\/(approve|deny|revoke)$/.test(pathname)) {
         return secureApiResponse(await privateMcpPendingActions(request, env, executionContext, cors), cors);
