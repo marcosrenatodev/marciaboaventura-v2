@@ -1,5 +1,7 @@
 # 15 — Rotina jurídica e gestão financeira do escritório
 
+**Entrada de honorários publicada em 23/12/2026:** a entrada opcional pode ficar em aberto ou ser recebida com data informada, e as parcelas cobrem o saldo restante. Os totais incluem a entrada uma vez; a integração MCP mantém leitura `finance:read` e bloqueia alteração direta da linha vinculada. Migration 0053 e versão de produção estão registradas em [Processos e honorários](14_PROCESSOS_ATRIBUIDOS_E_HONORARIOS.md#entrada-opcional--publicada-em-23122026).
+
 **13/12/2026.** Plano 15 em execução local. A partir do cliente, do assunto ou do processo, a Agenda recebe o vínculo. Hoje resume o dia além da primeira página e destaca publicações do DJEN salvas para conferir. O calendário e a lista permitem abrir a publicação de origem. A triagem permite avançar depois de salvar. Há vínculo do PDF com cliente ou assunto e confirmação de quitação integral. O teste financeiro passou em navegadores desktop e móvel. As evidências e pendências por frente estão no plano 15 e em `.local/visual-review/plano-15/`. Sem deploy, consulta judicial, migração remota ou mudança no institucional.
 
 [Exemplo de uso](#um-dia-no-escritório) · [Diagnóstico](#o-que-já-existe) · [Ordem das entregas](#ordem-das-entregas) · [Regras de interação](#regras-que-valem-em-todas-as-telas) · [Execução](#execução-por-entrega) · [Testes](#roteiro-de-aceite) · [Retomada](#como-retomar)
