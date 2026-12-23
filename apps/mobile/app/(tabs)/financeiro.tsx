@@ -82,6 +82,10 @@ export default function FinanceScreen() {
   const [entryMode, setEntryMode] = useState<"general" | "honorarium_plan">("general");
   const [installmentCountInput, setInstallmentCountInput] = useState("6");
   const [firstInstallmentDueOn, setFirstInstallmentDueOn] = useState("");
+  const [entryAmountInput, setEntryAmountInput] = useState("");
+  const [entryStatus, setEntryStatus] = useState<"planned" | "paid">("planned");
+  const [entryDueOn, setEntryDueOn] = useState("");
+  const [entryReceivedOn, setEntryReceivedOn] = useState("");
   const [planPreview, setPlanPreview] = useState<ReturnType<typeof projectHonorariumInstallments> | null>(null);
   const [planIdempotencyKey, setPlanIdempotencyKey] = useState<string | null>(null);
   const [extraCase, setExtraCase] = useState<typeof api.courtCases[number]>();
@@ -116,6 +120,7 @@ export default function FinanceScreen() {
   const [saving, setSaving] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const hasFinancialDraft = Boolean(editingEntryId || description.trim() || amount.trim() || dueOn.trim() || category.trim()
+    || entryAmountInput.trim() || entryDueOn.trim() || entryReceivedOn.trim()
     || (formDraftActive && (linkedClientId || linkedCaseId || entryMode === "honorarium_plan" || firstInstallmentDueOn.trim() || installmentCountInput !== "6")));
   if (kindSelection.route !== quickScope) {
     if (hasQuickAction && !hasFinancialDraft) {
@@ -191,7 +196,8 @@ export default function FinanceScreen() {
   const resetForm = () => {
     setDescription(""); setAmount(""); setDueOn(""); setCategory(""); setKind("income"); setEditingEntryId(null); setEditingEntryVersion(null);
     setLinkedClientId(scopedClientId ?? null); setLinkedCaseId(scopedCaseId ?? null); setFormDraftActive(false); setLinkNotice("");
-    setEntryMode("general"); setInstallmentCountInput("6"); setFirstInstallmentDueOn(""); setPlanPreview(null); setPlanIdempotencyKey(null);
+    setEntryMode("general"); setInstallmentCountInput("6"); setFirstInstallmentDueOn(""); setEntryAmountInput("");
+    setEntryStatus("planned"); setEntryDueOn(""); setEntryReceivedOn(""); setPlanPreview(null); setPlanIdempotencyKey(null);
     setConfirmDiscard(false); setAmountIssue(""); setDueDateIssue(""); setFormIssue("");
   };
   const changeEntryStatus = (entryId: string, status: "paid" | "cancelled", expectedUpdatedAt: string) => {
@@ -253,20 +259,37 @@ export default function FinanceScreen() {
       .finally(() => setSaving(false));
   };
   const createPlanIdempotencyKey = () => `honorarium-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-  const openPlanPreview = () => {
+  const readHonorariumPlanInput = () => {
     const amountCents = parseMoneyInput(amount);
+    const parsedEntryCents = entryAmountInput.trim() ? parseMoneyInput(entryAmountInput) : 0;
     const count = Number(installmentCountInput);
     const firstDueIso = dateInputToIso(firstInstallmentDueOn);
+    const normalizedEntryDueOn = entryDueOn.trim() ? dateInputToIso(entryDueOn) : null;
+    const normalizedEntryReceivedOn = entryStatus === "paid" ? dateInputToIso(entryReceivedOn) : null;
     if (!linkedClientId) { setFormIssue("Selecione o cliente que pagará os honorários."); return; }
     if (!description.trim()) { setFormIssue("Informe a descrição dos honorários."); return; }
     if (amountCents === null) { setFormIssue("Informe um total maior que zero, com até duas casas decimais."); amountInput.current?.focus(); return; }
-    if (!Number.isInteger(count) || count < 1 || count > 36 || amountCents < count) { setFormIssue("Use de 1 a 36 parcelas positivas. O total precisa cobrir ao menos um centavo por parcela."); return; }
+    if (entryAmountInput.trim() && parsedEntryCents === null) { setFormIssue("Informe uma entrada maior que zero, com até duas casas decimais, ou deixe o campo vazio."); return; }
+    const entryCents = parsedEntryCents ?? 0;
+    if (entryCents >= amountCents) { setFormIssue("A entrada precisa ser menor que o valor total, para restar saldo nas parcelas."); return; }
+    if (!Number.isInteger(count) || count < 1 || count > 36 || amountCents - entryCents < count) {
+      setFormIssue("Use de 1 a 36 parcelas positivas. O saldo após a entrada precisa cobrir ao menos um centavo por parcela."); return;
+    }
     if (!firstDueIso) { setFormIssue("Informe o primeiro vencimento em uma data civil válida."); return; }
+    if (entryDueOn.trim() && !normalizedEntryDueOn) { setFormIssue("Informe um vencimento válido para a entrada ou deixe o campo vazio."); return; }
+    if (entryCents > 0 && entryStatus === "paid" && !normalizedEntryReceivedOn) { setFormIssue("Informe a data em que a entrada foi recebida."); return; }
+    if (entryCents === 0 && entryStatus === "paid") { setFormIssue("Informe o valor da entrada antes de marcar como recebida."); return; }
+    if (entryStatus === "planned" && entryReceivedOn.trim()) { setFormIssue("A data recebida só se aplica a uma entrada já recebida."); return; }
+    return { amountCents, entryCents, entryStatus, entryDueOn: normalizedEntryDueOn, entryReceivedOn: normalizedEntryReceivedOn, count, firstDueIso };
+  };
+  const openPlanPreview = () => {
+    const input = readHonorariumPlanInput();
+    if (!input) return;
     const selectedCase = financeCourtCases.find((courtCase) => courtCase.id === linkedCaseId);
     const selectedCaseClientId = selectedCase?.clientId ?? (selectedCase?.matterId ? api.matters.find((matter) => matter.id === selectedCase.matterId)?.client?.id ?? null : null);
     if (linkedCaseId && selectedCaseClientId !== linkedClientId) { setFormIssue("O processo precisa estar vinculado ao cliente pagador selecionado."); return; }
     try {
-      const projection = projectHonorariumInstallments(amountCents, count, firstDueIso);
+      const projection = projectHonorariumInstallments(input.amountCents - input.entryCents, input.count, input.firstDueIso);
       setPlanPreview(projection);
       setPlanIdempotencyKey((current) => current ?? createPlanIdempotencyKey());
       setFormIssue("");
@@ -276,17 +299,15 @@ export default function FinanceScreen() {
   };
   const saveHonorariumPlan = () => {
     if (!planPreview || !planIdempotencyKey || !linkedClientId || saving) return;
-    const amountCents = parseMoneyInput(amount);
-    const count = Number(installmentCountInput);
-    const firstDueIso = dateInputToIso(firstInstallmentDueOn);
-    if (amountCents === null || !firstDueIso || !Number.isInteger(count) || count < 1 || count > 36 || amountCents < count || !description.trim()) {
+    const input = readHonorariumPlanInput();
+    if (!input) {
       setFormIssue("A prévia ficou desatualizada. Volte e confira os campos antes de confirmar."); return;
     }
     const selectedCase = financeCourtCases.find((courtCase) => courtCase.id === linkedCaseId);
     const selectedCaseClientId = selectedCase?.clientId ?? (selectedCase?.matterId ? api.matters.find((matter) => matter.id === selectedCase.matterId)?.client?.id ?? null : null);
     if (linkedCaseId && selectedCaseClientId !== linkedClientId) { setFormIssue("O vínculo do processo mudou. Atualize e confira a prévia novamente."); return; }
     let confirmedProjection: ReturnType<typeof projectHonorariumInstallments>;
-    try { confirmedProjection = projectHonorariumInstallments(amountCents, count, firstDueIso); }
+    try { confirmedProjection = projectHonorariumInstallments(input.amountCents - input.entryCents, input.count, input.firstDueIso); }
     catch { setFormIssue("Não foi possível recalcular a prévia. Volte e confira os campos antes de confirmar."); return; }
     if (JSON.stringify(confirmedProjection) !== JSON.stringify(planPreview)) {
       setPlanPreview(confirmedProjection);
@@ -294,13 +315,17 @@ export default function FinanceScreen() {
       return;
     }
     setSaving(true); setFormIssue(""); setNoticeMessage("");
-    void api.createHonorariumPlan({ clientId: linkedClientId, caseId: linkedCaseId, description: description.trim(), totalCents: amountCents,
-      installmentCount: count, firstDueOn: firstDueIso, idempotencyKey: planIdempotencyKey })
+    void api.createHonorariumPlan({ clientId: linkedClientId, caseId: linkedCaseId, description: description.trim(), totalCents: input.amountCents,
+      entryCents: input.entryCents, entryStatus: input.entryStatus, entryDueOn: input.entryDueOn, entryReceivedOn: input.entryReceivedOn,
+      installmentCount: input.count, firstDueOn: input.firstDueIso, idempotencyKey: planIdempotencyKey })
       .then(plan => {
         setLoadedHonorariumPlans(current => [plan, ...current.filter(item => item.id !== plan.id)]);
         resetForm(); setFormOpen(false); clearQuickAction();
         if (entryId) filterOutstanding(undefined);
-        setNoticeMessage(`Plano de honorários confirmado. ${count} ${count === 1 ? "parcela criada" : "parcelas criadas"} · primeiro vencimento em ${formatDate(firstDueIso)}.`);
+        const entryNotice = input.entryCents > 0
+          ? ` · Entrada de ${formatMoney(input.entryCents)} ${input.entryStatus === "paid" ? `recebida em ${formatDate(input.entryReceivedOn ?? "")}` : "em aberto"}`
+          : "";
+        setNoticeMessage(`Plano de honorários confirmado. ${input.count} ${input.count === 1 ? "parcela criada" : "parcelas criadas"} · primeiro vencimento em ${formatDate(input.firstDueIso)}${entryNotice}.`);
       }, (error: unknown) => setFormIssue(error instanceof Error ? error.message : "Não foi possível salvar o plano de honorários."))
       .finally(() => setSaving(false));
   };
@@ -312,6 +337,11 @@ export default function FinanceScreen() {
   const updateHonorariumDueOn = async (entryId: string, input: { dueOn: string }, expectedUpdatedAt: string) => {
     const updatedPlan = await api.updateHonorariumInstallment(entryId, input, expectedUpdatedAt);
     setLoadedHonorariumPlans((items) => items.map((item) => item.id === updatedPlan.id ? updatedPlan : item));
+  };
+  const updateHonorariumDownPayment = async (planId: string, input: { status?: "planned" | "paid" | "cancelled"; dueOn?: string | null; receivedOn?: string | null }, expectedUpdatedAt: string) => {
+    await api.updateHonorariumDownPayment(planId, input, expectedUpdatedAt);
+    try { setLoadedHonorariumPlans(await api.loadHonorariumPlans({ clientId: scopedClientId, caseId: scopedCaseId })); }
+    catch { setHonorariumPlansIssue("A entrada foi atualizada, mas o resumo não carregou agora. Atualize o Financeiro para conferir os totais."); }
   };
   useEffect(() => {
     if (entryId || demoMode || !canManageFinance || !financeSessionReady) return;
@@ -412,6 +442,13 @@ export default function FinanceScreen() {
           <Heading compact>Prévia das parcelas</Heading>
           <Text style={styles.small}>Cliente: {activeClients.find((client) => client.id === linkedClientId)?.displayName ?? "Cliente selecionado"}{scopedPlans.find((plan) => plan.caseId === linkedCaseId)?.caseLabel ? ` · ${scopedPlans.find((plan) => plan.caseId === linkedCaseId)?.caseLabel}` : linkedCaseId ? ` · ${financeCases.find((item) => item.id === linkedCaseId)?.label ?? "Processo selecionado"}` : " · Sem processo"}</Text>
           <Text style={styles.strong}>{description.trim()} · Total {formatMoney(parseMoneyInput(amount) ?? 0)}</Text>
+          {entryAmountInput.trim() && (parseMoneyInput(entryAmountInput) ?? 0) > 0 ? <View style={styles.tight}>
+            <Text style={styles.strong}>Entrada · {formatMoney(parseMoneyInput(entryAmountInput) ?? 0)}</Text>
+            <Text style={styles.small}>{entryStatus === "paid"
+              ? `Recebida em ${formatDate(dateInputToIso(entryReceivedOn) ?? "")}`
+              : `Em aberto${entryDueOn.trim() ? ` · vence em ${formatDate(dateInputToIso(entryDueOn) ?? "")}` : " · sem vencimento informado"}`}</Text>
+            <Text style={styles.small}>Saldo das parcelas · {formatMoney((parseMoneyInput(amount) ?? 0) - (parseMoneyInput(entryAmountInput) ?? 0))}</Text>
+          </View> : null}
           <Text style={styles.small}>Calendário mensal ancorado no dia {planPreview[0]?.dueOn.slice(-2)}; em meses curtos, usa o último dia. Diferença de centavos fica na última parcela.</Text>
           <View style={styles.tight}>
             {planPreview.map((installment) => <View key={installment.installmentNo} testID="honorarium-preview-installment" style={financeStyles.previewRow}>
@@ -441,7 +478,7 @@ export default function FinanceScreen() {
           <AccessibleTextInput ref={descriptionInput} accessibilityLabel={entryMode === "honorarium_plan" ? "Descrição dos honorários" : "Descrição do lançamento"}
             placeholder={entryMode === "honorarium_plan" ? "Ex.: Honorários contratuais" : "Ex.: Honorários"} placeholderTextColor={colors.muted}
             value={description} onChangeText={(value) => { setDescription(value); setFormDraftActive(true); setFormIssue(""); invalidatePlanPreview(); }} editable={!saving} maxLength={160} style={styles.input} />
-          <Text style={styles.inputLabel}>{entryMode === "honorarium_plan" ? "Valor total (R$)" : "Valor (R$)"}</Text>
+          <Text style={styles.inputLabel}>{entryMode === "honorarium_plan" ? "Valor total dos honorários (R$)" : "Valor (R$)"}</Text>
           <TourAnchor id="finance.amount">
             <AccessibleTextInput ref={amountInput} accessibilityLabel={entryMode === "honorarium_plan" ? "Valor total em reais e centavos" : "Valor em reais e centavos"}
               placeholder="Ex.: 1.250,00" placeholderTextColor={colors.muted}
@@ -449,6 +486,32 @@ export default function FinanceScreen() {
               editable={!saving} keyboardType="decimal-pad" maxLength={17} style={[styles.input, amountIssue ? { borderColor: colors.error } : null]} />
             {amountIssue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{amountIssue}</Text> : null}
           </TourAnchor>
+          {entryMode === "honorarium_plan" ? <View style={styles.tight}>
+            <Text style={styles.inputLabel}>Entrada (R$) · opcional</Text>
+            <AccessibleTextInput accessibilityLabel="Valor da entrada em reais e centavos" placeholder="Ex.: 600,00" placeholderTextColor={colors.muted}
+              value={entryAmountInput} onChangeText={(value) => {
+                const nextAmount = value.replace(/[^\d,.]/g, "");
+                setEntryAmountInput(nextAmount);
+                if (!nextAmount.trim()) { setEntryStatus("planned"); setEntryDueOn(""); setEntryReceivedOn(""); }
+                setFormDraftActive(true); invalidatePlanPreview();
+              }}
+              editable={!saving} keyboardType="decimal-pad" maxLength={17} style={styles.input} />
+            <Text style={styles.small}>A entrada é separada das parcelas do saldo. Deixe vazio se não houver entrada.</Text>
+            {entryAmountInput.trim() ? <>
+              <Text style={styles.inputLabel}>Situação da entrada</Text>
+              <View style={width < 480 ? styles.stack : styles.columns}>
+                <ActionButton label={entryStatus === "planned" ? "Entrada em aberto selecionada" : "Entrada em aberto"} secondary selected={entryStatus === "planned"} disabled={saving}
+                  onPress={() => { setEntryStatus("planned"); setEntryReceivedOn(""); setFormDraftActive(true); invalidatePlanPreview(); }} />
+                <ActionButton label={entryStatus === "paid" ? "Entrada recebida selecionada" : "Entrada recebida"} secondary selected={entryStatus === "paid"} disabled={saving}
+                  onPress={() => { setEntryStatus("paid"); setEntryReceivedOn((value) => value || isoDateToInput(todayInSaoPaulo())); setFormDraftActive(true); invalidatePlanPreview(); }} />
+              </View>
+              {entryStatus === "paid"
+                ? <DateField testID="honorarium-entry-received-date" label="Data recebida" value={entryReceivedOn}
+                  onChangeText={(value) => { setEntryReceivedOn(value); setFormDraftActive(true); invalidatePlanPreview(); }} disabled={saving} />
+                : <DateField testID="honorarium-entry-due-date" label="Vencimento da entrada" optional value={entryDueOn}
+                  onChangeText={(value) => { setEntryDueOn(value); setFormDraftActive(true); invalidatePlanPreview(); }} disabled={saving} />}
+            </> : null}
+          </View> : null}
           </View>
           <View style={[styles.tight, wideEntryForm && styles.flexible]}>
           <Heading compact>Vínculos e vencimentos</Heading>
@@ -473,7 +536,7 @@ export default function FinanceScreen() {
               editable={!saving} keyboardType="number-pad" maxLength={2} style={styles.input} />
             <DateField testID="honorarium-first-due-date" label="Primeiro vencimento" value={firstInstallmentDueOn}
               onChangeText={(value) => { setFirstInstallmentDueOn(value); setFormDraftActive(true); setFormIssue(""); invalidatePlanPreview(); }} disabled={saving} />
-            <Text style={styles.small}>De 1 a 36 parcelas mensais em BRL. O total é dividido em centavos inteiros e a última parcela recebe eventual diferença.</Text>
+            <Text style={styles.small}>De 1 a 36 parcelas mensais em BRL. O saldo depois da entrada é dividido em centavos inteiros e a última parcela recebe eventual diferença.</Text>
             <Text style={styles.small}>Baixas são manuais e integrais. Esta tela não aplica juros, pagamentos parciais, Pix ou conciliação.</Text>
           </View> : <>
             <DateField inputRef={dueDateInput} testID="finance-due-date" label="Data de vencimento" optional value={dueOn}
@@ -519,6 +582,7 @@ export default function FinanceScreen() {
         <Text style={styles.small}>Valores, parcelas e lançamentos abaixo usam este recorte.</Text>
         <ActionButton label="Remover filtro e ver o escritório todo" secondary onPress={() => {
           router.setParams({ clientId: undefined, caseId: undefined });
+          void loadFinancialEntries({});
           if (!hasDraft) { setLinkedClientId(null); setLinkedCaseId(null); }
         }} />
       </Card> : null}
@@ -576,9 +640,9 @@ export default function FinanceScreen() {
               .finally(() => setHonorariumPlansLoading(false));
           }} />
         </View> : null}
-        {!honorariumPlansLoading && !honorariumPlansIssue && scopedPlans.length === 0 ? <Text style={styles.small}>Nenhum plano de honorários neste escopo. O recebimento das parcelas é confirmado manualmente em cada plano.</Text> : null}
+        {!honorariumPlansLoading && !honorariumPlansIssue && scopedPlans.length === 0 ? <Text style={styles.small}>Nenhum plano de honorários neste escopo. A entrada e as parcelas são acompanhadas em cada plano.</Text> : null}
         {scopedPlans.map((plan) => <HonorariumPlanCard key={plan.id} plan={plan} today={today}
-          onSetFinancialStatus={updateHonorariumStatus} onUpdateDueOn={updateHonorariumDueOn} />)}
+          onSetFinancialStatus={updateHonorariumStatus} onUpdateDueOn={updateHonorariumDueOn} onUpdateDownPayment={updateHonorariumDownPayment} />)}
       </View> : null}
       <Card>
         <Heading>Lançamentos</Heading>

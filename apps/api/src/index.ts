@@ -63,6 +63,7 @@ import {
   FinancialEntryUpdateSchema,
   FinancialSummarySchema,
   HonorariumPlanCreateSchema,
+  HonorariumPlanDownPaymentUpdateSchema,
   HonorariumPlansResponseSchema,
   HonorariumInstallmentUpdateSchema,
   HonorariumPlanSchema,
@@ -3504,19 +3505,20 @@ async function privateMcpMutationPreview(env: Bindings, actor: OfficeMcpIdentity
     appointment: { table: "appointments", idColumn: "appointment_id", labelColumn: "title" },
     financial_entry: { table: "financial_entries", idColumn: "entry_id", labelColumn: "description" },
   } as const;
-  let row: (Record<string, unknown> & { label?: string | null; status?: string; updated_at?: string; owner_only?: number | null; plan_id?: string | null }) | null = null;
+  let row: (Record<string, unknown> & { label?: string | null; status?: string; updated_at?: string; owner_only?: number | null; plan_id?: string | null; down_payment_plan_id?: string | null }) | null = null;
   if (!isCreate) {
     if (!(entity in target) || !("id" in input)) return { ok: false as const, error: "invalid_operation" };
     const descriptor = target[entity as keyof typeof target];
     const deletedAtPredicate = privateMcpDeletedAtPredicate(descriptor.table);
     row = await env.DB.prepare(`SELECT *, ${descriptor.labelColumn} AS label,
-        ${entity === "financial_entry" ? "owner_only, plan_id" : "NULL AS owner_only, NULL AS plan_id"}
+        ${entity === "financial_entry" ? `owner_only, plan_id, (SELECT down_payment.plan_id FROM honorarium_plan_down_payments down_payment
+          WHERE down_payment.tenant_id = financial_entries.tenant_id AND down_payment.entry_id = financial_entries.entry_id LIMIT 1) AS down_payment_plan_id` : "NULL AS owner_only, NULL AS plan_id, NULL AS down_payment_plan_id"}
       FROM ${descriptor.table} WHERE tenant_id = ?1 AND ${descriptor.idColumn} = ?2 ${deletedAtPredicate}`)
-      .bind(actor.tenantId, input.id).first<Record<string, unknown> & { label?: string | null; status?: string; updated_at?: string; owner_only?: number | null; plan_id?: string | null }>();
+      .bind(actor.tenantId, input.id).first<Record<string, unknown> & { label?: string | null; status?: string; updated_at?: string; owner_only?: number | null; plan_id?: string | null; down_payment_plan_id?: string | null }>();
     if (!row || (entity === "financial_entry" && Number(row.owner_only) === 1 && actor.role !== "owner")) {
       return { ok: false as const, error: "record_not_found_or_unavailable" };
     }
-    if (entity === "financial_entry" && row.plan_id) return { ok: false as const, error: "honorarium_installment_requires_app" };
+    if (entity === "financial_entry" && (row.plan_id || row.down_payment_plan_id)) return { ok: false as const, error: "honorarium_installment_requires_app" };
     if ("expectedUpdatedAt" in input && input.expectedUpdatedAt !== row.updated_at) {
       return { ok: false as const, error: "record_changed_refresh_before_preparing" };
     }
@@ -4513,7 +4515,7 @@ async function listFinancialEntries(request: Request, env: Bindings, auth: Tenan
     || cursor.clientId !== clientId || cursor.caseId !== caseId)) {
     return jsonResponse({ error: "invalid_cursor" }, 400);
   }
-  const rows = await env.DB.prepare(`SELECT f.*, cl.display_name AS client_name,
+  const rows = await env.DB.prepare(`SELECT f.*, down_payment.plan_id AS honorarium_plan_id, cl.display_name AS client_name,
       COALESCE(c.case_number, c.label, c.court_name) AS case_label
     FROM (SELECT * FROM financial_entries
       WHERE tenant_id = ?1 AND deleted_at IS NULL AND (?2 = 'owner' OR owner_only = 0)
@@ -4521,6 +4523,7 @@ async function listFinancialEntries(request: Request, env: Bindings, auth: Tenan
         AND (?8 IS NULL OR entry_id=?8)
         AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND entry_id < ?6))
       ORDER BY created_at DESC, entry_id DESC LIMIT ?7) f
+    LEFT JOIN honorarium_plan_down_payments down_payment ON down_payment.tenant_id = f.tenant_id AND down_payment.entry_id = f.entry_id
     LEFT JOIN clients cl ON cl.tenant_id=f.tenant_id AND cl.client_id=f.client_id
     LEFT JOIN court_cases c ON c.tenant_id=f.tenant_id AND c.case_id=f.case_id AND c.deleted_at IS NULL
     ORDER BY f.created_at DESC, f.entry_id DESC`)
@@ -4903,7 +4906,7 @@ function mapRow(entity: DomainEntity, row: Record<string, unknown>): unknown {
       } } : {}),
     });
     case "appointment": return AppointmentSchema.parse({ ...base, ...agendaContext(row), id: row.appointment_id, matterId: row.matter_id, title: row.title, startsAt: row.starts_at, endsAt: row.ends_at, timezone: row.timezone, location: row.location, notes: row.notes, status: row.status });
-    case "financial_entry": return FinancialEntrySchema.parse({ ...base, id: row.entry_id, matterId: row.matter_id, caseId: row.case_id, clientId: row.client_id ?? null, planId: row.plan_id ?? null,
+    case "financial_entry": return FinancialEntrySchema.parse({ ...base, id: row.entry_id, matterId: row.matter_id, caseId: row.case_id, clientId: row.client_id ?? null, planId: row.plan_id ?? row.honorarium_plan_id ?? null,
       ...(row.case_label ? { caseLabel: row.case_label } : {}), ...(row.client_name ? { clientName: row.client_name } : {}),
       installmentNo: row.installment_no ?? null, installmentCount: row.installment_count ?? null, ownerOnly: Number(row.owner_only ?? 0) === 1,
       kind: row.kind, description: row.description, amountCents: row.amount_cents, currency: row.currency, status: row.status, dueOn: row.due_on, occurredAt: row.occurred_at, timezone: row.timezone, category: row.category });
@@ -4930,6 +4933,34 @@ async function insertWithAudit(
 }
 
 type HonorariumFilter = { clientId?: string; caseId?: string; planId?: string };
+
+function financialDateOnlyTimestamp(value: string): string {
+  return new Date(`${value}T12:00:00.000Z`).toISOString();
+}
+
+function financialDateOnlyFromTimestamp(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function honorariumIdempotencyDetails(input: z.infer<typeof HonorariumPlanCreateSchema>): string {
+  if (input.entryCents === 0 && input.entryStatus === "planned" && input.entryDueOn === null && input.entryReceivedOn === null) return "{}";
+  return JSON.stringify({
+    entryCents: input.entryCents,
+    entryStatus: input.entryStatus,
+    entryDueOn: input.entryDueOn,
+    entryReceivedOn: input.entryReceivedOn,
+  });
+}
 
 async function loadHonorariumPlanItems(env: Bindings, tenantId: string, filter: HonorariumFilter = {}) {
   const conditions = ["plan.tenant_id = ?1"];
@@ -4962,6 +4993,12 @@ async function loadHonorariumPlanItems(env: Bindings, tenantId: string, filter: 
     FROM financial_entries WHERE tenant_id = ?1 AND plan_id IN (${planPlaceholders}) AND deleted_at IS NULL
     ORDER BY plan_id, installment_no`)
     .bind(tenantId, ...planIds).all<Record<string, unknown>>();
+  const downPaymentRows = await env.DB.prepare(`SELECT down_payment.plan_id, entry.entry_id, entry.amount_cents,
+      entry.due_on, entry.status, entry.occurred_at, entry.updated_at
+    FROM honorarium_plan_down_payments down_payment
+    JOIN financial_entries entry ON entry.tenant_id = down_payment.tenant_id AND entry.entry_id = down_payment.entry_id
+    WHERE down_payment.tenant_id = ?1 AND down_payment.plan_id IN (${planPlaceholders}) AND entry.deleted_at IS NULL`)
+    .bind(tenantId, ...planIds).all<Record<string, unknown>>();
   const entriesByPlan = new Map<string, Record<string, unknown>[]>();
   for (const row of entryRows.results) {
     const key = String(row.plan_id);
@@ -4969,9 +5006,17 @@ async function loadHonorariumPlanItems(env: Bindings, tenantId: string, filter: 
     items.push(row);
     entriesByPlan.set(key, items);
   }
+  const downPaymentsByPlan = new Map<string, Record<string, unknown>>();
+  for (const row of downPaymentRows.results) downPaymentsByPlan.set(String(row.plan_id), row);
   const today = saoPauloDateOnly();
   return planRows.map((row) => {
     const entries = entriesByPlan.get(String(row.plan_id)) ?? [];
+    const downPaymentRow = downPaymentsByPlan.get(String(row.plan_id));
+    const downPaymentAmount = Number(row.entry_cents ?? 0);
+    if (!Number.isSafeInteger(downPaymentAmount) || downPaymentAmount < 0) throw new Error("invalid_stored_down_payment");
+    if (downPaymentAmount > 0 && (!downPaymentRow || Number(downPaymentRow.amount_cents) !== downPaymentAmount)) {
+      throw new Error("honorarium_down_payment_missing_or_mismatched");
+    }
     let receivedCents = 0;
     let receivableCents = 0;
     let paidCount = 0;
@@ -5002,6 +5047,21 @@ async function loadHonorariumPlanItems(env: Bindings, tenantId: string, filter: 
         updatedAt: entry.updated_at,
       };
     });
+    const downPayment = downPaymentRow ? {
+      id: downPaymentRow.entry_id,
+      amountCents: Number(downPaymentRow.amount_cents),
+      status: downPaymentRow.status,
+      dueOn: downPaymentRow.due_on,
+      receivedOn: financialDateOnlyFromTimestamp(downPaymentRow.occurred_at),
+      updatedAt: downPaymentRow.updated_at,
+    } : null;
+    if (downPayment) {
+      if (downPayment.status === "paid") receivedCents += downPayment.amountCents;
+      else if (downPayment.status === "planned") {
+        receivableCents += downPayment.amountCents;
+        if (typeof downPayment.dueOn === "string" && downPayment.dueOn >= today) futureDueDates.push(downPayment.dueOn);
+      }
+    }
     if (![receivedCents, receivableCents].every(Number.isSafeInteger)) throw new Error("financial_total_out_of_range");
     futureDueDates.sort();
     return HonorariumPlanSchema.parse({
@@ -5012,6 +5072,7 @@ async function loadHonorariumPlanItems(env: Bindings, tenantId: string, filter: 
       caseLabel: row.case_label ?? null,
       description: row.description,
       totalCents: row.total_cents,
+      downPayment,
       installmentCount: row.installment_count,
       paidCount,
       openCount,
@@ -5048,12 +5109,16 @@ async function honorariumPlans(request: Request, env: Bindings, auth: TenantSess
   const parsed = HonorariumPlanCreateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
   const input = parsed.data;
-  const replay = await env.DB.prepare(`SELECT plan_id, client_id, case_id, description, total_cents, installment_count, first_due_on
+  const idempotencyDetails = honorariumIdempotencyDetails(input);
+  const replay = await env.DB.prepare(`SELECT plan_id, client_id, case_id, description, total_cents, entry_cents,
+      idempotency_details, installment_count, first_due_on
     FROM honorarium_plans WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`)
     .bind(auth.tenant.id, input.idempotencyKey).first<Record<string, unknown>>();
   if (replay) {
     const matches = replay.client_id === input.clientId && replay.case_id === input.caseId
       && replay.description === input.description && Number(replay.total_cents) === input.totalCents
+      && Number(replay.entry_cents ?? 0) === input.entryCents
+      && String(replay.idempotency_details ?? "{}") === idempotencyDetails
       && Number(replay.installment_count) === input.installmentCount && replay.first_due_on === input.firstDueOn;
     if (!matches) return jsonResponse({ error: "idempotency_conflict" }, 409);
     const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId: String(replay.plan_id) });
@@ -5077,15 +5142,32 @@ async function honorariumPlans(request: Request, env: Bindings, auth: TenantSess
     caseMatterId = linked.matter_id;
   }
   let projection: ReturnType<typeof projectMonthlyInstallments>;
-  try { projection = projectMonthlyInstallments(input.totalCents, input.installmentCount, input.firstDueOn); }
+  try { projection = projectMonthlyInstallments(input.totalCents - input.entryCents, input.installmentCount, input.firstDueOn); }
   catch { return jsonResponse({ error: "invalid_installment_projection" }, 400); }
   const planId = crypto.randomUUID();
   const now = new Date().toISOString();
   const statements: D1PreparedStatement[] = [env.DB.prepare(`INSERT INTO honorarium_plans
-      (tenant_id, plan_id, client_id, case_id, description, total_cents, installment_count, first_due_on, idempotency_key, created_at, updated_at, created_by_user_id)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)`)
-    .bind(auth.tenant.id, planId, input.clientId, input.caseId, input.description, input.totalCents, input.installmentCount,
-      input.firstDueOn, input.idempotencyKey, now, auth.user.id)];
+      (tenant_id, plan_id, client_id, case_id, description, total_cents, entry_cents, idempotency_details,
+       installment_count, first_due_on, idempotency_key, created_at, updated_at, created_by_user_id)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)`)
+    .bind(auth.tenant.id, planId, input.clientId, input.caseId, input.description, input.totalCents, input.entryCents,
+      idempotencyDetails, input.installmentCount, input.firstDueOn, input.idempotencyKey, now, auth.user.id)];
+  let downPaymentId: string | null = null;
+  if (input.entryCents > 0) {
+    downPaymentId = crypto.randomUUID();
+    const suffix = " · Entrada";
+    const description = `${input.description.slice(0, Math.max(1, 160 - suffix.length))}${suffix}`;
+    const occurredAt = input.entryStatus === "paid" && input.entryReceivedOn
+      ? financialDateOnlyTimestamp(input.entryReceivedOn) : null;
+    statements.push(env.DB.prepare(`INSERT INTO financial_entries
+        (tenant_id, entry_id, matter_id, case_id, client_id, owner_only, plan_id, installment_no, installment_count,
+         kind, description, amount_cents, currency, status, due_on, occurred_at, timezone, category, created_at, updated_at, created_by_user_id, updated_by_user_id)
+        VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL, NULL, NULL, 'income', ?6, ?7, 'BRL', ?8, ?9, ?10, ?11, 'Honorários', ?12, ?12, ?13, ?13)`)
+      .bind(auth.tenant.id, downPaymentId, caseMatterId, input.caseId, input.clientId, description, input.entryCents,
+        input.entryStatus, input.entryDueOn, occurredAt, occurredAt ? "America/Sao_Paulo" : null, now, auth.user.id));
+    statements.push(env.DB.prepare(`INSERT INTO honorarium_plan_down_payments (tenant_id, plan_id, entry_id)
+      VALUES (?1, ?2, ?3)`).bind(auth.tenant.id, planId, downPaymentId));
+  }
   for (const installment of projection) {
     const entryId = crypto.randomUUID();
     const suffix = ` · Parcela ${installment.installmentNo}/${installment.installmentCount}`;
@@ -5102,18 +5184,21 @@ async function honorariumPlans(request: Request, env: Bindings, auth: TenantSess
       SELECT ?1, ?2, ?3, NULL, ?4, 'created', ?5, ?6, ?7 WHERE EXISTS
         (SELECT 1 FROM honorarium_plans WHERE tenant_id = ?1 AND plan_id = ?3 AND created_at = ?5)`)
     .bind(auth.tenant.id, crypto.randomUUID(), planId, auth.user.id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(),
-      JSON.stringify({ installmentCount: input.installmentCount })));
+      JSON.stringify({ installmentCount: input.installmentCount, hasEntry: input.entryCents > 0, entryStatus: input.entryCents ? input.entryStatus : null })));
   try {
     const results = await env.DB.batch(statements);
     if (results.some((result) => (result.meta.changes ?? 0) !== 1)) return jsonResponse({ error: "write_failed" }, 500);
   } catch (error) {
     if (error instanceof Error && /UNIQUE|idempotency/i.test(error.message)) {
-      const existing = await env.DB.prepare(`SELECT plan_id, client_id, case_id, description, total_cents, installment_count, first_due_on
+      const existing = await env.DB.prepare(`SELECT plan_id, client_id, case_id, description, total_cents, entry_cents,
+          idempotency_details, installment_count, first_due_on
         FROM honorarium_plans WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`)
         .bind(auth.tenant.id, input.idempotencyKey).first<Record<string, unknown>>();
       if (existing) {
         const sameRequest = existing.client_id === input.clientId && existing.case_id === input.caseId
           && existing.description === input.description && Number(existing.total_cents) === input.totalCents
+          && Number(existing.entry_cents ?? 0) === input.entryCents
+          && String(existing.idempotency_details ?? "{}") === idempotencyDetails
           && Number(existing.installment_count) === input.installmentCount && existing.first_due_on === input.firstDueOn;
         if (!sameRequest) return jsonResponse({ error: "idempotency_conflict" }, 409);
         const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId: String(existing.plan_id) });
@@ -5153,6 +5238,75 @@ async function updateHonorariumInstallment(request: Request, env: Bindings, auth
   ]);
   if ((results[0]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "conflict" }, 409);
   if ((results[2]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "write_failed" }, 500);
+  const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId });
+  return items[0] ? jsonResponse({ item: items[0] }, 200) : jsonResponse({ error: "write_failed" }, 500);
+}
+
+async function updateHonorariumDownPayment(request: Request, env: Bindings, auth: TenantSession, planId: string, entryId: string): Promise<Response> {
+  if (auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+  const parsed = HonorariumPlanDownPaymentUpdateSchema.safeParse(await readJson(request));
+  if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
+  const current = await env.DB.prepare(`SELECT entry.entry_id, entry.updated_at, entry.status, entry.due_on, entry.occurred_at
+    FROM honorarium_plan_down_payments down_payment
+    JOIN financial_entries entry ON entry.tenant_id = down_payment.tenant_id AND entry.entry_id = down_payment.entry_id
+    WHERE down_payment.tenant_id = ?1 AND down_payment.plan_id = ?2 AND down_payment.entry_id = ?3 AND entry.deleted_at IS NULL
+    LIMIT 1`)
+    .bind(auth.tenant.id, planId, entryId).first<{ entry_id: string; updated_at: string; status: string; due_on: string | null; occurred_at: string | null }>();
+  if (!current) return jsonResponse({ error: "not_found" }, 404);
+  if (current.updated_at !== parsed.data.expectedUpdatedAt) return jsonResponse({ error: "conflict" }, 409);
+  const status = parsed.data.status ?? current.status;
+  const allowedTransitions: Record<string, readonly string[]> = {
+    planned: ["planned", "paid", "cancelled"],
+    paid: ["paid", "planned"],
+    cancelled: ["cancelled"],
+  };
+  if (!allowedTransitions[current.status]?.includes(status)) return jsonResponse({ error: "down_payment_not_open" }, 409);
+  if (current.status !== "planned" && parsed.data.dueOn !== undefined) return jsonResponse({ error: "down_payment_not_open" }, 409);
+  const dueOn = parsed.data.dueOn !== undefined ? parsed.data.dueOn : current.due_on;
+  const receivedOn = status === "paid"
+    ? parsed.data.receivedOn !== undefined ? parsed.data.receivedOn : financialDateOnlyFromTimestamp(current.occurred_at)
+    : null;
+  if (status === "paid" && !receivedOn) return jsonResponse({ error: "received_entry_requires_date" }, 400);
+  if (status !== "paid" && parsed.data.receivedOn) return jsonResponse({ error: "received_date_requires_paid_status" }, 400);
+  const occurredAt = receivedOn ? financialDateOnlyTimestamp(receivedOn) : null;
+  const timezone = occurredAt ? "America/Sao_Paulo" : null;
+  const now = new Date(Math.max(Date.now(), Date.parse(parsed.data.expectedUpdatedAt) + 1)).toISOString();
+  const requestId = request.headers.get("CF-Ray") ?? crypto.randomUUID();
+  const statusChanged = status !== current.status;
+  const fields = [
+    ...(statusChanged ? ["status"] : []),
+    ...(dueOn !== current.due_on ? ["dueOn"] : []),
+    ...(occurredAt !== current.occurred_at ? ["receivedOn"] : []),
+  ];
+  const results = await env.DB.batch([
+    env.DB.prepare(`UPDATE financial_entries SET status = ?1, due_on = ?2, occurred_at = ?3, timezone = ?4,
+        updated_at = ?5, updated_by_user_id = ?6
+      WHERE tenant_id = ?7 AND entry_id = ?8 AND updated_at = ?9 AND status = ?10 AND deleted_at IS NULL
+        AND EXISTS (SELECT 1 FROM honorarium_plan_down_payments WHERE tenant_id = ?7 AND plan_id = ?11 AND entry_id = ?8)`)
+      .bind(status, dueOn, occurredAt, timezone, now, auth.user.id, auth.tenant.id, entryId, parsed.data.expectedUpdatedAt, current.status, planId),
+    env.DB.prepare(`UPDATE honorarium_plans SET updated_at = ?1 WHERE tenant_id = ?2 AND plan_id = ?3
+      AND EXISTS (SELECT 1 FROM honorarium_plan_down_payments down_payment JOIN financial_entries entry
+        ON entry.tenant_id = down_payment.tenant_id AND entry.entry_id = down_payment.entry_id
+        WHERE down_payment.tenant_id = ?2 AND down_payment.plan_id = ?3 AND down_payment.entry_id = ?4 AND entry.updated_at = ?1)`)
+      .bind(now, auth.tenant.id, planId, entryId),
+    env.DB.prepare(`INSERT INTO audit_events (tenant_id, event_id, actor_user_id, entity_type, entity_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, 'financial_entry', ?4, ?5, ?6, ?7, ?8 WHERE EXISTS
+        (SELECT 1 FROM financial_entries WHERE tenant_id = ?1 AND entry_id = ?4 AND updated_at = ?6 AND updated_by_user_id = ?3)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), auth.user.id, entryId, statusChanged ? "status_changed" : "updated", now, requestId,
+        JSON.stringify(statusChanged ? { status } : { fields })),
+    env.DB.prepare(`INSERT INTO honorarium_plan_audit_events
+      (tenant_id, event_id, plan_id, entry_id, actor_user_id, action, created_at, request_id, metadata)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS
+        (SELECT 1 FROM honorarium_plan_down_payments down_payment JOIN financial_entries entry
+          ON entry.tenant_id = down_payment.tenant_id AND entry.entry_id = down_payment.entry_id
+          WHERE down_payment.tenant_id = ?1 AND down_payment.plan_id = ?3 AND down_payment.entry_id = ?4 AND entry.updated_at = ?7)`)
+      .bind(auth.tenant.id, crypto.randomUUID(), planId, entryId, auth.user.id,
+        statusChanged ? "status_changed" : "installment_updated", now, requestId, JSON.stringify({ fields })),
+  ]);
+  if ((results[0]?.meta.changes ?? 0) !== 1) return jsonResponse({ error: "conflict" }, 409);
+  if ((results[1]?.meta.changes ?? 0) !== 1 || (results[2]?.meta.changes ?? 0) !== 1 || (results[3]?.meta.changes ?? 0) !== 1) {
+    return jsonResponse({ error: "write_failed" }, 500);
+  }
   const items = await loadHonorariumPlanItems(env, auth.tenant.id, { planId });
   return items[0] ? jsonResponse({ item: items[0] }, 200) : jsonResponse({ error: "write_failed" }, 500);
 }
@@ -5364,11 +5518,15 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
   if (!fromStatuses?.length) return jsonResponse({ error: "invalid_request", details: [{ path: "status", code: "unsupported_transition" }] }, 400);
   let planId: string | null = null;
   if (entity === "financial_entry") {
-    const entry = await env.DB.prepare(`SELECT owner_only, plan_id FROM financial_entries
+    const entry = await env.DB.prepare(`SELECT owner_only, plan_id,
+        (SELECT down_payment.plan_id FROM honorarium_plan_down_payments down_payment
+          WHERE down_payment.tenant_id = financial_entries.tenant_id AND down_payment.entry_id = financial_entries.entry_id LIMIT 1) AS down_payment_plan_id
+      FROM financial_entries
       WHERE tenant_id = ?1 AND entry_id = ?2 AND deleted_at IS NULL LIMIT 1`)
-      .bind(auth.tenant.id, itemId).first<{ owner_only: number; plan_id: string | null }>();
+      .bind(auth.tenant.id, itemId).first<{ owner_only: number; plan_id: string | null; down_payment_plan_id: string | null }>();
     if (!entry) return jsonResponse({ error: "not_found" }, 404);
     if (Number(entry.owner_only) === 1 && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
+    if (entry.down_payment_plan_id) return jsonResponse({ error: "use_honorarium_plan_update" }, 409);
     planId = entry.plan_id;
   }
   const now = new Date(Math.max(Date.now(), Date.parse(expectedUpdatedAt) + 1)).toISOString();
@@ -5389,7 +5547,9 @@ async function changeStatus(request: Request, env: Bindings, auth: TenantSession
   if (planId) statements.push(env.DB.prepare(`INSERT INTO honorarium_plan_audit_events
       (tenant_id, event_id, plan_id, entry_id, actor_user_id, action, created_at, request_id, metadata)
       SELECT ?1, ?2, ?3, ?4, ?5, 'status_changed', ?6, ?7, ?8 WHERE EXISTS
-        (SELECT 1 FROM financial_entries WHERE tenant_id = ?1 AND entry_id = ?4 AND plan_id = ?3 AND status = ?9 AND updated_at = ?6)`)
+        (SELECT 1 FROM financial_entries WHERE tenant_id = ?1 AND entry_id = ?4 AND status = ?9 AND updated_at = ?6
+          AND (plan_id = ?3 OR EXISTS (SELECT 1 FROM honorarium_plan_down_payments down_payment
+            WHERE down_payment.tenant_id = ?1 AND down_payment.plan_id = ?3 AND down_payment.entry_id = ?4)))`)
     .bind(auth.tenant.id, crypto.randomUUID(), planId, itemId, auth.user.id, now, request.headers.get("CF-Ray") ?? crypto.randomUUID(),
       JSON.stringify({ status: statusValue }), statusValue));
   try {
@@ -5414,7 +5574,9 @@ const permanentDeletion = {
     AND NOT EXISTS (SELECT 1 FROM appointments WHERE tenant_id = ?1 AND client_id = ?2)` },
   court_case: { table: "court_cases", id: "case_id", eligible: `status = 'archived' AND deleted_at IS NULL
     AND NOT EXISTS (SELECT 1 FROM tasks WHERE tenant_id = ?1 AND (case_id = ?2 OR origin_case_id = ?2))` },
-  financial_entry: { table: "financial_entries", id: "entry_id", eligible: "deleted_at IS NULL AND plan_id IS NULL" },
+  financial_entry: { table: "financial_entries", id: "entry_id", eligible: `deleted_at IS NULL AND plan_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM honorarium_plan_down_payments down_payment
+      WHERE down_payment.tenant_id = financial_entries.tenant_id AND down_payment.entry_id = financial_entries.entry_id)` },
 } as const;
 
 async function deleteOfficeRecord(request: Request, env: Bindings, auth: TenantSession,
@@ -5463,12 +5625,15 @@ async function updateFinancialEntry(request: Request, env: Bindings, auth: Tenan
   const parsed = FinancialEntryUpdateSchema.safeParse(await readJson(request));
   if (!parsed.success) return jsonResponse({ error: "invalid_request", details: parsed.error.issues.map((issue) => ({ path: issue.path.join("."), code: issue.code })) }, 400);
 
-  const currentEntry = await env.DB.prepare(`SELECT owner_only, plan_id, matter_id, case_id, client_id FROM financial_entries
+  const currentEntry = await env.DB.prepare(`SELECT owner_only, plan_id, matter_id, case_id, client_id,
+      (SELECT down_payment.plan_id FROM honorarium_plan_down_payments down_payment
+        WHERE down_payment.tenant_id = financial_entries.tenant_id AND down_payment.entry_id = financial_entries.entry_id LIMIT 1) AS down_payment_plan_id
+    FROM financial_entries
     WHERE tenant_id = ?1 AND entry_id = ?2 AND deleted_at IS NULL LIMIT 1`)
-    .bind(auth.tenant.id, itemId).first<{ owner_only: number; plan_id: string | null; matter_id: string | null; case_id: string | null; client_id: string | null }>();
+    .bind(auth.tenant.id, itemId).first<{ owner_only: number; plan_id: string | null; down_payment_plan_id: string | null; matter_id: string | null; case_id: string | null; client_id: string | null }>();
   if (!currentEntry) return jsonResponse({ error: "not_found" }, 404);
   if (Number(currentEntry.owner_only) === 1 && auth.tenant.role !== "owner") return jsonResponse({ error: "owner_required" }, 403);
-  if (currentEntry.plan_id) return jsonResponse({ error: "use_installment_update" }, 409);
+  if (currentEntry.plan_id || currentEntry.down_payment_plan_id) return jsonResponse({ error: "use_installment_update" }, 409);
 
   const linksChanged = parsed.data.clientId !== undefined || parsed.data.caseId !== undefined || parsed.data.matterId !== undefined;
   const relatedLinkChanged = (parsed.data.caseId !== undefined && parsed.data.caseId !== currentEntry.case_id)
@@ -6393,6 +6558,17 @@ export default {
         }
         if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "PATCH, OPTIONS" });
         return secureApiResponse(await updateHonorariumInstallment(request, env, auth, planId, entryId), cors);
+      }
+      if (honorariumSegments[0] === "api" && honorariumSegments[1] === "honorarium-plans" && honorariumSegments[3] === "down-payment") {
+        const auth = await tenantSession(request, env);
+        if (!auth) return jsonResponse({ error: "unauthorized" }, 401, cors);
+        const planId = honorariumSegments[2] ?? "";
+        const entryId = honorariumSegments[4] ?? "";
+        if (honorariumSegments.length !== 5 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(planId) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(entryId)) {
+          return jsonResponse({ error: "not_found" }, 404, cors);
+        }
+        if (request.method !== "PATCH") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "PATCH, OPTIONS" });
+        return secureApiResponse(await updateHonorariumDownPayment(request, env, auth, planId, entryId), cors);
       }
       if (pathname === "/api/profile/professional-oab") {
         if (request.method !== "PUT") return jsonResponse({ error: "method_not_allowed" }, 405, { ...Object.fromEntries(cors.entries()), Allow: "PUT, OPTIONS" });

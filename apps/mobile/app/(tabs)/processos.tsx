@@ -736,7 +736,7 @@ export function CourtCaseDetailScreen({ id }: { id: string }) {
   const originTaskId = typeof params.task === "string" && params.task ? params.task : undefined;
   const pendingOnly = !originTaskId && params.pending === "1";
   const api = useWorkData();
-  const { sessionInfo, loadCourtCase, canManageFinance, loadFinancialSummary, loadHonorariumPlans, setFinancialStatus, updateHonorariumInstallment } = api;
+  const { sessionInfo, loadCourtCase, canManageFinance, loadFinancialSummary, loadHonorariumPlans, setFinancialStatus, updateHonorariumInstallment, updateHonorariumDownPayment } = api;
   const router = useRouter();
   const startTask = useStartTask();
   const startAppointment = useStartAppointment();
@@ -819,6 +819,10 @@ export function CourtCaseDetailScreen({ id }: { id: string }) {
     await updateHonorariumInstallment(entryId, input, expectedUpdatedAt);
     await Promise.all([refreshFinancialSummary(), refreshHonorariumSummary()]);
   };
+  const updateHonorariumDownPaymentEntry = async (planId: string, input: { status?: "planned" | "paid" | "cancelled"; dueOn?: string | null; receivedOn?: string | null }, expectedUpdatedAt: string) => {
+    await updateHonorariumDownPayment(planId, input, expectedUpdatedAt);
+    await Promise.all([refreshFinancialSummary(), refreshHonorariumSummary()]);
+  };
 
   return <Screen eyebrow="Acervo" title="Ficha do processo" subtitle="Confira os dados e a origem de cada registro." workspaceNavigation
     headerAction={<ActionButton label="Voltar para processos" icon="arrow-back-outline" secondary compact onPress={goBack} />}>
@@ -890,6 +894,7 @@ export function CourtCaseDetailScreen({ id }: { id: string }) {
           ? <Card><Text style={styles.text}>Não há planos de honorários vinculados a este processo.</Text></Card> : null}
         {honorariumResult?.caseId === id && honorariumResult.tenantId === financeTenantId && !honorariumResult.issue ? honorariumResult.plans.map((plan) => <HonorariumPlanCard key={plan.id}
           plan={plan} today={todayInSaoPaulo()} onSetFinancialStatus={updateHonorariumStatus} onUpdateDueOn={updateHonorariumDueOn}
+          onUpdateDownPayment={updateHonorariumDownPaymentEntry}
           testID={`court-case-honorarium-plan-${plan.id}`} />) : null}
       </View> : null}
       <CourtCaseTimeline key={courtCase.id + ":" + courtCase.caseNumber} api={api} courtCase={courtCase}>

@@ -1,5 +1,11 @@
 # Reestruturação visual do app do escritório
 
+## Entrada opcional no plano de honorários · 23/12/2026
+
+Referência Clearpath Financeiro D12–D13/M06 e telas 25/27. O formulário de plano mantém a composição em duas colunas no desktop e rolagem vertical no celular. A entrada é opcional, separada do saldo parcelado e pode ficar em aberto ou ser registrada como recebida com data civil. A ficha apresenta a entrada junto das parcelas e ações versionadas para receber, corrigir, desfazer e cancelar.
+
+Comparação renderizada com dados fictícios: [formulário desktop 1440 × 900](../../.local/visual-review/processos-honorarios/frente-b/desktop/27-financeiro-plano-com-entrada.png), [formulário celular 390 × 844](../../.local/visual-review/processos-honorarios/frente-b/mobile/27-financeiro-plano-com-entrada.png), [resumo desktop](../../.local/visual-review/processos-honorarios/frente-b/desktop/25-financeiro.png) e [resumo celular](../../.local/visual-review/processos-honorarios/frente-b/mobile/25-financeiro.png). Manifesto e comandos em `.local/visual-review/processos-honorarios/frente-b/manifesto.md`. O E2E focado passou 2/2 em Chromium desktop e celular, cobrindo estado, datas, totais, concorrência versionada e bloqueio da alteração genérica sem data. `pnpm --filter @marcia/mobile typecheck`, lint, export Web e verificações de contraste/marca passaram. `pnpm check:mobile-bundle` ainda excede o orçamento em 64,9 KiB na rota Segurança; o export de `main` do release 8ae6967 mediu os mesmos 576,9 KiB gzip, então a entrada não alterou esse gate preexistente. Os screenshots foram revisados; zoom 200%, leitor de tela e aceite em Android/iOS nativos seguem fora desta validação.
+
 ## Modais responsivas — 17 de dezembro de 2026
 
 Proposta aprovada pela usuária após comparação das três alternativas de layout com dados fictícios. Implementação em `FormDrawer` compartilhado: modal central de largura máxima 540 px (cliente, assunto e tarefa), 720 px (compromisso, prazo e documentos), 930 px (processo e financeiro), e até 1280 px para triagem OAB com fila lateral em telas a partir de 1280 px. Em telas menores que 1024 px, o formulário ocupa toda a área disponível, respeita as áreas seguras e mantém o cabeçalho e as ações fora da rolagem de conteúdo. Mantém os seletores, mensagens de espera, rascunhos e retorno de foco existentes.

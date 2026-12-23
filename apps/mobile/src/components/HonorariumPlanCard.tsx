@@ -40,6 +40,14 @@ export type HonorariumPlanCardData = {
   receivedCents: number;
   receivableCents: number;
   nextDueOn: string | null;
+  downPayment?: {
+    id: string;
+    amountCents: number;
+    status: "planned" | "paid" | "cancelled";
+    dueOn: string | null;
+    receivedOn: string | null;
+    updatedAt: string;
+  } | null;
   installments: HonorariumPlanCardInstallment[];
 };
 
@@ -48,12 +56,14 @@ export function HonorariumPlanCard({
   today,
   onSetFinancialStatus,
   onUpdateDueOn,
+  onUpdateDownPayment,
   testID,
 }: {
   plan: HonorariumPlanCardData;
   today: string;
   onSetFinancialStatus: (entryId: string, status: "planned" | "paid" | "cancelled", expectedUpdatedAt: string) => Promise<void>;
   onUpdateDueOn: (entryId: string, input: { dueOn: string }, expectedUpdatedAt: string) => Promise<void>;
+  onUpdateDownPayment: (planId: string, input: { status?: "planned" | "paid" | "cancelled"; dueOn?: string | null; receivedOn?: string | null }, expectedUpdatedAt: string) => Promise<void>;
   testID?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -62,6 +72,9 @@ export function HonorariumPlanCard({
   const [dueChangeConfirmationId, setDueChangeConfirmationId] = useState<string | null>(null);
   const [editedDueOn, setEditedDueOn] = useState("");
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+  const [downPaymentAction, setDownPaymentAction] = useState<{ kind: "paid" | "planned" | "cancelled" | "edit_received"; date: string } | null>(null);
+  const [editingDownPaymentDue, setEditingDownPaymentDue] = useState(false);
+  const [downPaymentDueInput, setDownPaymentDueInput] = useState("");
   const [message, setMessage] = useState("");
   const [issue, setIssue] = useState("");
   const activeInstallments = useMemo(() => plan.installments.filter((item) => item.status !== "cancelled"), [plan.installments]);
@@ -129,6 +142,57 @@ export function HonorariumPlanCard({
     }
   };
 
+  const confirmDownPaymentAction = async () => {
+    const entry = plan.downPayment;
+    if (!entry || !downPaymentAction || busyEntryId) return;
+    const receivedOn = downPaymentAction.kind === "paid" || downPaymentAction.kind === "edit_received"
+      ? dateInputToIso(downPaymentAction.date) : null;
+    if ((downPaymentAction.kind === "paid" || downPaymentAction.kind === "edit_received") && !receivedOn) {
+      setIssue("Informe uma data válida para o recebimento da entrada.");
+      return;
+    }
+    const status = downPaymentAction.kind === "edit_received" ? "paid" : downPaymentAction.kind;
+    setBusyEntryId(entry.id);
+    setIssue("");
+    setMessage("");
+    try {
+      await onUpdateDownPayment(plan.id, {
+        status,
+        ...(status === "paid" ? { receivedOn } : { receivedOn: null }),
+      }, entry.updatedAt);
+      setMessage(status === "paid" ? `Entrada recebida em ${formatDate(receivedOn ?? "")}.`
+        : status === "planned" ? "Recebimento da entrada desfeito."
+          : "Entrada cancelada.");
+      setDownPaymentAction(null);
+    } catch (error) {
+      setIssue(error instanceof Error ? error.message : "Não foi possível atualizar a entrada.");
+    } finally {
+      setBusyEntryId(null);
+    }
+  };
+
+  const saveDownPaymentDueDate = async () => {
+    const entry = plan.downPayment;
+    const dueOn = dateInputToIso(downPaymentDueInput);
+    if (!entry || !dueOn || busyEntryId) {
+      setIssue("Informe uma data válida para o vencimento da entrada.");
+      return;
+    }
+    setBusyEntryId(entry.id);
+    setIssue("");
+    setMessage("");
+    try {
+      await onUpdateDownPayment(plan.id, { dueOn }, entry.updatedAt);
+      setMessage(`Vencimento da entrada atualizado para ${formatDate(dueOn)}.`);
+      setEditingDownPaymentDue(false);
+      setDownPaymentDueInput("");
+    } catch (error) {
+      setIssue(error instanceof Error ? error.message : "Não foi possível alterar o vencimento da entrada.");
+    } finally {
+      setBusyEntryId(null);
+    }
+  };
+
   const renderInstallment = (installment: HonorariumPlanCardInstallment) => {
     const state = installmentDisplayState(installment.status, installment.dueOn, today);
     const tone = statusTone(state);
@@ -183,6 +247,71 @@ export function HonorariumPlanCard({
     </View>;
   };
 
+  const renderDownPayment = () => {
+    const entry = plan.downPayment;
+    if (!entry) return null;
+    const state = installmentDisplayState(entry.status, entry.dueOn, today);
+    const stateLabel = state === "paid" ? "Recebida" : state === "cancelled" ? "Cancelada" : state === "overdue" ? "Vencida"
+      : state === "due_today" ? "Vence hoje" : state === "unscheduled" ? "Em aberto · sem vencimento" : `Em aberto · vence ${formatDate(entry.dueOn)}`;
+    const tone = statusTone(state);
+    const actionPending = Boolean(downPaymentAction);
+    const isBusy = busyEntryId === entry.id;
+    return <View testID="honorarium-down-payment" style={card.installment}>
+      <View style={card.installmentHeading}>
+        <View style={styles.flexible}>
+          <Text style={styles.strong}>Entrada · {stateLabel}</Text>
+          <Text style={styles.small}>{formatMoney(entry.amountCents)}{entry.status === "paid" && entry.receivedOn ? ` · Recebida em ${formatDate(entry.receivedOn)}` : ""}</Text>
+        </View>
+        <View accessibilityLabel={`Entrada ${stateLabel}`} style={card.statusIcon}>
+          <Ionicons accessible={false} name={tone.icon} size={20} color={tone.color} />
+        </View>
+      </View>
+      {entry.status === "planned" ? <View style={card.actions}>
+        <ActionButton label="Marcar entrada como recebida" compact secondary disabled={Boolean(busyEntryId)} onPress={() => {
+          setDownPaymentAction({ kind: "paid", date: isoDateToInput(today) }); setIssue("");
+        }} />
+        <ActionButton label="Alterar vencimento da entrada" compact secondary disabled={Boolean(busyEntryId)} onPress={() => {
+          setEditingDownPaymentDue(true); setDownPaymentDueInput(isoDateToInput(entry.dueOn ?? "")); setIssue("");
+        }} />
+        <ActionButton label="Cancelar entrada" compact secondary disabled={Boolean(busyEntryId)} onPress={() => {
+          setDownPaymentAction({ kind: "cancelled", date: "" }); setIssue("");
+        }} />
+      </View> : entry.status === "paid" ? <View style={card.actions}>
+        <ActionButton label="Corrigir data recebida" compact secondary disabled={Boolean(busyEntryId)} onPress={() => {
+          setDownPaymentAction({ kind: "edit_received", date: isoDateToInput(entry.receivedOn ?? today) }); setIssue("");
+        }} />
+        <ActionButton label="Desfazer recebimento da entrada" compact secondary disabled={Boolean(busyEntryId)} onPress={() => {
+          setDownPaymentAction({ kind: "planned", date: "" }); setIssue("");
+        }} />
+      </View> : null}
+      {editingDownPaymentDue && entry.status === "planned" ? <View style={styles.tight}>
+        <DateField testID="honorarium-entry-edit-due-date" label="Novo vencimento da entrada" value={downPaymentDueInput}
+          onChangeText={setDownPaymentDueInput} disabled={isBusy} />
+        <View style={card.actions}>
+          <ActionButton label="Salvar vencimento da entrada" disabled={isBusy} onPress={() => void saveDownPaymentDueDate()} />
+          <ActionButton label="Manter vencimento da entrada" secondary disabled={isBusy} onPress={() => { setEditingDownPaymentDue(false); setDownPaymentDueInput(""); }} />
+        </View>
+      </View> : null}
+      {actionPending ? <View style={card.confirmation}>
+        {downPaymentAction?.kind === "paid" || downPaymentAction?.kind === "edit_received" ? <>
+          <Text style={styles.small}>{downPaymentAction.kind === "edit_received" ? "Corrigir a data do recebimento da entrada." : `Confirme o recebimento de ${formatMoney(entry.amountCents)}.`}</Text>
+          <DateField testID="honorarium-entry-confirm-received-date" label="Data recebida" value={downPaymentAction.date}
+            onChangeText={(value) => setDownPaymentAction((current) => current ? { ...current, date: value } : null)} disabled={isBusy} />
+        </> : <Text style={styles.small}>{downPaymentAction?.kind === "cancelled"
+          ? `Cancelar a entrada de ${formatMoney(entry.amountCents)}? Ela permanecerá no histórico.`
+          : `Desfazer o recebimento de ${formatMoney(entry.amountCents)}? A entrada volta a ficar em aberto.`}</Text>}
+        <View style={card.actions}>
+          <ActionButton label={downPaymentAction?.kind === "paid" ? "Confirmar recebimento da entrada"
+            : downPaymentAction?.kind === "edit_received" ? "Salvar data recebida da entrada"
+              : downPaymentAction?.kind === "cancelled" ? "Confirmar cancelamento da entrada" : "Confirmar reversão da entrada"}
+            disabled={isBusy} onPress={() => void confirmDownPaymentAction()} />
+          <ActionButton label="Voltar" secondary disabled={isBusy} onPress={() => setDownPaymentAction(null)} />
+        </View>
+      </View> : null}
+      <View style={styles.divider} />
+    </View>;
+  };
+
   return <Card testID={testID ?? "honorarium-plan-card"}>
     <View style={card.titleRow}>
       <View style={styles.flexible}>
@@ -192,6 +321,9 @@ export function HonorariumPlanCard({
       <Text style={card.total}>{formatMoney(plan.totalCents)}</Text>
     </View>
     <Text style={styles.small}>{plan.clientName}{plan.caseLabel ? ` · ${plan.caseLabel}` : " · Sem processo"}</Text>
+    {plan.downPayment ? <Text style={styles.small}>Entrada · {formatMoney(plan.downPayment.amountCents)} · {plan.downPayment.status === "paid"
+      ? `recebida${plan.downPayment.receivedOn ? ` em ${formatDate(plan.downPayment.receivedOn)}` : ""}`
+      : plan.downPayment.status === "cancelled" ? "cancelada" : `em aberto${plan.downPayment.dueOn ? ` · vence ${formatDate(plan.downPayment.dueOn)}` : ""}`}</Text> : null}
     <Text accessibilityLiveRegion="polite" style={styles.strong}>{plan.paidCount} de {plan.installmentCount} parcelas pagas · {plan.openCount} faltam · {overdueLabel}</Text>
     <Text style={styles.small}>{cancelledLabel} · denominador original: {plan.installmentCount} parcelas</Text>
     <View accessibilityRole="progressbar" accessibilityLabel={`${plan.paidCount} pagas, ${plan.overdueCount} vencidas, ${futureCount} a vencer e ${plan.cancelledCount} canceladas, de ${plan.installmentCount} parcelas originais`}
@@ -218,11 +350,12 @@ export function HonorariumPlanCard({
         <Text accessibilityLabel={`A receber ${formatMoney(plan.receivableCents)}`} style={[styles.amount, card.receivable]}>{formatMoney(plan.receivableCents)}</Text>
       </View>
     </View>
-    <Text style={styles.small}>{plan.nextDueOn ? `Próximo vencimento · ${formatDate(plan.nextDueOn)}` : "Sem parcelas em aberto."}</Text>
+    <Text style={styles.small}>{plan.nextDueOn ? `Próximo vencimento · ${formatDate(plan.nextDueOn)}` : "Nenhum próximo vencimento."}</Text>
     {message ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{message}</Text> : null}
     {issue ? <Text accessibilityLiveRegion="assertive" style={styles.error}>{issue}</Text> : null}
     <ActionButton label={expanded ? "Ocultar parcelas" : "Ver parcelas"} accessibilityHint="Mostra vencimentos, estados e ações de cada parcela do plano." secondary expanded={expanded} onPress={() => setExpanded((value) => !value)} />
     {expanded ? <View testID="honorarium-installments" style={styles.tight}>
+      {renderDownPayment()}
       <Text style={styles.inputLabel}>Parcelas em aberto e pagas</Text>
       {activeInstallments.length ? activeInstallments.map(renderInstallment) : <Text style={styles.small}>Não há parcelas em aberto ou pagas.</Text>}
       {cancelledInstallments.length ? <View style={styles.tight}>

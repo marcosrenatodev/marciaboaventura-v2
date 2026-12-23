@@ -23,6 +23,7 @@ import {
   HonorariumPlanSchema,
   HonorariumPlansResponseSchema,
   HonorariumInstallmentUpdateSchema,
+  HonorariumPlanDownPaymentUpdateSchema,
   HonorariumPlanCreateSchema,
   CourtPollingSettingsSchema,
   CourtPollingSettingsUpdateSchema,
@@ -176,6 +177,7 @@ type WorkContextValue = {
   loadHonorariumPlans: (filter?: { clientId?: string; caseId?: string }) => Promise<HonorariumPlan[]>;
   createHonorariumPlan: (input: z.infer<typeof HonorariumPlanCreateSchema>) => Promise<HonorariumPlan>;
   updateHonorariumInstallment: (entryId: string, input: Pick<z.infer<typeof HonorariumInstallmentUpdateSchema>, "dueOn">, expectedUpdatedAt: string) => Promise<HonorariumPlan>;
+  updateHonorariumDownPayment: (planId: string, input: Pick<z.infer<typeof HonorariumPlanDownPaymentUpdateSchema>, "status" | "dueOn" | "receivedOn">, expectedUpdatedAt: string) => Promise<HonorariumPlan>;
   legalResearches: LegalResearchItem[];
   legalResearchesLoading: boolean;
   legalResearchesNextCursor: string | null;
@@ -448,6 +450,7 @@ async function readJsonResponse<T>(path: string, init?: RequestInit): Promise<T>
       if (failure?.error === "court_case_client_required") throw new WorkApiError(409, "Vincule um cliente ao processo antes de criar honorários para ele, ou escolha apenas o cliente.");
       if (failure?.error === "idempotency_conflict") throw new WorkApiError(409, "A operação já foi registrada com outros dados. Atualize a lista antes de tentar novamente.");
       if (failure?.error === "installment_not_open") throw new WorkApiError(409, "A parcela mudou em outra tela. Atualize o plano para conferir o estado atual.");
+      if (failure?.error === "down_payment_not_open") throw new WorkApiError(409, "A entrada mudou em outra tela. Atualize o plano para conferir o estado atual.");
       if (failure?.error === "use_installment_update") throw new WorkApiError(409, "Esta parcela é editada pela ficha do plano de honorários. Abra o plano e altere somente o vencimento.");
       throw new WorkApiError(409, "Este dado financeiro mudou em outra tela. Atualize a lista antes de tentar novamente.");
     }
@@ -1272,6 +1275,28 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
       createdAt: plan.createdAt,
       updatedAt: installment.updatedAt,
     }));
+    if (plan.downPayment) entries.push(FinancialEntrySchema.parse({
+      id: plan.downPayment.id,
+      tenantId: scope.tenantId,
+      matterId: null,
+      caseId: plan.caseId,
+      clientId: plan.clientId,
+      planId: plan.id,
+      installmentNo: null,
+      installmentCount: null,
+      ownerOnly: true,
+      kind: "income",
+      description: `${plan.description.slice(0, 136)} · Entrada`,
+      amountCents: plan.downPayment.amountCents,
+      currency: "BRL",
+      status: plan.downPayment.status,
+      dueOn: plan.downPayment.dueOn,
+      occurredAt: plan.downPayment.receivedOn ? `${plan.downPayment.receivedOn}T12:00:00.000Z` : null,
+      timezone: plan.downPayment.receivedOn ? "America/Sao_Paulo" : null,
+      category: "Honorários",
+      createdAt: plan.createdAt,
+      updatedAt: plan.downPayment.updatedAt,
+    }));
     setFinancialRevision(value => value + 1);
     setFinancialEntries((items) => mergeRecent(items.filter((item) => !entries.some((entry) => entry.id === item.id)),
       entries.filter((entry) => matchesFinancialEntryFilter(entry, financialEntryFilterRef.current)), "createdAt"));
@@ -1295,6 +1320,33 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     setFinancialRevision(value => value + 1);
     setFinancialEntries((items) => items.map((item) => item.id === entryId ? {
       ...item, dueOn: body.dueOn, updatedAt: updatedPlan.installments.find((installment) => installment.id === entryId)?.updatedAt ?? item.updatedAt,
+    } : item));
+    return updatedPlan;
+  }, [captureMutationScope, honorariumPlans, isMutationScopeCurrent, session]);
+  const updateHonorariumDownPayment = useCallback(async (
+    planId: string,
+    input: Pick<z.infer<typeof HonorariumPlanDownPaymentUpdateSchema>, "status" | "dueOn" | "receivedOn">,
+    expectedUpdatedAt: string,
+  ) => {
+    const scope = captureMutationScope();
+    const plan = honorariumPlans.find((item) => item.id === planId && item.downPayment);
+    if (!plan?.downPayment) throw new Error("Atualize o plano antes de editar a entrada.");
+    const body = HonorariumPlanDownPaymentUpdateSchema.parse({ ...input, expectedUpdatedAt });
+    const response = await requestJson<{ item: unknown }>(`/api/honorarium-plans/${encodeURIComponent(plan.id)}/down-payment/${encodeURIComponent(plan.downPayment.id)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json", ...await authCookieHeaders(session) }, body: JSON.stringify(body),
+    });
+    const updatedPlan = HonorariumPlanSchema.parse(response.item);
+    if (!isMutationScopeCurrent(scope)) throw new Error("A sessão mudou durante a edição da entrada. Atualize o plano antes de continuar.");
+    setHonorariumPlans((items) => items.map((item) => item.id === updatedPlan.id ? updatedPlan : item));
+    setFinancialRevision((value) => value + 1);
+    const updatedDownPayment = updatedPlan.downPayment;
+    if (updatedDownPayment) setFinancialEntries((items) => items.map((item) => item.id === updatedDownPayment.id ? {
+      ...item,
+      status: updatedDownPayment.status,
+      dueOn: updatedDownPayment.dueOn,
+      occurredAt: updatedDownPayment.receivedOn ? `${updatedDownPayment.receivedOn}T12:00:00.000Z` : null,
+      timezone: updatedDownPayment.receivedOn ? "America/Sao_Paulo" : null,
+      updatedAt: updatedDownPayment.updatedAt,
     } : item));
     return updatedPlan;
   }, [captureMutationScope, honorariumPlans, isMutationScopeCurrent, session]);
@@ -1834,7 +1886,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     loadFinancialSummary,
     honorariumPlans: currentSessionReady ? honorariumPlans : [],
     canManageFinance: Boolean(currentSessionReady && sessionInfo?.tenant.role === "owner"),
-    loadHonorariumPlans, createHonorariumPlan, updateHonorariumInstallment,
+    loadHonorariumPlans, createHonorariumPlan, updateHonorariumInstallment, updateHonorariumDownPayment,
     legalResearches: currentSessionReady ? legalResearches : [],
     legalResearchesLoading: currentSessionReady && legalResearchesLoading,
     legalResearchesNextCursor: currentSessionReady ? legalResearchesNextCursor : null,
@@ -1854,7 +1906,7 @@ export function WorkDataProvider({ children }: PropsWithChildren) {
     replayGuidedTour, markGuidedTourScreenSeen, clients, matters, courtCases, courtCasesLoading, courtCasesNextCursor, courtCasesIssue,
     courtCaseScope, setCourtCaseScope, officeMembers, loadCourtCaseAssignments, saveCourtCaseAssignments,
     loadMoreCourtCases, loadCourtCase, readAgenda, searchOffice, fetchRecord, loadClientOverview, loadClientOverviewPage, tasks, appointments, financialEntries, financialRevision, honorariumPlans, loadHonorariumPlans, createHonorariumPlan,
-    updateHonorariumInstallment, financialEntriesLoading, financialEntriesLoadingMore, financialEntriesNextCursor, financialEntriesIssue,
+    updateHonorariumInstallment, updateHonorariumDownPayment, financialEntriesLoading, financialEntriesLoadingMore, financialEntriesNextCursor, financialEntriesIssue,
     loadFinancialEntries, loadMoreFinancialEntries, loadFinancialSummary, legalResearches, legalResearchesLoading, legalResearchesNextCursor,
     loadLegalResearches, loadMoreLegalResearches, loadSocialDrafts, socialContentDrafts, loading, currentIssue, refresh, createMatter, updateMatter, setMatterStatus,
     permanentlyDeleteRecord, createClient, updateClient, setClientStatus, createCourtCase, updateCourtCase, setCourtCaseStatus, createTask, updateTask, setTaskStatus,
