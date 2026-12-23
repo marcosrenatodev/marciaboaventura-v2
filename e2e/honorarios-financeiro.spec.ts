@@ -65,6 +65,8 @@ test("vincula, pré-visualiza, cria e acompanha parcelas de honorários com conf
   const day = dateInSaoPaulo();
   const statePlanFirstDue = shiftMonthAnchored(day, -3);
   const tomorrow = shiftCivilDate(day, 1);
+  const entryDue = shiftCivilDate(day, 2);
+  const entryReceivedOn = shiftCivilDate(day, -5);
 
   await signInOwner(page, request);
   const cookie = await apiCookieHeader(page);
@@ -189,15 +191,94 @@ test("vincula, pré-visualiza, cria e acompanha parcelas de honorários com conf
   expect(conflictingReplay.status()).toBe(409);
   expect(await conflictingReplay.json()).toEqual({ error: "idempotency_conflict" });
 
+  const paidEntryResponse = await page.context().request.post(`${E2E_API_BASE_URL}/api/honorarium-plans`, {
+    headers: { Origin: E2E_WEB_BASE_URL, Cookie: cookie, "Sec-Fetch-Site": "same-origin" },
+    data: {
+      clientId: clientBody.item.id,
+      caseId: null,
+      description: `${fixture} · Entrada recebida na criação`,
+      totalCents: 2_000,
+      entryCents: 500,
+      entryStatus: "paid",
+      entryDueOn: null,
+      entryReceivedOn: day,
+      installmentCount: 3,
+      firstDueOn: day,
+      idempotencyKey: `${clientBody.item.id}-paid-entry`,
+    },
+  });
+  expect(paidEntryResponse.status()).toBe(201);
+  const paidEntryBody = await paidEntryResponse.json() as { item: { id: string; downPayment: { id: string; amountCents: number; status: string; receivedOn: string; updatedAt: string } | null; installments: Array<{ amountCents: number }> } };
+  expect(paidEntryBody.item.downPayment).toMatchObject({ amountCents: 500, status: "paid", receivedOn: day });
+  expect(paidEntryBody.item.installments.map((item) => item.amountCents)).toEqual([500, 500, 500]);
+  const genericEntryStatusUpdate = await page.context().request.post(`${E2E_API_BASE_URL}/api/financial-entries/${encodeURIComponent(paidEntryBody.item.downPayment!.id)}/status`, {
+    headers: { Origin: E2E_WEB_BASE_URL, Cookie: cookie, "Sec-Fetch-Site": "same-origin" },
+    data: { status: "planned", expectedUpdatedAt: paidEntryBody.item.downPayment!.updatedAt },
+  });
+  expect(genericEntryStatusUpdate.status()).toBe(409);
+  expect(await genericEntryStatusUpdate.json()).toEqual({ error: "use_honorarium_plan_update" });
+  const staleEntryUpdate = await page.context().request.patch(`${E2E_API_BASE_URL}/api/honorarium-plans/${encodeURIComponent(paidEntryBody.item.id)}/down-payment/${encodeURIComponent(paidEntryBody.item.downPayment!.id)}`, {
+    headers: { Origin: E2E_WEB_BASE_URL, Cookie: cookie, "Sec-Fetch-Site": "same-origin" },
+    data: { expectedUpdatedAt: "2020-01-01T00:00:00.000Z", status: "planned", receivedOn: null },
+  });
+  expect(staleEntryUpdate.status()).toBe(409);
+  expect(await staleEntryUpdate.json()).toEqual({ error: "conflict" });
+  const paidEntryReplay = await page.context().request.post(`${E2E_API_BASE_URL}/api/honorarium-plans`, {
+    headers: { Origin: E2E_WEB_BASE_URL, Cookie: cookie, "Sec-Fetch-Site": "same-origin" },
+    data: {
+      clientId: clientBody.item.id,
+      caseId: null,
+      description: `${fixture} · Entrada recebida na criação`,
+      totalCents: 2_000,
+      entryCents: 500,
+      entryStatus: "paid",
+      entryDueOn: null,
+      entryReceivedOn: day,
+      installmentCount: 3,
+      firstDueOn: day,
+      idempotencyKey: `${clientBody.item.id}-paid-entry`,
+    },
+  });
+  expect(paidEntryReplay.status()).toBe(200);
+  const paidEntryReplayBody = await paidEntryReplay.json() as { item: { id: string } };
+  expect(paidEntryReplayBody.item.id).toBe(paidEntryBody.item.id);
+  const conflictingEntryReplay = await page.context().request.post(`${E2E_API_BASE_URL}/api/honorarium-plans`, {
+    headers: { Origin: E2E_WEB_BASE_URL, Cookie: cookie, "Sec-Fetch-Site": "same-origin" },
+    data: {
+      clientId: clientBody.item.id,
+      caseId: null,
+      description: `${fixture} · Entrada recebida na criação`,
+      totalCents: 2_000,
+      entryCents: 500,
+      entryStatus: "paid",
+      entryDueOn: null,
+      entryReceivedOn: shiftCivilDate(day, -1),
+      installmentCount: 3,
+      firstDueOn: day,
+      idempotencyKey: `${clientBody.item.id}-paid-entry`,
+    },
+  });
+  expect(conflictingEntryReplay.status()).toBe(409);
+
   await page.getByRole("button", { name: "Novo lançamento", exact: true }).click();
   await page.getByRole("button", { name: "Parcelar honorários", exact: true }).click();
   await page.getByLabel("Descrição dos honorários").fill(statePlanDescription);
   await page.getByLabel("Valor total em reais e centavos").fill("3.000,00");
+  await page.getByLabel("Valor da entrada em reais e centavos").fill("600,00");
+  await page.getByRole("button", { name: "Entrada em aberto selecionada" }).click();
+  await page.getByTestId("honorarium-entry-due-date").fill(toDateInput(entryDue));
+  await page.getByRole("button", { name: "Entrada recebida" }).click();
+  await page.getByTestId("honorarium-entry-received-date").fill(toDateInput(day));
+  await page.getByLabel("Valor da entrada em reais e centavos").fill("");
+  await expect(page.getByTestId("honorarium-entry-received-date")).toHaveCount(0);
+  await page.getByLabel("Valor da entrada em reais e centavos").fill("600,00");
+  await page.getByTestId("honorarium-entry-due-date").fill(toDateInput(entryDue));
   await page.getByTestId("finance-client-picker-trigger").click();
   await fillRelationSearchIfVisible(page, "finance-client-picker", clientName);
   await page.getByRole("option", { name: clientName, exact: true }).click();
   await page.getByLabel("Quantidade de parcelas").fill("6");
   await page.getByTestId("honorarium-first-due-date").fill(toDateInput(statePlanFirstDue));
+  await capture(page, "27-financeiro-plano-com-entrada.png", testInfo.project.name);
   await page.getByRole("button", { name: "Pré-visualizar parcelas" }).click();
   await expect(page.getByTestId("honorarium-preview-installment")).toHaveCount(6);
   await page.getByRole("button", { name: "Confirmar plano de honorários" }).click();
@@ -205,21 +286,46 @@ test("vincula, pré-visualiza, cria e acompanha parcelas de honorários com conf
 
   const statePlan = page.getByTestId("honorarium-plan-card").filter({ hasText: statePlanDescription });
   await expect(statePlan).toBeVisible({ timeout: 20_000 });
+  await expect(statePlan).toContainText(`Entrada · R$ 600,00 · em aberto · vence ${toDateInput(entryDue)}`);
   await statePlan.getByRole("button", { name: "Ver parcelas" }).click();
+  await statePlan.getByRole("button", { name: "Alterar vencimento da entrada" }).click();
+  await statePlan.getByTestId("honorarium-entry-edit-due-date").fill(toDateInput(tomorrow));
+  await statePlan.getByRole("button", { name: "Salvar vencimento da entrada" }).click();
+  await expect(statePlan).toContainText(`Entrada · R$ 600,00 · em aberto · vence ${toDateInput(tomorrow)}`);
+  await statePlan.getByRole("button", { name: "Marcar entrada como recebida" }).click();
+  await statePlan.getByTestId("honorarium-entry-confirm-received-date").fill(toDateInput(entryReceivedOn));
+  await statePlan.getByRole("button", { name: "Confirmar recebimento da entrada" }).click();
+  await expect(statePlan).toContainText(`Entrada · R$ 600,00 · recebida em ${toDateInput(entryReceivedOn)}`);
+  await expect(statePlan.getByLabel(/Recebido R\$\s?600,00/u)).toBeVisible();
+  await expect(statePlan.getByLabel(/A receber R\$\s?2\.400,00/u)).toBeVisible();
+  await statePlan.getByRole("button", { name: "Corrigir data recebida" }).click();
+  const correctedEntryDate = shiftCivilDate(day, -2);
+  await statePlan.getByTestId("honorarium-entry-confirm-received-date").fill(toDateInput(correctedEntryDate));
+  await statePlan.getByRole("button", { name: "Salvar data recebida da entrada" }).click();
+  await expect(statePlan).toContainText(`Entrada · R$ 600,00 · recebida em ${toDateInput(correctedEntryDate)}`);
+  await statePlan.getByRole("button", { name: "Desfazer recebimento da entrada" }).click();
+  await statePlan.getByRole("button", { name: "Confirmar reversão da entrada" }).click();
+  await expect(statePlan).toContainText(`Entrada · R$ 600,00 · em aberto · vence ${toDateInput(tomorrow)}`);
+  await expect(statePlan.getByLabel(/Recebido R\$\s?0,00/u)).toBeVisible();
+  await expect(statePlan.getByLabel(/A receber R\$\s?3\.000,00/u)).toBeVisible();
+  await statePlan.getByRole("button", { name: "Marcar entrada como recebida" }).click();
+  await statePlan.getByTestId("honorarium-entry-confirm-received-date").fill(toDateInput(entryReceivedOn));
+  await statePlan.getByRole("button", { name: "Confirmar recebimento da entrada" }).click();
+  await expect(statePlan).toContainText(`Entrada · R$ 600,00 · recebida em ${toDateInput(entryReceivedOn)}`);
   await statePlan.getByRole("button", { name: "Alterar vencimento da parcela 4 de 6" }).click();
   await statePlan.getByTestId("honorarium-due-4").fill(toDateInput(tomorrow));
   await statePlan.getByRole("button", { name: "Revisar novo vencimento" }).click();
   await statePlan.getByRole("button", { name: "Confirmar novo vencimento da parcela 4" }).click();
   await expect(statePlan.getByText("Vencimento da parcela 4 atualizado.")).toBeVisible({ timeout: 20_000 });
   await statePlan.getByRole("button", { name: "Marcar parcela 1 de 6 como recebida" }).click();
-  await expect(statePlan.getByText(/Confirme o recebimento de R\$\s?500,00/u)).toBeVisible();
+  await expect(statePlan.getByText(/Confirme o recebimento de R\$\s?400,00/u)).toBeVisible();
   await statePlan.getByRole("button", { name: "Confirmar recebimento da parcela 1 de 6" }).click();
   await statePlan.getByRole("button", { name: "Marcar parcela 2 de 6 como recebida" }).click();
-  await expect(statePlan.getByText(/Confirme o recebimento de R\$\s?500,00/u)).toBeVisible();
+  await expect(statePlan.getByText(/Confirme o recebimento de R\$\s?400,00/u)).toBeVisible();
   await statePlan.getByRole("button", { name: "Confirmar recebimento da parcela 2 de 6" }).click();
   await expect(statePlan.getByText("2 de 6 parcelas pagas · 4 faltam · 1 vencida")).toBeVisible({ timeout: 20_000 });
-  await expect(statePlan.getByLabel(/Recebido R\$\s?1\.000,00/u)).toBeVisible();
-  await expect(statePlan.getByLabel(/A receber R\$\s?2\.000,00/u)).toBeVisible();
+  await expect(statePlan.getByLabel(/Recebido R\$\s?1\.400,00/u)).toBeVisible();
+  await expect(statePlan.getByLabel(/A receber R\$\s?1\.600,00/u)).toBeVisible();
   await statePlan.scrollIntoViewIfNeeded();
   await statePlan.getByRole("button", { name: "Ocultar parcelas" }).click();
   await expect(statePlan.getByRole("button", { name: "Ver parcelas" })).toBeVisible();

@@ -745,11 +745,45 @@ export const HonorariumPlanCreateSchema = z.object({
   caseId: OpaqueIdSchema.nullable(),
   description: ShortTextSchema,
   totalCents: z.number().int().positive().safe(),
+  entryCents: z.number().int().nonnegative().safe().default(0),
+  entryStatus: z.enum(["planned", "paid"]).default("planned"),
+  entryDueOn: DateOnlySchema.nullable().default(null),
+  entryReceivedOn: DateOnlySchema.nullable().default(null),
   installmentCount: z.number().int().min(1).max(36),
   firstDueOn: DateOnlySchema,
   idempotencyKey: OpaqueIdSchema,
-}).strict().refine((value) => value.totalCents >= value.installmentCount, {
+}).strict().refine((value) => value.entryCents < value.totalCents, {
+  path: ["entryCents"], message: "entry_must_be_less_than_total",
+}).refine((value) => value.totalCents - value.entryCents >= value.installmentCount, {
   path: ["totalCents"], message: "installments_must_be_positive",
+}).refine((value) => value.entryCents > 0 || (value.entryStatus === "planned" && value.entryDueOn === null && value.entryReceivedOn === null), {
+  path: ["entryCents"], message: "entry_fields_require_positive_amount",
+}).refine((value) => value.entryStatus !== "paid" || Boolean(value.entryReceivedOn), {
+  path: ["entryReceivedOn"], message: "received_entry_requires_date",
+}).refine((value) => value.entryStatus !== "planned" || value.entryReceivedOn === null, {
+  path: ["entryReceivedOn"], message: "planned_entry_cannot_have_received_date",
+});
+
+export const HonorariumPlanDownPaymentSchema = z.object({
+  id: OpaqueIdSchema,
+  amountCents: z.number().int().positive().safe(),
+  status: z.enum(["planned", "paid", "cancelled"]),
+  dueOn: DateOnlySchema.nullable(),
+  receivedOn: DateOnlySchema.nullable(),
+  updatedAt: TimestampSchema,
+}).strict();
+
+export const HonorariumPlanDownPaymentUpdateSchema = z.object({
+  expectedUpdatedAt: TimestampSchema,
+  status: z.enum(["planned", "paid", "cancelled"]).optional(),
+  dueOn: DateOnlySchema.nullable().optional(),
+  receivedOn: DateOnlySchema.nullable().optional(),
+}).strict().refine((value) => Object.keys(value).some((key) => key !== "expectedUpdatedAt"), {
+  path: ["expectedUpdatedAt"], message: "at_least_one_field_required",
+}).refine((value) => value.status !== "paid" || Boolean(value.receivedOn), {
+  path: ["receivedOn"], message: "received_entry_requires_date",
+}).refine((value) => value.status !== "planned" || value.receivedOn === undefined || value.receivedOn === null, {
+  path: ["receivedOn"], message: "planned_entry_cannot_have_received_date",
 });
 
 export const HonorariumInstallmentSchema = z.object({
@@ -771,6 +805,7 @@ export const HonorariumPlanSchema = z.object({
   caseLabel: ShortTextSchema.nullable(),
   description: ShortTextSchema,
   totalCents: z.number().int().positive().safe(),
+  downPayment: HonorariumPlanDownPaymentSchema.nullable().optional(),
   installmentCount: z.number().int().positive().max(36),
   paidCount: z.number().int().nonnegative().max(36),
   openCount: z.number().int().nonnegative().max(36),
@@ -1188,6 +1223,7 @@ export type TaskRecord = z.infer<typeof TaskRecordSchema>;
 export type Appointment = z.infer<typeof AppointmentSchema>;
 export type FinancialEntry = z.infer<typeof FinancialEntrySchema>;
 export type HonorariumPlan = z.infer<typeof HonorariumPlanSchema>;
+export type HonorariumPlanDownPayment = z.infer<typeof HonorariumPlanDownPaymentSchema>;
 export type LegalResearch = z.infer<typeof LegalResearchSchema>;
 export type ResearchCourtId = z.infer<typeof ResearchCourtIdSchema>;
 export type SocialContentDraft = z.infer<typeof SocialContentDraftSchema>;

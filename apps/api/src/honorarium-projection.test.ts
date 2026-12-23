@@ -7,6 +7,11 @@ describe("projeção mensal de honorários", () => {
       .toEqual([3_333, 3_333, 3_334]);
   });
 
+  it("projeta as parcelas sobre o saldo depois da entrada", () => {
+    expect(projectMonthlyInstallments(240_000, 6, "2027-02-15").map((item) => item.amountCents))
+      .toEqual([40_000, 40_000, 40_000, 40_000, 40_000, 40_000]);
+  });
+
   it("mantém o dia âncora depois de um mês curto", () => {
     expect(projectMonthlyInstallments(4_000, 4, "2027-01-31").map((item) => item.dueOn))
       .toEqual(["2027-01-31", "2027-02-28", "2027-03-31", "2027-04-30"]);
