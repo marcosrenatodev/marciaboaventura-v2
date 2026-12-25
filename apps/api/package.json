@@ -13,14 +13,14 @@
   },
   "devDependencies": {
     "typescript": "5.8.3",
-    "wrangler": "4.163.0"
+    "wrangler": "4.176.2"
   },
   "dependencies": {
-    "@better-auth/expo": "1.7.25",
-    "@cloudflare/workers-oauth-provider": "1.4.2",
-    "@modelcontextprotocol/server": "2.4.0",
-    "agents": "0.36.1",
-    "better-auth": "1.7.25",
+    "@better-auth/expo": "1.7.31",
+    "@cloudflare/workers-oauth-provider": "1.5.0",
+    "@modelcontextprotocol/server": "2.6.0",
+    "agents": "0.37.1",
+    "better-auth": "1.7.31",
     "zod": "4.6.7"
   }
 }
